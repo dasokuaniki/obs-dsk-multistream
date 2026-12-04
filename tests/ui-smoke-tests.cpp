@@ -3,23 +3,31 @@
 #include "core/output-target.hpp"
 #include "core/platform-preset-registry.hpp"
 #include "ui/layout-widget-utils.hpp"
+#include "ui/neutral-platform-badge.hpp"
 #include "ui/target-edit-dialog.hpp"
+#include "ui/vertical-toolbar-widget.hpp"
 
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QEvent>
+#include <QFormLayout>
 #include <QLabel>
+#include <QImage>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPointer>
 #include <QPushButton>
+#include <QPainter>
 #include <QScrollArea>
+#include <QStyle>
 #include <QString>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include <algorithm>
 #include <iostream>
 
 namespace {
@@ -83,29 +91,220 @@ void testTargetEditDialogAddDefaults()
 		if (presetServer)
 			check(presetServer->isEnabled(), "Kick enables its server preset");
 
-		platform->setCurrentIndex(platform->findData(QStringLiteral("tiktok")));
-		dialog.fillTarget(accepted);
-		check(accepted.platformId == "tiktok", "new target switches to TikTok");
-		check(accepted.serverUrl.isEmpty(), "TikTok manual RTMP does not invent an ingest server");
-		check(accepted.authMode == dsk::TargetAuthMode::ManualRtmp, "TikTok uses manual RTMP authentication");
-		check(accepted.encoderGroup == dsk::EncoderGroup::DskVertical, "TikTok defaults to DSK Vertical output");
-		if (presetServer)
-			check(!presetServer->isEnabled(), "TikTok disables an unavailable server preset");
-		if (streamKey)
-			check(streamKey->placeholderText() == "Paste TikTok stream key",
-			      "TikTok stream key field names the required value");
-		if (platformHint)
-			check(platformHint->text().contains("Manual RTMP only"),
-			      "TikTok hint explains that login is not available");
-
 		platform->setCurrentIndex(platform->findData(QStringLiteral("custom")));
 		dialog.fillTarget(accepted);
 		check(accepted.serverUrl.isEmpty(), "custom target clears a previously followed platform preset");
+		check(accepted.authMode == dsk::TargetAuthMode::ManualRtmp, "custom target uses Manual RTMP authentication");
 		if (presetServer)
 			check(!presetServer->isEnabled(), "custom target disables an unavailable server preset");
 		if (streamKey)
 			check(streamKey->placeholderText() == "Enter stream key", "custom target asks for a stream key");
+		if (platformHint)
+			check(platformHint->text().contains("supplied by the platform"),
+			      "custom target explains where to get its RTMP URL");
 	}
+}
+
+void testCanvasToolbarActualWidgetGeometry()
+{
+	QWidget host;
+	host.setStyleSheet(QStringLiteral("QToolButton { padding: 6px 12px; font-size: 14px; }"));
+	auto *root = new QVBoxLayout(&host);
+	root->setContentsMargins(0, 0, 0, 0);
+	auto *status = new QLabel(QStringLiteral("Horizontal Program: Default"), &host);
+	status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	auto *snap = new QCheckBox(QStringLiteral("Snap"), &host);
+	auto makeButton = [&host](const QString &text) {
+		auto *button = new QToolButton(&host);
+		button->setText(text);
+		button->setToolTip(text);
+		button->setIcon(host.style()->standardIcon(QStyle::SP_FileDialogDetailedView));
+		return button;
+	};
+	auto *setup = makeButton(QStringLiteral("Setup"));
+	auto *transform = makeButton(QStringLiteral("Transform"));
+	auto *links = makeButton(QStringLiteral("OBS Link"));
+	auto *toolbar = new dsk::VerticalToolbarWidget(status, snap, setup, transform, links, &host);
+	root->addWidget(toolbar);
+	host.resize(300, 140);
+	host.show();
+	QCoreApplication::processEvents();
+	check(setup->toolButtonStyle() == Qt::ToolButtonIconOnly,
+	      "canvas toolbar uses compact mode when actual styled text buttons do not fit");
+	for (const int width : {700, 160, 300, 700, 160}) {
+		host.resize(width, 140);
+		QCoreApplication::processEvents();
+		check(toolbar->layout()->count() == 5, "canvas toolbar mode changes preserve exactly five layout items");
+		const QList<QWidget *> controls{status, snap, setup, transform, links};
+		for (int i = 0; i < controls.size(); ++i) {
+			check(controls[i]->parentWidget() == toolbar, "toolbar owns all controls after a mode change");
+			check(toolbar->rect().contains(controls[i]->geometry()), "toolbar contains every control rectangle");
+			for (int j = i + 1; j < controls.size(); ++j)
+				check(!controls[i]->geometry().intersects(controls[j]->geometry()),
+				      "toolbar controls never overlap after resizing");
+		}
+	}
+	host.resize(500, 140);
+	host.setStyleSheet(QStringLiteral("QToolButton { padding: 12px 24px; font-size: 28px; }"));
+	QCoreApplication::processEvents();
+	QCoreApplication::processEvents();
+	check(setup->toolButtonStyle() == Qt::ToolButtonIconOnly,
+	      "canvas toolbar remeasures text after an OBS theme or font scale change");
+	check(toolbar->layout()->count() == 5, "theme changes do not duplicate toolbar controls");
+	host.hide();
+}
+
+void testIndependentCanvasOutputSelection()
+{
+	dsk::PlatformPresetRegistry platforms;
+	for (const QByteArray locale : {QByteArrayLiteral("en-US"), QByteArrayLiteral("ja-JP")}) {
+		qputenv("DSK_UI_TEST_LOCALE", locale);
+		dsk::TargetEditDialog dialog(platforms);
+		dialog.setNewTargetDefaults(QStringLiteral("canvas-choice"));
+		QComboBox *outputs = nullptr;
+		for (auto *combo : dialog.findChildren<QComboBox *>()) {
+			if (combo->findData(QStringLiteral("dsk-horizontal-canvas")) >= 0)
+				outputs = combo;
+		}
+		check(outputs != nullptr, "destination editor offers the independent horizontal canvas");
+		if (!outputs)
+			continue;
+		check(outputs->count() == 3, "destination editor has three distinct canvas choices");
+		const int mainIndex = outputs->findData(QStringLiteral("dsk-horizontal"));
+		const int horizontalIndex = outputs->findData(QStringLiteral("dsk-horizontal-canvas"));
+		check(mainIndex >= 0 && horizontalIndex >= 0 && mainIndex != horizontalIndex,
+		      "legacy OBS main and new horizontal canvas are separate UI choices");
+		check(mainIndex >= 0 && outputs->itemText(mainIndex).contains(
+			locale == "ja-JP" ? QStringLiteral("OBS メイン") : QStringLiteral("OBS Main")),
+		      "OBS main label is explicit in both locales");
+		for (const auto group : {dsk::EncoderGroup::DskHorizontal, dsk::EncoderGroup::DskHorizontalCanvas,
+					 dsk::EncoderGroup::DskVertical}) {
+			outputs->setCurrentIndex(outputs->findData(dsk::encoderGroupToString(group)));
+			dsk::OutputTarget accepted;
+			dialog.fillTarget(accepted);
+			check(accepted.encoderGroup == group, "canvas choice round trips through the destination editor");
+		}
+	}
+	qputenv("DSK_UI_TEST_LOCALE", QByteArrayLiteral("en-US"));
+}
+
+bool dialogHasLabel(const dsk::TargetEditDialog &dialog, const QString &text)
+{
+	for (const QLabel *label : dialog.findChildren<QLabel *>()) {
+		if (label->text() == text)
+			return true;
+	}
+	return false;
+}
+
+void testTargetEditDialogLocalizationAndAdvancedSettings()
+{
+	dsk::PlatformPresetRegistry platforms;
+
+	qputenv("DSK_UI_TEST_LOCALE", QByteArrayLiteral("ja-JP"));
+	dsk::TargetEditDialog japaneseDialog(platforms);
+	auto *japaneseIntro = japaneseDialog.findChild<QLabel *>(QStringLiteral("dskTargetIntro"));
+	auto *japaneseAdvanced =
+		japaneseDialog.findChild<QToolButton *>(QStringLiteral("dskAdvancedSettingsToggle"));
+	auto *japaneseAdvancedPanel =
+		japaneseDialog.findChild<QWidget *>(QStringLiteral("dskAdvancedSettingsPanel"));
+	auto *japaneseVideoEncoder =
+		japaneseDialog.findChild<QComboBox *>(QStringLiteral("dskTargetVideoEncoder"));
+	auto *japaneseContent =
+		japaneseDialog.findChild<QWidget *>(QStringLiteral("dskTargetContent"));
+	auto *japaneseScrollArea =
+		japaneseDialog.findChild<QScrollArea *>(QStringLiteral("dskTargetScrollArea"));
+	auto *japaneseBasicForm =
+		japaneseDialog.findChild<QFormLayout *>(QStringLiteral("dskTargetBasicForm"));
+	auto *japaneseAdvancedForm =
+		japaneseDialog.findChild<QFormLayout *>(QStringLiteral("dskTargetAdvancedForm"));
+	auto *japaneseAuthStatus =
+		japaneseDialog.findChild<QLabel *>(QStringLiteral("dskTargetAuthStatus"));
+	auto *japanesePlatformHint =
+		japaneseDialog.findChild<QLabel *>(QStringLiteral("dskPlatformHint"));
+
+	check(japaneseDialog.windowTitle() == QStringLiteral("配信先を編集"),
+	      "Japanese environment localizes the target editor title");
+	check(japaneseIntro && japaneseIntro->text().contains(QStringLiteral("配信先を1つ設定")),
+	      "Japanese environment localizes the target editor introduction");
+	check(dialogHasLabel(japaneseDialog, QStringLiteral("配信先名")),
+	      "Japanese environment localizes the basic form labels");
+	check(dialogHasLabel(japaneseDialog, QStringLiteral("出力方向")),
+	      "Japanese environment localizes the output mode label");
+	check(japaneseAdvanced && japaneseAdvanced->text() == QStringLiteral("高度な設定"),
+	      "Japanese environment localizes the advanced settings toggle");
+	check(japaneseAdvancedPanel && japaneseAdvancedPanel->isHidden(),
+	      "advanced settings are collapsed by default");
+	check(japaneseContent && japaneseContent->layout() &&
+		      japaneseContent->layout()->alignment().testFlag(Qt::AlignTop),
+	      "target editor content stays top-aligned instead of stretching into empty space");
+	check(japaneseScrollArea && japaneseScrollArea->alignment().testFlag(Qt::AlignTop),
+	      "target editor scroll area pins compact content to the top");
+	check(japaneseIntro &&
+		      japaneseIntro->sizePolicy().verticalPolicy() == QSizePolicy::Fixed,
+	      "target editor introduction cannot absorb unused vertical space");
+	check(japaneseBasicForm && japaneseAdvancedForm &&
+		      japaneseBasicForm->horizontalSpacing() == japaneseAdvancedForm->horizontalSpacing() &&
+		      japaneseBasicForm->verticalSpacing() == japaneseAdvancedForm->verticalSpacing(),
+	      "basic and advanced forms use the same spacing rules");
+	check(japaneseBasicForm && japaneseAdvancedForm &&
+		      japaneseBasicForm->labelAlignment() == japaneseAdvancedForm->labelAlignment() &&
+		      japaneseBasicForm->fieldGrowthPolicy() == japaneseAdvancedForm->fieldGrowthPolicy(),
+	      "basic and advanced forms align labels and fields consistently");
+	if (japaneseBasicForm && japaneseAuthStatus) {
+		int row = -1;
+		QFormLayout::ItemRole role = QFormLayout::LabelRole;
+		japaneseBasicForm->getWidgetPosition(japaneseAuthStatus, &row, &role);
+		check(row >= 0 && role == QFormLayout::SpanningRole,
+		      "authentication guidance spans the full form width without an empty label column");
+	}
+	if (japaneseBasicForm && japanesePlatformHint) {
+		int row = -1;
+		QFormLayout::ItemRole role = QFormLayout::LabelRole;
+		japaneseBasicForm->getWidgetPosition(japanesePlatformHint, &row, &role);
+		check(row >= 0 && role == QFormLayout::SpanningRole,
+		      "platform guidance spans the full form width without an empty label column");
+	}
+	japaneseDialog.resize(620, 780);
+	japaneseDialog.show();
+	QCoreApplication::processEvents();
+	check(japaneseContent && japaneseIntro && japaneseContent->layout() &&
+		      japaneseIntro->geometry().top() <=
+			      japaneseContent->layout()->contentsMargins().top() + 1,
+	      "target editor does not leave a blank band above the introduction");
+	check(japaneseVideoEncoder &&
+		      japaneseVideoEncoder->itemText(0) == QStringLiteral("自動（推奨・H.264）"),
+	      "Japanese environment uses an unambiguous automatic encoder label");
+	check(japaneseVideoEncoder &&
+		      japaneseVideoEncoder->toolTip().contains(QStringLiteral("DSK専用の別エンコーダー")),
+	      "Japanese encoder help explains that DSK creates a separate encoder");
+	if (japaneseAdvanced)
+		japaneseAdvanced->setChecked(true);
+	check(japaneseAdvancedPanel && !japaneseAdvancedPanel->isHidden(),
+	      "advanced settings can be expanded");
+
+	qputenv("DSK_UI_TEST_LOCALE", QByteArrayLiteral("en-US"));
+	dsk::TargetEditDialog englishDialog(platforms);
+	auto *englishAdvanced =
+		englishDialog.findChild<QToolButton *>(QStringLiteral("dskAdvancedSettingsToggle"));
+	auto *englishVideoEncoder =
+		englishDialog.findChild<QComboBox *>(QStringLiteral("dskTargetVideoEncoder"));
+
+	check(englishDialog.windowTitle() == QStringLiteral("Edit Destination"),
+	      "English environment keeps the target editor in English");
+	check(dialogHasLabel(englishDialog, QStringLiteral("Destination name")),
+	      "English environment uses English basic form labels");
+	check(englishAdvanced && englishAdvanced->text() == QStringLiteral("Advanced settings"),
+	      "English environment localizes the advanced settings toggle");
+	check(englishVideoEncoder &&
+		      englishVideoEncoder->itemText(0) == QStringLiteral("Auto (recommended - H.264)"),
+	      "English automatic encoder label does not imply sharing OBS output");
+	check(englishVideoEncoder &&
+		      !englishVideoEncoder->itemText(0).contains(QStringLiteral("OBS"), Qt::CaseInsensitive),
+	      "automatic encoder label removes the misleading OBS wording");
+	check(englishVideoEncoder &&
+		      englishVideoEncoder->toolTip().contains(QStringLiteral("separate DSK encoder")),
+	      "English encoder help explains that DSK creates a separate encoder");
 }
 
 void testListSelectionCanBeClearedForPreviewBackgroundClick()
@@ -321,25 +520,20 @@ void testTargetEditDialogRoundTrips()
 	kick.serverUrl = "rtmps://stream.kick.com/1234567890";
 	checkRoundTrip(kick, "Kick OAuth target");
 
-	dsk::OutputTarget tiktok = youtube;
-	tiktok.id = "target-tiktok";
-	tiktok.name = "TikTok Vertical";
-	tiktok.platformId = "tiktok";
-	tiktok.authMode = dsk::TargetAuthMode::ManualRtmp;
-	tiktok.authAccountName.clear();
-	tiktok.authCredentialRef.clear();
-	tiktok.oauthClientId.clear();
-	tiktok.oauthClientSecret.clear();
-	tiktok.oauthClientSecretRef.clear();
-	tiktok.oauthRefreshToken.clear();
-	tiktok.oauthRefreshTokenRef.clear();
-	tiktok.serverUrl = "rtmp://push.tiktokcdn.com/live";
-	tiktok.encoderGroup = dsk::EncoderGroup::DskVertical;
-	tiktok.videoEncoderId.clear();
-	tiktok.audioEncoderId.clear();
-	tiktok.state = dsk::TargetState::Stopped;
-	tiktok.lastError.clear();
-	checkRoundTrip(tiktok, "TikTok manual target");
+	dsk::OutputTarget legacy = youtube;
+	legacy.id = "target-legacy-manual";
+	legacy.name = "Legacy Manual RTMP";
+	legacy.platformId = "tiktok";
+	legacy.authMode = dsk::TargetAuthMode::ManualRtmp;
+	legacy.serverUrl = "rtmps://legacy.example/live";
+	dsk::PlatformPresetRegistry platforms;
+	dsk::TargetEditDialog dialog(platforms);
+	dialog.setTarget(legacy);
+	dsk::OutputTarget migrated;
+	dialog.fillTarget(migrated);
+	check(migrated.platformId == "custom", "removed legacy preset migrates to Manual RTMP");
+	check(migrated.serverUrl == legacy.serverUrl, "legacy Manual RTMP migration preserves the server URL");
+	check(migrated.streamKey == legacy.streamKey, "legacy Manual RTMP migration preserves the stream key");
 }
 
 void testTargetEditDialogClearsUnusedOAuthSecrets()
@@ -475,9 +669,9 @@ void testTargetEditDialogValidatesBeforeSave()
 	input.serverUrl = "rtmp://push.tiktokcdn.com/live";
 	input.streamKey = "key";
 	dialog.setTarget(input);
-	check(!dialog.validateForSave(&error), "dialog rejects the legacy generic TikTok URL before Save");
-	check(error == "TikTok needs the server URL shown in TikTok LIVE setup.",
-	      "dialog reports how to replace the legacy TikTok URL");
+	dsk::OutputTarget migrated;
+	dialog.fillTarget(migrated);
+	check(migrated.platformId == "custom", "dialog migrates a removed legacy preset to Manual RTMP");
 
 	input.platformId = "custom";
 	input.serverUrl = "rtmps://ingest.example.test/live";
@@ -643,6 +837,12 @@ void testOAuthConnectorRejectsUnsupportedMode()
 	check(!connector.isRunning(), "unsupported OAuth mode leaves no running callback server");
 }
 
+void testOAuthConnectorAllowsInteractiveVerificationTime()
+{
+	check(dsk::oauthInteractiveTimeoutMs() >= 15 * 60 * 1000,
+	      "OAuth callback listener stays available long enough for an unverified-app consent flow");
+}
+
 void testTwitchPublisherOAuthUiAndMigration()
 {
 	dsk::PlatformPresetRegistry platforms;
@@ -664,13 +864,12 @@ void testTwitchPublisherOAuthUiAndMigration()
 	auto *clientId = dialog.findChild<QLineEdit *>(QStringLiteral("dskOAuthClientId"));
 	auto *clientSecret = dialog.findChild<QLineEdit *>(QStringLiteral("dskOAuthClientSecret"));
 	auto *connectButton = dialog.findChild<QPushButton *>(QStringLiteral("dskConnectOAuth"));
-	auto *disconnectButton = dialog.findChild<QPushButton *>(QStringLiteral("dskDisconnectOAuth"));
 	check(clientId && clientId->isHidden(), "Twitch publisher login hides the user Client ID field");
 	check(clientSecret && clientSecret->isHidden(), "Twitch publisher login hides the user Client Secret field");
-	check(connectButton && connectButton->isEnabled() && connectButton->text() == "Reconnect Twitch",
-	      "connected Twitch publisher login exposes one clear Reconnect Twitch action");
-	check(disconnectButton && !disconnectButton->isHidden() && disconnectButton->isEnabled(),
-	      "connected Twitch publisher login exposes a Disconnect action");
+	check(connectButton && connectButton->isEnabled() && connectButton->text() == "Disconnect",
+	      "connected Twitch login turns the single connection button into Disconnect");
+	check(dialog.findChild<QPushButton *>(QStringLiteral("dskDisconnectOAuth")) == nullptr,
+	      "Twitch login does not add a second connection button");
 
 	dsk::OutputTarget accepted;
 	dialog.fillTarget(accepted);
@@ -681,14 +880,12 @@ void testTwitchPublisherOAuthUiAndMigration()
 	check(accepted.oauthClientSecretRef.isEmpty(), "Twitch publisher login removes legacy Client Secret references");
 	check(accepted.streamKey == input.streamKey, "Twitch publisher login preserves the automatically retrieved stream key");
 
-	check(QMetaObject::invokeMethod(&dialog, "disconnectOAuthAccount", Qt::DirectConnection),
-	      "Twitch Disconnect action is invokable");
+	connectButton->click();
 	dialog.fillTarget(accepted);
 	check(accepted.authAccountName.isEmpty(), "Twitch Disconnect clears the saved account label in the edited target");
 	check(accepted.authCredentialRef.isEmpty(), "Twitch Disconnect clears the saved stream key reference in the edited target");
 	check(accepted.streamKey.isEmpty(), "Twitch Disconnect clears the stream key in the edited target");
-	check(disconnectButton->isHidden(), "Twitch Disconnect action hides after local disconnection");
-	check(connectButton->text() == "Connect Twitch", "Twitch Disconnect returns the primary action to Connect Twitch");
+	check(connectButton->text() == "Connect", "Twitch Disconnect returns the same button to Connect");
 }
 
 void testYouTubeBundledOAuthUi()
@@ -720,11 +917,23 @@ void testYouTubeBundledOAuthUi()
 	if (!authMode)
 		return;
 	authMode->setCurrentIndex(authMode->findData(QStringLiteral("youtube-oauth")));
+	auto *broadcastMode = dialog.findChild<QComboBox *>(QStringLiteral("dskYouTubeBroadcastMode"));
+	check(broadcastMode != nullptr, "YouTube target exposes the broadcast mode selector");
+	check(broadcastMode && !broadcastMode->isHidden(),
+	      "YouTube OAuth shows the broadcast mode selector");
+	check(broadcastMode && broadcastMode->currentData() == QStringLiteral("normal"),
+	      "YouTube target defaults to normal broadcast mode");
+	if (broadcastMode)
+		broadcastMode->setCurrentIndex(broadcastMode->findData(QStringLiteral("archive-rotation")));
 
 	auto *customApp = dialog.findChild<QCheckBox *>(QStringLiteral("dskUseCustomOAuthApp"));
 	auto *clientId = dialog.findChild<QLineEdit *>(QStringLiteral("dskOAuthClientId"));
 	auto *clientSecret = dialog.findChild<QLineEdit *>(QStringLiteral("dskOAuthClientSecret"));
 	if (!dsk::oauthHasBundledClientCredentials(dsk::TargetAuthMode::YouTubeOAuth)) {
+#ifdef DSK_PUBLISHER_RELEASE
+		check(false, "publisher releases require bundled YouTube OAuth credentials");
+		return;
+#endif
 		check(customApp && customApp->isHidden(),
 		      "unbundled builds hide the unavailable publisher-app selector");
 		check(clientId && !clientId->isHidden(),
@@ -742,6 +951,8 @@ void testYouTubeBundledOAuthUi()
 	dialog.fillTarget(bundled);
 	check(bundled.authMode == dsk::TargetAuthMode::YouTubeOAuth,
 	      "bundled YouTube login preserves the YouTube auth mode");
+	check(bundled.youtubeBroadcastMode == dsk::YouTubeBroadcastMode::ArchiveRotation,
+	      "target editor preserves archive rotation mode");
 	check(bundled.oauthClientId.isEmpty() && bundled.oauthClientSecret.isEmpty() &&
 	      bundled.oauthClientSecretRef.isEmpty(),
 	      "bundled publisher credentials are never copied into target settings");
@@ -756,6 +967,131 @@ void testYouTubeBundledOAuthUi()
 	check(custom.oauthClientId == "custom-client.apps.googleusercontent.com" &&
 	      custom.oauthClientSecret == "custom-secret",
 	      "custom Google OAuth mode persists explicitly entered credentials");
+}
+
+void testYouTubeOAuthExplainsDataUseWithoutExtraConsentGate()
+{
+	dsk::PlatformPresetRegistry platforms;
+	dsk::TargetEditDialog dialog(platforms);
+	dialog.setNewTargetDefaults(QStringLiteral("youtube-legal-consent"));
+
+	QComboBox *platform = nullptr;
+	for (QComboBox *combo : dialog.findChildren<QComboBox *>()) {
+		if (!platform && combo->findData(QStringLiteral("youtube")) >= 0)
+			platform = combo;
+	}
+	check(platform != nullptr,
+	      "YouTube legal consent test finds the platform selector");
+	if (!platform)
+		return;
+
+	platform->setCurrentIndex(platform->findData(QStringLiteral("youtube")));
+
+	QComboBox *authMode = nullptr;
+	for (QComboBox *combo : dialog.findChildren<QComboBox *>()) {
+		if (combo->findData(QStringLiteral("youtube-oauth")) >= 0) {
+			authMode = combo;
+			break;
+		}
+	}
+	check(authMode != nullptr,
+	      "YouTube legal consent test finds the login selector after selecting YouTube");
+	if (!authMode)
+		return;
+
+	authMode->setCurrentIndex(authMode->findData(QStringLiteral("youtube-oauth")));
+
+	auto *links = dialog.findChild<QLabel *>(QStringLiteral("dskYouTubeLegalLinks"));
+	auto *connectButton = dialog.findChild<QPushButton *>(QStringLiteral("dskConnectOAuth"));
+	check(dialog.findChild<QCheckBox *>(QStringLiteral("dskYouTubeDataConsent")) == nullptr,
+	      "YouTube OAuth does not add a redundant consent checkbox before Google's consent screen");
+	check(links != nullptr && links->openExternalLinks(),
+	      "YouTube OAuth shows externally openable policy links");
+	check(links && links->text().contains(QStringLiteral("YouTube Live")),
+	      "YouTube OAuth keeps a visible explanation of the Google data it accesses");
+	check(links && links->text().contains(QStringLiteral("https://dsk.dasoku.org/privacy")) &&
+		      links->text().contains(QStringLiteral("https://www.youtube.com/t/terms")) &&
+		      links->text().contains(QStringLiteral("https://policies.google.com/privacy")) &&
+		      links->text().contains(QStringLiteral("https://security.google.com/settings/security/permissions")),
+	      "YouTube OAuth exposes DSK privacy, YouTube terms, Google privacy, and permission controls");
+	check(connectButton && connectButton->isEnabled() && connectButton->text() == "Connect",
+	      "disconnected YouTube OAuth exposes one Connect button without a redundant consent gate");
+	check(dialog.findChild<QPushButton *>(QStringLiteral("dskDisconnectOAuth")) == nullptr,
+	      "YouTube OAuth does not add a second connection button");
+
+	authMode->setCurrentIndex(authMode->findData(QStringLiteral("manual-rtmp")));
+	check(links && links->isHidden(),
+	      "YouTube-specific policy links stay out of Manual RTMP mode");
+}
+
+void testYouTubeStreamSelectionAfterLogin()
+{
+	dsk::PlatformPresetRegistry platforms;
+	dsk::TargetEditDialog dialog(platforms);
+	dsk::OutputTarget input;
+	input.id = QStringLiteral("youtube-stream-selection");
+	input.name = QStringLiteral("New Target");
+	input.platformId = QStringLiteral("youtube");
+	input.authMode = dsk::TargetAuthMode::YouTubeOAuth;
+	input.serverUrl = QStringLiteral("rtmp://a.rtmp.youtube.com/live2");
+	dialog.setTarget(input);
+
+	auto *connector = dialog.findChild<dsk::OAuthConnector *>();
+	check(connector != nullptr, "YouTube stream selection test finds the OAuth connector");
+	if (!connector)
+		return;
+
+	dsk::OAuthConnectionResult result;
+	result.authMode = dsk::TargetAuthMode::YouTubeOAuth;
+	result.accountName = QStringLiteral("YouTube");
+	result.refreshToken = QStringLiteral("refresh-token");
+	result.youtubeStreams = {
+		{QStringLiteral("first-id"), QStringLiteral("Main stream"),
+		 QStringLiteral("rtmps://a.rtmps.youtube.com/live2"), QStringLiteral("secret-first-key"),
+		 QStringLiteral("inactive")},
+		{QStringLiteral("second-id"), QStringLiteral("Backup stream"),
+		 QStringLiteral("rtmp://b.rtmp.youtube.com/live2"), QStringLiteral("secret-second-key"),
+		 QStringLiteral("active")},
+	};
+	check(QMetaObject::invokeMethod(connector, "finished", Qt::DirectConnection,
+					Q_ARG(dsk::OAuthConnectionResult, result)),
+	      "YouTube OAuth result reaches the target editor");
+	auto *connectButton = dialog.findChild<QPushButton *>(QStringLiteral("dskConnectOAuth"));
+	check(connectButton && connectButton->text() == "Disconnect",
+	      "connected YouTube login turns the single connection button into Disconnect");
+
+	auto *streamSelector = dialog.findChild<QComboBox *>(QStringLiteral("dskYouTubeStream"));
+	check(streamSelector != nullptr, "YouTube login exposes a named stream selector");
+	check(streamSelector && !streamSelector->isHidden(), "YouTube OAuth shows the stream selector");
+	check(streamSelector && streamSelector->count() == 3,
+	      "YouTube stream selector contains manual entry and all reusable streams");
+	if (!streamSelector)
+		return;
+	for (int i = 0; i < streamSelector->count(); ++i) {
+		check(!streamSelector->itemText(i).contains(QStringLiteral("secret-first-key")) &&
+			      !streamSelector->itemText(i).contains(QStringLiteral("secret-second-key")),
+		      "YouTube stream selector never displays stream keys");
+	}
+	check(streamSelector->currentIndex() == 1, "a fresh YouTube login selects the first reusable stream");
+
+	streamSelector->setCurrentIndex(2);
+	dsk::OutputTarget selected;
+	dialog.fillTarget(selected);
+	check(selected.serverUrl == QStringLiteral("rtmp://b.rtmp.youtube.com/live2"),
+	      "selecting a YouTube stream applies its ingestion server");
+	check(selected.streamKey == QStringLiteral("secret-second-key"),
+	      "selecting a YouTube stream applies its stream key");
+
+	input.streamKey = QStringLiteral("existing-manual-key");
+	dialog.setTarget(input);
+	check(QMetaObject::invokeMethod(connector, "finished", Qt::DirectConnection,
+					Q_ARG(dsk::OAuthConnectionResult, result)),
+	      "a second YouTube OAuth result reaches the target editor");
+	dialog.fillTarget(selected);
+	check(streamSelector->currentIndex() == 0,
+	      "a non-matching saved YouTube key keeps manual selection after reconnect");
+	check(selected.streamKey == QStringLiteral("existing-manual-key"),
+	      "YouTube stream lookup never overwrites a non-matching saved key");
 }
 
 void testKickPublisherOAuthUiAndMigration()
@@ -779,13 +1115,12 @@ void testKickPublisherOAuthUiAndMigration()
 	auto *clientId = dialog.findChild<QLineEdit *>(QStringLiteral("dskOAuthClientId"));
 	auto *clientSecret = dialog.findChild<QLineEdit *>(QStringLiteral("dskOAuthClientSecret"));
 	auto *connectButton = dialog.findChild<QPushButton *>(QStringLiteral("dskConnectOAuth"));
-	auto *disconnectButton = dialog.findChild<QPushButton *>(QStringLiteral("dskDisconnectOAuth"));
 	check(clientId && clientId->isHidden(), "Kick publisher login hides the user Client ID field");
 	check(clientSecret && clientSecret->isHidden(), "Kick publisher login hides the user Client Secret field");
-	check(connectButton && connectButton->isEnabled() && connectButton->text() == "Reconnect Kick",
-	      "connected Kick publisher login exposes one clear Reconnect Kick action");
-	check(disconnectButton && !disconnectButton->isHidden() && disconnectButton->isEnabled(),
-	      "connected Kick publisher login exposes a Disconnect action");
+	check(connectButton && connectButton->isEnabled() && connectButton->text() == "Disconnect",
+	      "connected Kick login turns the single connection button into Disconnect");
+	check(dialog.findChild<QPushButton *>(QStringLiteral("dskDisconnectOAuth")) == nullptr,
+	      "Kick login does not add a second connection button");
 
 	dsk::OutputTarget accepted;
 	dialog.fillTarget(accepted);
@@ -796,14 +1131,40 @@ void testKickPublisherOAuthUiAndMigration()
 	      "Kick publisher login removes obsolete desktop OAuth credentials");
 	check(accepted.streamKey == input.streamKey, "Kick publisher login preserves the retrieved stream key");
 
-	check(QMetaObject::invokeMethod(&dialog, "disconnectOAuthAccount", Qt::DirectConnection),
-	      "Kick Disconnect action is invokable");
+	connectButton->click();
 	dialog.fillTarget(accepted);
 	check(accepted.authAccountName.isEmpty(), "Kick Disconnect clears the saved account label");
 	check(accepted.authCredentialRef.isEmpty(), "Kick Disconnect clears the stream key reference");
 	check(accepted.streamKey.isEmpty(), "Kick Disconnect clears the stream key");
-	check(disconnectButton->isHidden(), "Kick Disconnect action hides after local disconnection");
-	check(connectButton->text() == "Connect Kick", "Kick Disconnect returns the action to Connect Kick");
+	check(connectButton->text() == "Connect", "Kick Disconnect returns the same button to Connect");
+}
+
+void testOfficialKickBadgeAsset()
+{
+	const QImage image(QStringLiteral("data/ui/kick-icon-green.png"));
+	check(!image.isNull(), "official Kick badge asset is readable");
+	check(image.hasAlphaChannel(), "official Kick badge preserves its transparent background");
+
+	int greenPixelCount = 0;
+	int opaqueNonGreenPixelCount = 0;
+	for (int y = 0; y < image.height(); ++y) {
+		for (int x = 0; x < image.width(); ++x) {
+			const QColor pixel = image.pixelColor(x, y);
+			if (pixel.alpha() < 200)
+				continue;
+			if (pixel.green() >= 230 && pixel.red() <= 100 && pixel.blue() <= 100)
+				++greenPixelCount;
+			else
+				++opaqueNonGreenPixelCount;
+		}
+	}
+	check(greenPixelCount > 1000, "official Kick badge contains the expected green mark");
+	check(opaqueNonGreenPixelCount == 0,
+	      "official Kick badge remains unmodified and contains no recolored opaque pixels");
+
+	const QByteArray previewPath = qgetenv("DSK_UI_PREVIEW_PATH");
+	if (!previewPath.isEmpty())
+		check(image.save(QString::fromLocal8Bit(previewPath)), "official Kick preview can be saved");
 }
 
 } // namespace
@@ -811,6 +1172,7 @@ void testKickPublisherOAuthUiAndMigration()
 int main(int argc, char **argv)
 {
 	QApplication app(argc, argv);
+	qputenv("DSK_UI_TEST_LOCALE", QByteArrayLiteral("en-US"));
 
 	const auto run = [](const char *name, auto test) {
 		std::cerr << "RUN: " << name << '\n';
@@ -818,6 +1180,9 @@ int main(int argc, char **argv)
 		std::cerr << "DONE: " << name << '\n';
 	};
 	run("target add defaults", testTargetEditDialogAddDefaults);
+	run("canvas toolbar actual geometry", testCanvasToolbarActualWidgetGeometry);
+	run("independent canvas output selection", testIndependentCanvasOutputSelection);
+	run("target localization and advanced settings", testTargetEditDialogLocalizationAndAdvancedSettings);
 	run("clear vertical preview selection", testListSelectionCanBeClearedForPreviewBackgroundClick);
 	run("scene routing hidden by default", testSceneRoutingControlsAreHiddenByDefault);
 	run("custom server preservation", testTargetEditDialogPreservesCustomServerAcrossPlatformChange);
@@ -832,9 +1197,13 @@ int main(int argc, char **argv)
 	run("scrollable form", testTargetEditDialogUsesScrollableForm);
 	run("refresh rows hide before deferred delete", testRefreshRowsHideBeforeDeferredDelete);
 	run("unsupported OAuth mode", testOAuthConnectorRejectsUnsupportedMode);
+	run("OAuth interactive timeout", testOAuthConnectorAllowsInteractiveVerificationTime);
 	run("Twitch publisher OAuth UI", testTwitchPublisherOAuthUiAndMigration);
 	run("Kick publisher OAuth UI", testKickPublisherOAuthUiAndMigration);
+	run("official Kick badge asset", testOfficialKickBadgeAsset);
 	run("YouTube bundled OAuth UI", testYouTubeBundledOAuthUi);
+	run("YouTube OAuth data-use disclosure", testYouTubeOAuthExplainsDataUseWithoutExtraConsentGate);
+	run("YouTube stream selection", testYouTubeStreamSelectionAfterLogin);
 
 	if (failures > 0) {
 		std::cerr << failures << " UI smoke test checks failed.\n";

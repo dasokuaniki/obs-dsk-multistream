@@ -17,15 +17,26 @@ enum class YouTubeBroadcastSelectionState {
 	PreferredBroadcastUnavailable,
 };
 
+enum class YouTubeBroadcastSelectionMode {
+	ActiveSignal,
+	Preflight,
+};
+
 struct YouTubeBroadcastSelection {
 	YouTubeBroadcastSelectionState state = YouTubeBroadcastSelectionState::NoActiveBroadcast;
 	QJsonObject broadcast;
 	QVector<QJsonObject> candidates;
+	QString streamKey;
 };
 
 YouTubeBroadcastSelection selectYouTubeBroadcast(const QJsonArray &broadcasts,
 						  const QHash<QString, QJsonObject> &streamsById,
 						  const QString &targetStreamKey,
-						  const QString &preferredBroadcastId = {});
+						  const QString &preferredBroadcastId = {},
+						  YouTubeBroadcastSelectionMode mode =
+							  YouTubeBroadcastSelectionMode::ActiveSignal);
+
+bool youtubeHasConflictingAutoStart(const QVector<QJsonObject> &candidates,
+				    const QString &selectedBroadcastId);
 
 } // namespace dsk

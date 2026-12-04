@@ -6,6 +6,7 @@
 #include <QWidget>
 
 class QPushButton;
+class QLabel;
 class QStackedWidget;
 class QShowEvent;
 class QTableWidget;
@@ -41,6 +42,7 @@ private:
 	QString targetIdForRow(int row) const;
 	void showPage(QWidget *page, const QString &title);
 	void updateDockTitle(const QString &pageTitle);
+	void editTargetById(const QString &id);
 
 	OutputManager *manager_ = nullptr;
 	QTableWidget *table_ = nullptr;
@@ -49,6 +51,7 @@ private:
 	StreamControlsDock *streamControls_ = nullptr;
 	SceneRouterDock *sceneRouter_ = nullptr;
 	QToolButton *menuButton_ = nullptr;
+	QLabel *pageLabel_ = nullptr;
 	QPushButton *editButton_ = nullptr;
 	QPushButton *removeButton_ = nullptr;
 	VisibleRefreshGate targetRefreshGate_;

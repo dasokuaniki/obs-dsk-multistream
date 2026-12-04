@@ -13,13 +13,18 @@
 #include "core/vertical-layout-geometry.hpp"
 #include "core/youtube-api-warning.hpp"
 #include "core/youtube-broadcast-selector.hpp"
+#include "core/youtube-archive-rotation.hpp"
+#include "core/youtube-stream-options.hpp"
 #include "ui/stream-controls-state.hpp"
 #include "core/stable-id-order.hpp"
 #include "ui/vertical-source-icon.hpp"
 #include "ui/visible-refresh-gate.hpp"
 #include "ui/vertical-layout-metrics.hpp"
+#include "ui/vertical-toolbar-layout.hpp"
 
 #include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -42,6 +47,7 @@ static_assert(dsk::VerticalPreviewMinimumWidth == 110);
 static_assert(dsk::VerticalPreviewMinimumHeight == 195);
 static_assert(dsk::VerticalPreviewMinimumHeight * 9 == dsk::VerticalPreviewMinimumWidth * 16 - 5,
 	      "vertical preview minimum should remain approximately 9:16");
+static_assert(dsk::VerticalToolbarCompactWidth == 280);
 
 void check(bool condition, const char *message)
 {
@@ -96,6 +102,16 @@ void testOutputTargetHelpers()
 	check(platformSupportsAuthMode("youtube", TargetAuthMode::YouTubeOAuth), "YouTube supports YouTube OAuth");
 	check(platformSupportsAuthMode("kick", TargetAuthMode::KickOAuth), "Kick supports Kick OAuth");
 	check(!platformSupportsAuthMode("kick", TargetAuthMode::TwitchOAuth), "Kick does not support Twitch OAuth");
+	check(youtubeBroadcastModeToString(YouTubeBroadcastMode::Normal) == "normal",
+	      "normal YouTube broadcast mode string");
+	check(youtubeBroadcastModeToString(YouTubeBroadcastMode::ArchiveRotation) == "archive-rotation",
+	      "archive rotation YouTube broadcast mode string");
+	check(youtubeBroadcastModeFromString("archive-rotation") == YouTubeBroadcastMode::ArchiveRotation,
+	      "archive rotation YouTube broadcast mode parse");
+	check(youtubeBroadcastModeDisplayName(YouTubeBroadcastMode::ArchiveRotation) == "Archive rotation",
+	      "archive rotation display name stays compact for narrow OBS docks");
+	check(youtubeBroadcastModeFromString("unknown") == YouTubeBroadcastMode::Normal,
+	      "unknown YouTube broadcast mode defaults normal");
 
 	OutputTarget legacyTwitch;
 	legacyTwitch.authMode = TargetAuthMode::TwitchOAuth;
@@ -168,7 +184,7 @@ void testOutputTargetHelpers()
 	legacyTikTok.platformId = "tiktok";
 	legacyTikTok.serverUrl = "rtmp://push.tiktokcdn.com/live";
 	check(!validateOutputTargetConfig(legacyTikTok, &error), "legacy generic TikTok URL fails validation");
-	check(error == "TikTok needs the server URL shown in TikTok LIVE setup.",
+	check(error == "The legacy generic RTMP URL cannot be used. Paste the server URL issued for this stream.",
 	      "legacy generic TikTok URL explains how to get the correct server");
 	legacyTikTok.serverUrl = "rtmps://live.tiktok.example/live";
 	check(validateOutputTargetConfig(legacyTikTok, &error), "TikTok accepts a server supplied by LIVE setup");
@@ -178,6 +194,13 @@ void testOutputTargetHelpers()
 	emptyKey.streamKey = " ";
 	check(!validateOutputTargetConfig(emptyKey, &error), "empty stream key fails validation");
 	check(error == "Stream key is empty.", "empty stream key error");
+
+	OutputTarget youtubeOAuthWithoutSavedKey = emptyKey;
+	youtubeOAuthWithoutSavedKey.platformId = QStringLiteral("youtube");
+	youtubeOAuthWithoutSavedKey.authMode = TargetAuthMode::YouTubeOAuth;
+	check(validateOutputTargetConfig(youtubeOAuthWithoutSavedKey, &error),
+	      "YouTube OAuth target can resolve its selected broadcast key at start time");
+	check(error.isEmpty(), "YouTube OAuth target without a saved key has no validation error");
 
 	OutputTarget savedKey = emptyKey;
 	savedKey.authCredentialRef = "DSK Multistream/stream-key/saved";
@@ -197,6 +220,17 @@ void testOutputTargetHelpers()
 	mismatchedLogin.authMode = TargetAuthMode::TwitchOAuth;
 	check(!validateOutputTargetConfig(mismatchedLogin, &error), "mismatched login mode fails validation");
 	check(error == "Login mode does not match the selected platform.", "mismatched login error");
+
+	OutputTarget invalidArchiveRotation = valid;
+	invalidArchiveRotation.youtubeBroadcastMode = YouTubeBroadcastMode::ArchiveRotation;
+	check(!validateOutputTargetConfig(invalidArchiveRotation, &error),
+	      "archive rotation rejects a non-YouTube target");
+	invalidArchiveRotation.platformId = "youtube";
+	check(!validateOutputTargetConfig(invalidArchiveRotation, &error),
+	      "archive rotation rejects manual YouTube RTMP");
+	invalidArchiveRotation.authMode = TargetAuthMode::YouTubeOAuth;
+	check(validateOutputTargetConfig(invalidArchiveRotation, &error),
+	      "archive rotation accepts YouTube OAuth");
 
 	OutputTarget noStart = valid;
 	noStart.id = "no-start";
@@ -523,6 +557,7 @@ void testSettingsCodec()
 	target.name = "YouTube vertical";
 	target.platformId = "youtube";
 	target.authMode = TargetAuthMode::YouTubeOAuth;
+	target.youtubeBroadcastMode = YouTubeBroadcastMode::ArchiveRotation;
 	target.authAccountName = "channel@example.test";
 	target.authCredentialRef = "dsk/youtube/target-1";
 	target.oauthClientId = "oauth-client-id";
@@ -552,6 +587,8 @@ void testSettingsCodec()
 	check(decodedTarget.name == target.name, "target codec preserves name");
 	check(decodedTarget.platformId == target.platformId, "target codec preserves platform");
 	check(decodedTarget.authMode == target.authMode, "target codec preserves auth mode");
+	check(decodedTarget.youtubeBroadcastMode == target.youtubeBroadcastMode,
+	      "target codec preserves YouTube broadcast mode");
 	check(decodedTarget.authAccountName == target.authAccountName, "target codec preserves auth account");
 	check(decodedTarget.authCredentialRef == target.authCredentialRef, "target codec preserves auth credential ref");
 	check(decodedTarget.oauthClientId == target.oauthClientId, "target codec preserves OAuth client id");
@@ -583,6 +620,8 @@ void testSettingsCodec()
 	check(minimalTarget.name == "Untitled", "target codec defaults missing name");
 	check(minimalTarget.platformId == "custom", "target codec defaults missing platform");
 	check(minimalTarget.authMode == TargetAuthMode::ManualRtmp, "target codec defaults manual auth");
+	check(minimalTarget.youtubeBroadcastMode == YouTubeBroadcastMode::Normal,
+	      "target codec defaults YouTube broadcast mode to normal");
 	check(minimalTarget.encoderGroup == EncoderGroup::DskHorizontal, "target codec defaults unknown encoder group");
 	check(minimalTarget.useSharedEncoder, "target codec defaults shared encoder");
 	check(!minimalTarget.autoStartWithObs, "target codec defaults OBS auto-start off");
@@ -727,13 +766,12 @@ void testSettingsCodec()
 void testPlatformRegistry()
 {
 	dsk::PlatformPresetRegistry registry;
-	check(registry.presets().size() == 5, "registry has five presets");
+	check(registry.presets().size() == 4, "registry has four public presets");
 	check(registry.presetById("twitch").defaultServer == "rtmp://live.twitch.tv/app", "Twitch default server");
 	check(registry.presetById("youtube").defaultServer == "rtmp://a.rtmp.youtube.com/live2", "YouTube default server");
 	check(registry.presetById("kick").defaultServer.startsWith("rtmps://"), "Kick uses RTMPS");
-	check(registry.presetById("tiktok").verticalCommon, "TikTok marked vertical common");
-	check(registry.presetById("tiktok").recommendedOutput == "dsk-vertical", "TikTok recommends vertical output");
 	check(registry.presetById("youtube").horizontalBitrateKbps >= 6000, "YouTube horizontal bitrate present");
+	check(registry.presetById("tiktok").id == "custom", "removed legacy platform falls back to Manual RTMP");
 	check(registry.presetById("missing").id == "custom", "missing preset falls back to custom");
 }
 
@@ -752,6 +790,7 @@ void testOAuthProviders()
 		twitch, QUrl("http://localhost:17371/callback"), "state-value", "challenge-value");
 	const QUrlQuery twitchRelayQuery(twitchRelayUrl);
 	check(twitchRelayUrl.scheme() == "https", "Twitch publisher relay uses HTTPS");
+	check(twitchRelayUrl.host() == "auth.dasoku.org", "Twitch publisher relay uses the permanent OAuth domain");
 	check(twitchRelayUrl.path() == "/v1/twitch/authorize", "Twitch publisher relay authorize path");
 	check(twitchRelayQuery.queryItemValue("profile") == "multistream", "Twitch relay URL pins the multistream profile");
 	check(twitchRelayQuery.queryItemValue("redirect_uri") == "http://localhost:17371/callback",
@@ -916,6 +955,20 @@ void testYouTubeApiWarningHelpers()
 	      "multiple broadcasts are selected in DSK Streaming");
 	check(!userFacingYouTubeApiWarningText(youtube.lastError).contains("YouTube Studio"),
 	      "multiple broadcasts do not send users to YouTube Studio for selection");
+	check(userFacingYouTubePreflightWarningText(youtube.lastError).contains("before video is sent"),
+	      "preflight multiple-broadcast text does not claim RTMP is already connected");
+
+	youtube.lastError = "YouTube previous broadcast reuse failed while binding the reusable stream";
+	check(targetHasYouTubeApiWarning(youtube), "previous broadcast reuse failure is an API warning");
+	check(userFacingYouTubePreflightWarningText(youtube.lastError).contains("previous settings"),
+	      "previous broadcast reuse failure has a specific preflight explanation");
+	check(liveYouTubeApiWarningRowText(youtube.lastError).contains("reuse failed"),
+	      "previous broadcast reuse failure has a specific row status");
+
+	youtube.lastError =
+		"YouTube broadcast start blocked: another broadcast using this stream key has Auto-start enabled";
+	check(userFacingYouTubePreflightWarningText(youtube.lastError).contains("Video was not sent"),
+	      "preflight Auto-start conflict text confirms that no video left OBS");
 
 	youtube.lastError = "YouTube broadcast start blocked: selected broadcast is no longer available";
 	check(targetHasYouTubeApiWarning(youtube), "unavailable selected broadcast is API warning");
@@ -932,6 +985,13 @@ void testYouTubeApiWarningHelpers()
 	      "truncated broadcast lookup fails closed with corrective guidance");
 	check(liveYouTubeApiWarningRowText(youtube.lastError) == "Live signal - broadcast list too large",
 	      "truncated broadcast lookup has a focused live row label");
+
+	youtube.lastError = "YouTube archive rotation failed: next broadcast creation failed";
+	check(targetHasLiveYouTubeApiWarning(youtube), "archive rotation failure is a live YouTube warning");
+	check(userFacingYouTubeApiWarningText(youtube.lastError).contains("remains live"),
+	      "archive rotation warning confirms that the current frame is safe");
+	check(liveYouTubeApiWarningRowText(youtube.lastError) == "YouTube Live - retrying",
+	      "archive rotation warning keeps the live state visible");
 
 	OutputTarget twitch = youtube;
 	twitch.platformId = "twitch";
@@ -996,6 +1056,17 @@ void testOutputSignalPolicy()
 		check(!dsk::shouldIgnoreOutputSignalDuringPendingRelease(signal),
 		      qPrintable(QStringLiteral("pending output release preserves %1 cleanup signals").arg(signal)));
 	}
+
+	check(dsk::shouldRetryYouTubePreferredBroadcastAfterRtmp(false, true, 0),
+	      "a newly connected RTMP signal retries a transient missing preferred YouTube broadcast");
+	check(dsk::shouldRetryYouTubePreferredBroadcastAfterRtmp(false, true, 4),
+	      "the preferred YouTube broadcast remains retryable through the propagation window");
+	check(!dsk::shouldRetryYouTubePreferredBroadcastAfterRtmp(false, true, 5),
+	      "the preferred YouTube broadcast retry window is bounded");
+	check(!dsk::shouldRetryYouTubePreferredBroadcastAfterRtmp(true, true, 0),
+	      "preflight never retries an unavailable explicit YouTube broadcast");
+	check(!dsk::shouldRetryYouTubePreferredBroadcastAfterRtmp(false, false, 0),
+	      "a missing RTMP signal never hides an unavailable YouTube broadcast");
 }
 
 void testStreamControlsState()
@@ -1029,6 +1100,78 @@ void testStreamControlsState()
 	target.enabled = true;
 	target.startWithAll = false;
 	check(!dsk::targetCanStartWithAll(target, runtime), "excluded target does not enable Start All");
+
+	dsk::OutputTarget twitch;
+	twitch.platformId = QStringLiteral("twitch");
+	twitch.enabled = true;
+	twitch.startWithAll = true;
+	check(dsk::targetCanStartWithAll(twitch, runtime, false),
+	      "an independent Twitch target remains eligible outside Dual Format");
+	check(!dsk::targetCanStartWithAll(twitch, runtime, true),
+	      "Dual Format excludes the independent Twitch target from Start All");
+	check(!dsk::targetBlocksStartAll(twitch, runtime, true),
+	      "a suppressed Twitch target cannot block other Start All destinations");
+	check(dsk::shouldSuppressIndependentTwitchTarget(twitch, true),
+	      "Dual Format suppresses independent Twitch transport");
+	check(dsk::shouldBlockIndependentTwitchStart(twitch, true, false),
+	      "Dual Format blocks a new independent Twitch start");
+	check(!dsk::shouldBlockIndependentTwitchStart(twitch, true, true),
+	      "Dual Format keeps an already-running independent Twitch target stoppable");
+	twitch.platformId = QStringLiteral("youtube");
+	check(!dsk::shouldSuppressIndependentTwitchTarget(twitch, true),
+	      "Dual Format does not suppress non-Twitch targets");
+
+	check(dsk::twitchDualFormatState(QStringLiteral("youtube"), true, QStringLiteral("canvas-1"),
+					 QStringLiteral("canvas-1")) == dsk::TwitchDualFormatState::NotTwitch,
+	      "a non-Twitch OBS service cannot enter Twitch Dual Format");
+	check(dsk::twitchDualFormatState(QStringLiteral("twitch"), true, QStringLiteral("canvas-1"), {}) ==
+		      dsk::TwitchDualFormatState::VerticalCanvasUnavailable,
+	      "Twitch Dual Format requires a prepared DSK Vertical canvas");
+	check(dsk::twitchDualFormatState(QStringLiteral("twitch"), false, QStringLiteral("canvas-1"),
+					 QStringLiteral("canvas-1")) ==
+		      dsk::TwitchDualFormatState::EnhancedBroadcastingDisabled,
+	      "Twitch Dual Format requires Enhanced Broadcasting");
+	check(dsk::twitchDualFormatState(QStringLiteral("twitch"), true, QStringLiteral("other-canvas"),
+					 QStringLiteral("canvas-1")) ==
+		      dsk::TwitchDualFormatState::VerticalCanvasNotSelected,
+	      "Twitch Dual Format requires DSK Vertical as Additional Canvas");
+	check(dsk::twitchDualFormatState(QStringLiteral("twitch"), true, QStringLiteral("canvas-1"),
+					 QStringLiteral("canvas-1")) == dsk::TwitchDualFormatState::Ready,
+	      "matching Twitch Enhanced Broadcasting settings enable Dual Format");
+	check(dsk::isObsNativeTwitchService(QStringLiteral("Twitch"), QStringLiteral("rtmp_common"),
+					    QStringLiteral("rtmp_common")),
+	      "the OBS built-in Twitch service is recognized as native Twitch");
+	check(!dsk::isObsNativeTwitchService(QStringLiteral("Twitch"), QStringLiteral("rtmp_custom"),
+					     QStringLiteral("rtmp_custom")),
+	      "a custom RTMP service is not treated as OBS native Twitch");
+	check(!dsk::isObsNativeTwitchService(QStringLiteral("My Twitch Backup"), QStringLiteral("rtmp_common"),
+					     QStringLiteral("rtmp_common")),
+	      "a Twitch substring does not impersonate the OBS native Twitch service");
+
+	twitch.platformId = QStringLiteral("custom");
+	twitch.authMode = dsk::TargetAuthMode::ManualRtmp;
+	twitch.serverUrl = QStringLiteral("rtmp://live.twitch.tv/app");
+	check(dsk::isTwitchOutputTarget(twitch),
+	      "a custom manual target using Twitch's canonical ingest host is recognized as Twitch");
+	twitch.serverUrl = QStringLiteral("rtmps://iad05.contribute.live-video.net/app");
+	check(dsk::isTwitchOutputTarget(twitch),
+	      "a custom manual target using a regional Twitch ingest host is recognized as Twitch");
+	twitch.platformId = QStringLiteral("kick");
+	twitch.authMode = dsk::TargetAuthMode::KickOAuth;
+	twitch.serverUrl = QStringLiteral("rtmps://example.global-contribute.live-video.net/app");
+	check(!dsk::isTwitchOutputTarget(twitch),
+	      "an explicit Kick OAuth target is not reclassified as Twitch by its shared ingest host");
+	twitch.platformId = QStringLiteral("custom");
+	twitch.authMode = dsk::TargetAuthMode::ManualRtmp;
+	twitch.serverUrl = QStringLiteral("rtmps://live.twitch.tv.example.invalid/app");
+	check(!dsk::isTwitchOutputTarget(twitch),
+	      "a lookalike Twitch hostname is not classified as Twitch");
+	check(dsk::shouldDeferVerticalCanvasRelease(true, false),
+	      "an active native Dual Format stream defers vertical canvas release");
+	check(!dsk::shouldDeferVerticalCanvasRelease(true, true),
+	      "OBS shutdown may release the vertical canvas after outputs are stopping");
+	check(!dsk::shouldDeferVerticalCanvasRelease(false, false),
+	      "an idle native stream does not defer vertical canvas release");
 
 	check(dsk::obsNativeCanStartWithAll(true, false, false), "idle OBS native stream enables Start All");
 	check(!dsk::obsNativeCanStartWithAll(true, false, true),
@@ -1135,7 +1278,7 @@ void testDataFiles()
 	const QJsonObject root = document.object();
 	check(root.value("schemaVersion").toInt() == 1, "platform preset schema version");
 	const QJsonArray platforms = root.value("platforms").toArray();
-	check(platforms.size() == 5, "platform preset json has five platforms");
+	check(platforms.size() == 4, "platform preset json has four public platforms");
 	dsk::PlatformPresetRegistry registry;
 	check(registry.presets().size() == platforms.size(), "runtime registry and preset json have the same size");
 
@@ -1176,8 +1319,9 @@ void testDataFiles()
 		      qPrintable(QString("runtime vertical flag matches json for %1").arg(id)));
 	}
 
-	for (const QString &required : {"twitch", "youtube", "kick", "tiktok", "custom"})
+	for (const QString &required : {"twitch", "youtube", "kick", "custom"})
 		check(ids.contains(required), qPrintable(QString("required platform %1 exists").arg(required)));
+	check(!ids.contains("tiktok"), "public presets do not advertise a dedicated TikTok target");
 
 	const QSet<QString> en = localeKeys("data/locale/en-US.ini");
 	const QSet<QString> ja = localeKeys("data/locale/ja-JP.ini");
@@ -1221,6 +1365,16 @@ void testYouTubeBroadcastSelection()
 	      "one active YouTube broadcast is selected without a stream key");
 	check(selection.broadcast.value(QStringLiteral("id")).toString() == QStringLiteral("broadcast-a"),
 	      "YouTube selection returns the matching broadcast object");
+	selection = selectYouTubeBroadcast(one,
+				   streams,
+				   QStringLiteral("stale-saved-key"),
+				   {},
+				   YouTubeBroadcastSelectionMode::Preflight);
+	check(selection.state == YouTubeBroadcastSelectionState::Selected &&
+		      selection.broadcast.value(QStringLiteral("id")).toString() == QStringLiteral("broadcast-a"),
+	      "YouTube preflight selects the only eligible broadcast even when the saved key is stale");
+	check(selection.streamKey == QStringLiteral("key-a"),
+	      "YouTube preflight returns the selected broadcast's stream key for the RTMP session");
 
 	QJsonArray two = one;
 	two.push_back(youtubeTestBroadcast(QStringLiteral("broadcast-b"), QStringLiteral("stream-b")));
@@ -1233,9 +1387,35 @@ void testYouTubeBroadcastSelection()
 	      "stream key selects exactly one active YouTube broadcast");
 	check(selection.candidates.size() == 1,
 	      "YouTube selection exposes the matching broadcast candidate");
+	selection = selectYouTubeBroadcast(two,
+				   streams,
+				   QStringLiteral("key-b"),
+				   {},
+				   YouTubeBroadcastSelectionMode::Preflight);
+	check(selection.state == YouTubeBroadcastSelectionState::MultipleActiveBroadcasts &&
+		      selection.candidates.size() == 2,
+	      "YouTube preflight always asks for a choice when more than one broadcast is eligible");
 	selection = selectYouTubeBroadcast(two, streams, QStringLiteral("missing-key"));
 	check(selection.state == YouTubeBroadcastSelectionState::NoStreamKeyMatch,
 	      "active YouTube broadcasts with a different key are rejected");
+	selection = selectYouTubeBroadcast(two,
+				   streams,
+				   QStringLiteral("missing-key"),
+				   {},
+				   YouTubeBroadcastSelectionMode::Preflight);
+	check(selection.state == YouTubeBroadcastSelectionState::MultipleActiveBroadcasts &&
+		      selection.candidates.size() == 2,
+	      "YouTube preflight asks for a broadcast choice when no saved key matches multiple broadcasts");
+	selection = selectYouTubeBroadcast(two,
+				   streams,
+				   QStringLiteral("stale-saved-key"),
+				   QStringLiteral("broadcast-b"),
+				   YouTubeBroadcastSelectionMode::Preflight);
+	check(selection.state == YouTubeBroadcastSelectionState::Selected &&
+		      selection.broadcast.value(QStringLiteral("id")).toString() == QStringLiteral("broadcast-b"),
+	      "YouTube preflight honors an explicit broadcast choice independently of the saved key");
+	check(selection.streamKey == QStringLiteral("key-b"),
+	      "YouTube preflight returns the explicitly selected broadcast's stream key");
 
 	QHash<QString, QJsonObject> duplicateKeyStreams = streams;
 	duplicateKeyStreams[QStringLiteral("stream-b")] =
@@ -1255,6 +1435,45 @@ void testYouTubeBroadcastSelection()
 	check(selection.state == YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable &&
 		      selection.broadcast.isEmpty() && selection.candidates.size() == 2,
 	      "a missing explicit YouTube broadcast choice never falls back to another broadcast");
+
+	QHash<QString, QJsonObject> inactiveDuplicateKeyStreams;
+	inactiveDuplicateKeyStreams.insert(
+		QStringLiteral("stream-a"),
+		youtubeTestStream(QStringLiteral("stream-a"), QStringLiteral("key-a"), QStringLiteral("inactive")));
+	inactiveDuplicateKeyStreams.insert(
+		QStringLiteral("stream-b"),
+		youtubeTestStream(QStringLiteral("stream-b"), QStringLiteral("key-a"), QStringLiteral("inactive")));
+	selection = selectYouTubeBroadcast(two,
+					   inactiveDuplicateKeyStreams,
+					   QStringLiteral("key-a"),
+					   QStringLiteral("broadcast-b"));
+	check(selection.state == YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable,
+	      "normal YouTube selection still waits until RTMP makes the selected stream active");
+	selection = selectYouTubeBroadcast(two,
+					   inactiveDuplicateKeyStreams,
+					   QStringLiteral("key-a"),
+					   QStringLiteral("broadcast-b"),
+					   YouTubeBroadcastSelectionMode::Preflight);
+	check(selection.state == YouTubeBroadcastSelectionState::Selected &&
+		      selection.broadcast.value(QStringLiteral("id")).toString() == QStringLiteral("broadcast-b") &&
+		      selection.candidates.size() == 2,
+	      "YouTube preflight resolves the selected broadcast before RTMP makes the reusable stream active");
+
+	QJsonArray conflictingAutoStart = two;
+	QJsonObject firstConflict = conflictingAutoStart.at(0).toObject();
+	QJsonObject firstConflictDetails = firstConflict.value(QStringLiteral("contentDetails")).toObject();
+	firstConflictDetails.insert(QStringLiteral("enableAutoStart"), true);
+	firstConflict.insert(QStringLiteral("contentDetails"), firstConflictDetails);
+	conflictingAutoStart.replace(0, firstConflict);
+	selection = selectYouTubeBroadcast(conflictingAutoStart,
+					   inactiveDuplicateKeyStreams,
+					   QStringLiteral("key-a"),
+					   QStringLiteral("broadcast-b"),
+					   YouTubeBroadcastSelectionMode::Preflight);
+	check(youtubeHasConflictingAutoStart(selection.candidates, QStringLiteral("broadcast-b")),
+	      "YouTube preflight blocks RTMP while a non-selected broadcast can auto-start on the same stream key");
+	check(!youtubeHasConflictingAutoStart(selection.candidates, QStringLiteral("broadcast-a")),
+	      "the selected broadcast's own Auto-start setting is not treated as a conflict");
 
 	QJsonArray completedChoice{
 		youtubeTestBroadcast(QStringLiteral("broadcast-a"), QStringLiteral("stream-a")),
@@ -1289,9 +1508,310 @@ void testYouTubeBroadcastSelection()
 	}
 }
 
+void testYouTubeArchiveRotationHelpers()
+{
+	using namespace dsk;
+
+	const qint64 startMs = 1'700'000'000'000LL;
+	const bool hadRotationOverride = qEnvironmentVariableIsSet("DSK_YOUTUBE_ARCHIVE_ROTATION_MINUTES");
+	const QByteArray originalRotationOverride = qgetenv("DSK_YOUTUBE_ARCHIVE_ROTATION_MINUTES");
+	qunsetenv("DSK_YOUTUBE_ARCHIVE_ROTATION_MINUTES");
+	check(youtubeArchiveRotationIntervalMs() == YouTubeArchiveRotationIntervalMs,
+	      "YouTube archive rotation defaults to 11 hours 30 minutes");
+	check(youtubeArchiveRotationDeadlineMs(startMs) == startMs + YouTubeArchiveRotationIntervalMs,
+	      "YouTube archive rotation uses an 11 hour 30 minute deadline");
+	check(youtubeArchiveRotationDelayMs(startMs, startMs + 60'000) ==
+		      YouTubeArchiveRotationIntervalMs - 60'000,
+	      "YouTube archive rotation delay accounts for elapsed broadcast time");
+	check(youtubeArchiveRotationDelayMs(startMs, startMs + YouTubeArchiveRotationIntervalMs - 1) == 1,
+	      "YouTube archive rotation does not start one millisecond before the boundary");
+	check(youtubeArchiveRotationDelayMs(startMs, startMs + YouTubeArchiveRotationIntervalMs) == 0,
+	      "YouTube archive rotation starts exactly at the 11 hour 30 minute boundary");
+	check(youtubeArchiveRotationDelayMs(startMs, startMs + YouTubeArchiveRotationIntervalMs + 1) == 0,
+	      "overdue YouTube archive rotation runs immediately");
+	qputenv("DSK_YOUTUBE_ARCHIVE_ROTATION_MINUTES", QByteArrayLiteral("60"));
+	check(youtubeArchiveRotationIntervalMs() == 60 * 60 * 1000LL,
+	      "YouTube archive rotation accepts a one-hour development override");
+	check(youtubeArchiveRotationDeadlineMs(startMs) == startMs + 60 * 60 * 1000LL,
+	      "YouTube archive rotation applies the development override to its deadline");
+	qputenv("DSK_YOUTUBE_ARCHIVE_ROTATION_MINUTES", QByteArrayLiteral("0"));
+	check(youtubeArchiveRotationIntervalMs() == YouTubeArchiveRotationIntervalMs,
+	      "YouTube archive rotation rejects an unsafe zero-minute override");
+	if (hadRotationOverride)
+		qputenv("DSK_YOUTUBE_ARCHIVE_ROTATION_MINUTES", originalRotationOverride);
+	else
+		qunsetenv("DSK_YOUTUBE_ARCHIVE_ROTATION_MINUTES");
+	QJsonObject startedBroadcast{{QStringLiteral("snippet"),
+				      QJsonObject{{QStringLiteral("actualStartTime"),
+						   QStringLiteral("2026-07-22T12:00:00Z")}}}};
+	check(youtubeBroadcastActualStartMs(startedBroadcast, 1) ==
+		      QDateTime::fromString(QStringLiteral("2026-07-22T12:00:00Z"), Qt::ISODate).toMSecsSinceEpoch(),
+	      "YouTube archive rotation restores the actual platform start time");
+	check(youtubeBroadcastActualStartMs(QJsonObject(), startMs) == startMs,
+	      "missing YouTube actual start time uses the session fallback");
+	check(youtubeArchiveRotationFallbackStartMs(false, startMs, startMs + 1234) == startMs,
+	      "the first archive uses the RTMP session start when YouTube omits actualStartTime");
+	check(youtubeArchiveRotationFallbackStartMs(true, startMs, startMs + YouTubeArchiveRotationIntervalMs) ==
+		      startMs + YouTubeArchiveRotationIntervalMs,
+	      "a newly rotated archive uses the current time when YouTube omits actualStartTime");
+
+	qint64 virtualArchiveStartMs = startMs;
+	QString virtualTitle = QStringLiteral("Virtual stream");
+	for (int nextPart = 2; nextPart <= 5; ++nextPart) {
+		const qint64 virtualDeadlineMs = youtubeArchiveRotationDeadlineMs(virtualArchiveStartMs);
+		check(virtualDeadlineMs - virtualArchiveStartMs == YouTubeArchiveRotationIntervalMs,
+		      "each virtual YouTube archive remains live for exactly 11 hours 30 minutes");
+		virtualTitle = youtubeNextArchiveTitle(virtualTitle, nextPart);
+		check(youtubeNextArchivePart(virtualTitle) == nextPart + 1,
+		      "virtual consecutive YouTube archive parts retain their sequence");
+		virtualArchiveStartMs = youtubeArchiveRotationFallbackStartMs(
+			true, startMs, virtualDeadlineMs);
+	}
+
+	check(youtubeArchiveFailureAction(false, false, 0, 30) ==
+		      YouTubeArchiveFailureAction::RetryLaterCurrentLive,
+	      "a pre-completion failure keeps the current archive live and retries later");
+	check(youtubeArchiveFailureAction(true, false, 29, 30) ==
+		      YouTubeArchiveFailureAction::ConfirmCurrentState,
+	      "an ambiguous completion is confirmed before starting the next archive");
+	check(youtubeArchiveFailureAction(true, false, 30, 30) ==
+		      YouTubeArchiveFailureAction::NeedsAttention,
+	      "archive confirmation stops after the bounded poll limit");
+	check(youtubeArchiveFailureAction(true, true, 0, 30) ==
+		      YouTubeArchiveFailureAction::NeedsAttention,
+	      "a non-retryable next-archive start failure terminates after the current archive is confirmed complete");
+
+	check(youtubeNextArchiveTitle(QStringLiteral("Late night stream"), 2) ==
+		      QStringLiteral("Late night stream (Part 2)"),
+	      "next YouTube archive title adds a part suffix");
+	check(youtubeNextArchiveTitle(QStringLiteral("Late night stream (Part 2)"), 3) ==
+		      QStringLiteral("Late night stream (Part 3)"),
+	      "next YouTube archive title replaces an existing part suffix");
+	check(youtubeNextArchivePart(QStringLiteral("Late night stream")) == 2 &&
+		      youtubeNextArchivePart(QStringLiteral("Late night stream (Part 8)")) == 9,
+	      "YouTube archive part numbering survives a restart");
+
+	QJsonObject current;
+	current.insert(QStringLiteral("snippet"), QJsonObject{
+		{QStringLiteral("title"), QStringLiteral("Late night stream")},
+		{QStringLiteral("description"), QStringLiteral("Description")},
+	});
+	current.insert(QStringLiteral("status"), QJsonObject{
+		{QStringLiteral("privacyStatus"), QStringLiteral("unlisted")},
+		{QStringLiteral("selfDeclaredMadeForKids"), false},
+		{QStringLiteral("madeForKids"), true},
+	});
+	current.insert(QStringLiteral("contentDetails"), QJsonObject{
+		{QStringLiteral("enableDvr"), true},
+		{QStringLiteral("recordFromStart"), true},
+		{QStringLiteral("latencyPreference"), QStringLiteral("low")},
+		{QStringLiteral("enableAutoStart"), true},
+		{QStringLiteral("enableAutoStop"), true},
+	});
+	const QString scheduledStart = QStringLiteral("2026-07-22T12:00:00Z");
+	const QJsonObject body = youtubeArchiveBroadcastInsertBody(current, 2, scheduledStart);
+	check(body.value(QStringLiteral("snippet")).toObject().value(QStringLiteral("title")).toString() ==
+		      QStringLiteral("Late night stream (Part 2)"),
+	      "YouTube archive insert body uses the next title");
+	check(body.value(QStringLiteral("snippet")).toObject().value(QStringLiteral("scheduledStartTime")).toString() ==
+		      scheduledStart,
+	      "YouTube archive insert body includes a scheduled start");
+	check(body.value(QStringLiteral("status")).toObject().value(QStringLiteral("privacyStatus")).toString() ==
+		      QStringLiteral("unlisted"),
+	      "YouTube archive insert body preserves privacy");
+	check(!body.value(QStringLiteral("status")).toObject().contains(QStringLiteral("madeForKids")),
+	      "YouTube archive insert body omits read-only audience state");
+	const QJsonObject details = body.value(QStringLiteral("contentDetails")).toObject();
+	check(!details.value(QStringLiteral("monitorStream")).toObject()
+		       .value(QStringLiteral("enableMonitorStream")).toBool(true),
+	      "YouTube archive insert disables monitor mode for direct transition");
+	check(!details.value(QStringLiteral("enableAutoStart")).toBool(true) &&
+		      details.value(QStringLiteral("enableAutoStop")).toBool(false),
+	      "DSK controls archive transitions and lets YouTube end the final archive after RTMP stops");
+
+	QJsonObject olderCompleted = current;
+	olderCompleted.insert(QStringLiteral("id"), QStringLiteral("older-broadcast"));
+	olderCompleted[QStringLiteral("snippet")] = QJsonObject{
+		{QStringLiteral("title"), QStringLiteral("Previous live")},
+		{QStringLiteral("description"), QStringLiteral("Keep this description")},
+		{QStringLiteral("actualEndTime"), QStringLiteral("2026-08-01T10:00:00Z")},
+	};
+	olderCompleted[QStringLiteral("status")] = QJsonObject{
+		{QStringLiteral("lifeCycleStatus"), QStringLiteral("complete")},
+		{QStringLiteral("privacyStatus"), QStringLiteral("unlisted")},
+		{QStringLiteral("selfDeclaredMadeForKids"), false},
+		{QStringLiteral("madeForKids"), true},
+	};
+	olderCompleted[QStringLiteral("contentDetails")] = QJsonObject{
+		{QStringLiteral("boundStreamId"), QStringLiteral("reusable-stream")},
+		{QStringLiteral("enableDvr"), true},
+		{QStringLiteral("recordFromStart"), true},
+		{QStringLiteral("latencyPreference"), QStringLiteral("low")},
+	};
+	QJsonObject latestCompleted = olderCompleted;
+	latestCompleted.insert(QStringLiteral("id"), QStringLiteral("latest-broadcast"));
+	QJsonObject latestSnippet = latestCompleted.value(QStringLiteral("snippet")).toObject();
+	latestSnippet.insert(QStringLiteral("actualEndTime"), QStringLiteral("2026-08-02T10:00:00Z"));
+	latestCompleted.insert(QStringLiteral("snippet"), latestSnippet);
+	QJsonObject otherKeyCompleted = latestCompleted;
+	otherKeyCompleted.insert(QStringLiteral("id"), QStringLiteral("other-key-broadcast"));
+	QJsonObject otherKeyDetails = otherKeyCompleted.value(QStringLiteral("contentDetails")).toObject();
+	otherKeyDetails.insert(QStringLiteral("boundStreamId"), QStringLiteral("other-stream"));
+	otherKeyCompleted.insert(QStringLiteral("contentDetails"), otherKeyDetails);
+	QJsonObject activeBroadcast = latestCompleted;
+	activeBroadcast.insert(QStringLiteral("id"), QStringLiteral("still-active"));
+	activeBroadcast[QStringLiteral("status")] = QJsonObject{
+		{QStringLiteral("lifeCycleStatus"), QStringLiteral("live")},
+	};
+
+	QHash<QString, QJsonObject> reusableStreams;
+	reusableStreams.insert(QStringLiteral("reusable-stream"), QJsonObject{
+		{QStringLiteral("id"), QStringLiteral("reusable-stream")},
+		{QStringLiteral("cdn"), QJsonObject{
+			{QStringLiteral("ingestionInfo"), QJsonObject{
+				{QStringLiteral("streamName"), QStringLiteral("saved-key")},
+			}},
+		}},
+		{QStringLiteral("contentDetails"), QJsonObject{
+			{QStringLiteral("isReusable"), true},
+		}},
+	});
+	reusableStreams.insert(QStringLiteral("other-stream"), QJsonObject{
+		{QStringLiteral("id"), QStringLiteral("other-stream")},
+		{QStringLiteral("cdn"), QJsonObject{
+			{QStringLiteral("ingestionInfo"), QJsonObject{
+				{QStringLiteral("streamName"), QStringLiteral("different-key")},
+			}},
+		}},
+		{QStringLiteral("contentDetails"), QJsonObject{
+			{QStringLiteral("isReusable"), true},
+		}},
+	});
+	const QJsonArray completedCandidates{
+		activeBroadcast, latestCompleted, olderCompleted, otherKeyCompleted,
+	};
+	const QJsonObject reusableCompleted = youtubeMostRecentReusableCompletedBroadcast(
+		completedCandidates, reusableStreams, QStringLiteral("saved-key"));
+	check(reusableCompleted.value(QStringLiteral("id")).toString() == QStringLiteral("latest-broadcast"),
+	      "YouTube zero-broadcast recovery selects the newest completed broadcast for the saved key");
+	check(youtubeMostRecentReusableCompletedBroadcast(
+		      completedCandidates, reusableStreams, QStringLiteral("missing-key")).isEmpty(),
+	      "YouTube zero-broadcast recovery never reuses a different saved stream key");
+
+	QJsonObject nonReusableStream = reusableStreams.value(QStringLiteral("reusable-stream"));
+	nonReusableStream[QStringLiteral("contentDetails")] = QJsonObject{
+		{QStringLiteral("isReusable"), false},
+	};
+	reusableStreams.insert(QStringLiteral("reusable-stream"), nonReusableStream);
+	check(youtubeMostRecentReusableCompletedBroadcast(
+		      completedCandidates, reusableStreams, QStringLiteral("saved-key")).isEmpty(),
+	      "YouTube zero-broadcast recovery rejects a non-reusable stream");
+
+	const QJsonObject reusedBody = youtubeReusedBroadcastInsertBody(
+		latestCompleted, QStringLiteral("2026-08-06T12:00:05Z"));
+	check(reusedBody.value(QStringLiteral("snippet")).toObject().value(QStringLiteral("title")).toString() ==
+		      QStringLiteral("Previous live"),
+	      "YouTube zero-broadcast recovery preserves the previous title without adding a part suffix");
+	check(reusedBody.value(QStringLiteral("snippet")).toObject().value(QStringLiteral("description")).toString() ==
+		      QStringLiteral("Keep this description"),
+	      "YouTube zero-broadcast recovery preserves the previous description");
+	check(reusedBody.value(QStringLiteral("status")).toObject().value(QStringLiteral("privacyStatus")).toString() ==
+		      QStringLiteral("unlisted"),
+	      "YouTube zero-broadcast recovery preserves the previous privacy status");
+	check(!reusedBody.value(QStringLiteral("status")).toObject().contains(QStringLiteral("madeForKids")),
+	      "YouTube zero-broadcast recovery omits read-only audience state");
+	const QJsonObject reusedDetails = reusedBody.value(QStringLiteral("contentDetails")).toObject();
+	check(!reusedDetails.value(QStringLiteral("enableAutoStart")).toBool(true) &&
+		      reusedDetails.value(QStringLiteral("enableAutoStop")).toBool(false),
+	      "YouTube zero-broadcast recovery keeps DSK in control of start and enables stop on RTMP end");
+}
+
+void testYouTubeStreamOptions()
+{
+	using namespace dsk;
+
+	const QJsonObject response = QJsonDocument::fromJson(R"json({
+		"nextPageToken": "next-page",
+		"items": [
+			{
+				"id": "primary-id",
+				"snippet": {"title": "Main stream"},
+				"cdn": {
+					"ingestionType": "rtmp",
+					"ingestionInfo": {
+						"streamName": "secret-primary-key",
+						"ingestionAddress": "rtmp://a.rtmp.youtube.com/live2",
+						"rtmpsIngestionAddress": "rtmps://a.rtmps.youtube.com/live2"
+					}
+				},
+				"status": {"streamStatus": "inactive"},
+				"contentDetails": {"isReusable": true}
+			},
+			{
+				"id": "unsupported-hls",
+				"snippet": {"title": "HLS stream"},
+				"cdn": {
+					"ingestionType": "hls",
+					"ingestionInfo": {
+						"streamName": "secret-hls-key",
+						"ingestionAddress": "https://upload.youtube.com/http_upload_hls"
+					}
+				}
+			},
+			{
+				"id": "untrusted-host",
+				"snippet": {"title": "Untrusted host"},
+				"cdn": {
+					"ingestionType": "rtmp",
+					"ingestionInfo": {
+						"streamName": "untrusted-host-key",
+						"ingestionAddress": "rtmp://127.0.0.1/live"
+					}
+				},
+				"contentDetails": {"isReusable": true}
+			}
+		]
+	})json").object();
+
+	const YouTubeStreamPage page = parseYouTubeStreamPage(response);
+	check(page.nextPageToken == QStringLiteral("next-page"), "YouTube stream list preserves pagination token");
+	check(page.streams.size() == 1, "YouTube stream list accepts only reusable RTMP streams");
+	if (page.streams.size() == 1) {
+		const YouTubeStreamOption &stream = page.streams.first();
+		check(stream.id == QStringLiteral("primary-id"), "YouTube stream option preserves id");
+		check(stream.title == QStringLiteral("Main stream"), "YouTube stream option preserves title");
+		check(stream.serverUrl == QStringLiteral("rtmps://a.rtmps.youtube.com/live2"),
+		      "YouTube stream option prefers RTMPS ingestion");
+		check(stream.streamKey == QStringLiteral("secret-primary-key"),
+		      "YouTube stream option preserves the stream key for selection");
+		check(stream.status == QStringLiteral("inactive"), "YouTube stream option preserves status");
+		check(!youtubeStreamOptionLabel(stream).contains(stream.streamKey),
+		      "YouTube stream selector label never exposes the stream key");
+	}
+	YouTubeStreamOption adversarialLabel;
+	adversarialLabel.title = QStringLiteral("secret-label-key");
+	adversarialLabel.streamKey = QStringLiteral("secret-label-key");
+	check(!youtubeStreamOptionLabel(adversarialLabel).contains(adversarialLabel.streamKey),
+	      "YouTube stream selector redacts a key echoed into untrusted metadata");
+}
+
 void testCommentViewerObsIntegrationContract()
 {
 	using namespace dsk;
+
+	check(commentViewerYouTubeLiveStartUrl() ==
+		      QUrl(QStringLiteral("http://127.0.0.1:17321/api/integrations/obs/v2/youtube-live-start")),
+	      "Comment Viewer YouTube start notification is pinned to the loopback v2 endpoint");
+	check(commentViewerYouTubeLiveStartPayload(QStringLiteral("youtube-target:42"),
+						     QStringLiteral("abc123DEF45")) ==
+		      QByteArrayLiteral("{\"broadcastId\":\"abc123DEF45\",\"sessionId\":\"youtube-target:42\"}"),
+	      "Comment Viewer YouTube start notification identifies the selected live broadcast");
+	check(commentViewerYouTubeLiveStartPayload(QStringLiteral("../invalid"),
+						     QStringLiteral("abc123DEF45")).isEmpty(),
+	      "Comment Viewer YouTube start notification rejects invalid session IDs");
+	check(commentViewerYouTubeLiveStartPayload(QStringLiteral("youtube-target:42"),
+						     QStringLiteral("../invalid")).isEmpty(),
+	      "Comment Viewer YouTube start notification rejects invalid broadcast IDs");
 
 	const QByteArray valid = R"json({
 		"ok": true,
@@ -1330,6 +1850,37 @@ void testCommentViewerObsIntegrationContract()
 	      "malformed Comment Viewer integration responses are rejected");
 }
 
+void testCommentViewerYouTubeBroadcastSelectionContract()
+{
+	using namespace dsk;
+	check(commentViewerYouTubeBroadcastSelectionUrl() ==
+		      QUrl(QStringLiteral("http://127.0.0.1:17321/api/integrations/obs/v2/youtube-broadcast-selection")),
+	      "Comment Viewer broadcast selection uses the fixed PC loopback endpoint");
+
+	const QByteArray valid = QByteArrayLiteral(
+		R"({"ok":true,"broadcastId":"abc123DEF45","scheduledStartTime":"2026-08-03T10:00:00.000Z"})");
+	const auto selection = parseCommentViewerYouTubeBroadcastSelection(valid);
+	check(selection && selection->broadcastId == QStringLiteral("abc123DEF45"),
+	      "Comment Viewer broadcast selection accepts an exact YouTube video ID");
+	check(!parseCommentViewerYouTubeBroadcastSelection(
+		       QByteArrayLiteral(R"({"ok":true,"broadcastId":"../invalid"})")),
+	      "Comment Viewer broadcast selection rejects unsafe IDs");
+	check(!parseCommentViewerYouTubeBroadcastSelection(
+		       QByteArrayLiteral(R"({"ok":false,"broadcastId":"abc123DEF45"})")),
+	      "Comment Viewer broadcast selection rejects inactive responses");
+}
+
+void testVerticalToolbarResponsivePolicy()
+{
+	using namespace dsk;
+	check(verticalToolbarUsesCompactMode(279),
+	      "vertical toolbar compacts before it can hold the dock open");
+	check(!verticalToolbarUsesCompactMode(280),
+	      "vertical toolbar restores labels at the normal-width boundary");
+	check(VerticalToolbarControlMinimumWidth * 4 + VerticalToolbarMaximumSpacing * 4 <= 160,
+	      "vertical toolbar controls permit an approximately half-width dock");
+}
+
 void testCommentViewerInstallDetection()
 {
 	QTemporaryDir temporary;
@@ -1354,6 +1905,68 @@ void testCommentViewerInstallDetection()
 	appLauncher.close();
 	check(dsk::isCommentViewerInstallDirectory(temporary.path()),
 	      "a complete independent Comment Viewer installation is detected");
+
+	QTemporaryDir installations;
+	check(installations.isValid(), "Comment Viewer candidate detection has a temporary root");
+	auto createViewer = [](const QString &directory, const QByteArray &runtimeProfile) {
+		check(QDir().mkpath(directory), "create Comment Viewer candidate directory");
+		for (const auto &[name, contents] : {
+			     std::pair{QStringLiteral("package.json"),
+				       QByteArrayLiteral(R"({"name":"dsk-comment-viewer","version":"0.2.0-beta.142"})")},
+			     std::pair{QStringLiteral("start-server-hidden.vbs"), QByteArrayLiteral("fixture")},
+			     std::pair{QStringLiteral("start-hidden.vbs"), QByteArrayLiteral("fixture")},
+			     std::pair{QStringLiteral("runtime-profile.json"), runtimeProfile},
+		     }) {
+			QFile file(QDir(directory).filePath(name));
+			check(file.open(QIODevice::WriteOnly), "create Comment Viewer candidate file");
+			file.write(contents);
+		}
+	};
+
+	const QString twitchDirectory =
+		QDir(installations.path()).filePath(QStringLiteral("DSKTwitchCommentViewer"));
+	createViewer(twitchDirectory,
+		     QByteArrayLiteral(R"({"schemaVersion":1,"edition":"public","instance":"twitch-focused","port":17325})"));
+	const auto twitchOnly = dsk::detectCommentViewerInstallation({}, installations.path());
+	check(twitchOnly.has_value(), "a Twitch-focused Viewer is detected when the standard Viewer is absent");
+	check(twitchOnly && twitchOnly->directory == twitchDirectory,
+	      "the Twitch-focused Viewer uses its independent install directory");
+	check(twitchOnly && twitchOnly->baseUrl == QUrl(QStringLiteral("http://127.0.0.1:17325")),
+	      "the Twitch-focused Viewer uses its fixed isolated port");
+	check(dsk::commentViewerObsIntegrationUrlForBase(twitchOnly->baseUrl) ==
+		      QUrl(QStringLiteral("http://127.0.0.1:17325/api/integrations/obs/v1")),
+	      "the OBS probe endpoint is derived from the same detected Viewer base URL");
+
+	const QString standardDirectory =
+		QDir(installations.path()).filePath(QStringLiteral("DSKCommentViewer"));
+	createViewer(standardDirectory,
+		     QByteArrayLiteral(R"({"schemaVersion":1,"edition":"public","instance":"public","port":17321})"));
+	const auto standardPreferred = dsk::detectCommentViewerInstallation({}, installations.path());
+	check(standardPreferred && standardPreferred->directory == standardDirectory,
+	      "the standard Viewer remains preferred when both products are installed");
+	check(standardPreferred && standardPreferred->baseUrl == QUrl(QStringLiteral("http://127.0.0.1:17321")),
+	      "the standard Viewer keeps the existing loopback contract");
+
+	const QString invalidStandardDirectory =
+		QDir(installations.path()).filePath(QStringLiteral("InvalidStandardViewer"));
+	createViewer(invalidStandardDirectory,
+		     QByteArrayLiteral(R"({"schemaVersion":2,"edition":"public","instance":"public","port":17321})"));
+	check(!dsk::commentViewerInstallationAt(invalidStandardDirectory, true),
+	      "a standard Viewer with an unsupported runtime-profile schema is rejected");
+
+	const auto twitchIntegration = dsk::parseCommentViewerObsIntegration(
+		QByteArrayLiteral(R"({"ok":true,"service":"dsk-comment-viewer","schemaVersion":1,"appVersion":"0.2.0-beta.142","integration":"obs-browser-dock","obsDock":{"viewerPath":"/viewer?dock=chat&send=1","capabilities":["comments.read","comments.send"]}})"),
+		QUrl(QStringLiteral("http://127.0.0.1:17325")));
+	check(twitchIntegration &&
+		      twitchIntegration->viewerUrl ==
+			      QUrl(QStringLiteral("http://127.0.0.1:17325/viewer?dock=chat&send=1")),
+	      "the OBS integration contract stays pinned to the detected Twitch-focused loopback port");
+	check(dsk::commentViewerBrowserDockUrl(twitchIntegration->viewerUrl) ==
+		      QUrl(QStringLiteral("http://localhost:17325/viewer?dock=chat&send=1")),
+	      "the Twitch-focused Dock keeps the isolated localhost browser pool");
+	check(dsk::commentViewerBrowserDockUrl(
+		      QUrl(QStringLiteral("https://example.invalid/viewer?dock=chat&send=1"))).isEmpty(),
+	      "the Comment Viewer Dock rejects non-loopback origins");
 }
 
 void testCommentViewerIntegrationProbePolicy()
@@ -1419,9 +2032,13 @@ int main(int argc, char **argv)
 	testVisibleRefreshGate();
 	testSecretStoreHelpers();
 	testYouTubeBroadcastSelection();
+	testYouTubeArchiveRotationHelpers();
+	testYouTubeStreamOptions();
 	testCommentViewerObsIntegrationContract();
+	testCommentViewerYouTubeBroadcastSelectionContract();
 	testCommentViewerInstallDetection();
 	testCommentViewerIntegrationProbePolicy();
+	testVerticalToolbarResponsivePolicy();
 	testExperimentalSceneRoutingPolicy();
 	testDataFiles();
 

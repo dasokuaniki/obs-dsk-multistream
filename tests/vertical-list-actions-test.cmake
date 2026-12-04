@@ -16,7 +16,7 @@ endforeach()
 foreach(required_text IN ITEMS
     "verticalScenes_->setContextMenuPolicy(Qt::CustomContextMenu)"
     "&QWidget::customContextMenuRequested"
-    "contextMenu.addAction(QStringLiteral(\"Rename\"))")
+    "contextMenu.addAction(localizedText(\"Canvas.Rename\", \"Rename\"))")
   string(FIND "${vertical_editor_source}" "${required_text}" required_position)
   if(required_position EQUAL -1)
     message(FATAL_ERROR "Vertical Scenes right-click rename behavior is missing: ${required_text}")

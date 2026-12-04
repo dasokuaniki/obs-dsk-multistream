@@ -4,18 +4,21 @@
 #include "core/vertical-layout-geometry.hpp"
 #include "core/vertical-scene-builder.hpp"
 #include "core/stable-id-order.hpp"
+#include "ui/canvas-settings-panels.hpp"
 #include "ui/layout-widget-utils.hpp"
+#include "ui/localized-text.hpp"
 #include "ui/vertical-source-icon-loader.hpp"
 #include "ui/vertical-layout-metrics.hpp"
+#include "ui/vertical-toolbar-widget.hpp"
 
 #include <obs-frontend-api.h>
 #include <obs.h>
 #include <util/config-file.h>
 
+#include <QAction>
 #include <QCheckBox>
 #include <QAbstractItemModel>
 #include <QComboBox>
-#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QInputDialog>
@@ -28,6 +31,7 @@
 #include <QMutex>
 #include <QListWidget>
 #include <QPaintEngine>
+#include <QPersistentModelIndex>
 #include <QPainter>
 #include <QHideEvent>
 #include <QResizeEvent>
@@ -63,17 +67,25 @@ namespace dsk {
 namespace {
 
 #ifdef DSK_INCLUDE_E2E_HOOKS
-std::atomic<std::uint64_t> previewCallbackCount{0};
-std::atomic<std::uint64_t> previewRenderedSnapshotCount{0};
-std::atomic<std::uint64_t> previewRenderedGenerationCount{0};
-std::atomic<std::uint64_t> previewLastRenderedGeneration{0};
-std::atomic<std::uint32_t> previewSceneWidth{0};
-std::atomic<std::uint32_t> previewSceneHeight{0};
+struct PreviewCounters {
+	std::atomic<std::uint64_t> callbackCount{0};
+	std::atomic<std::uint64_t> renderedSnapshotCount{0};
+	std::atomic<std::uint64_t> renderedGenerationCount{0};
+	std::atomic<std::uint64_t> lastRenderedGeneration{0};
+	std::atomic<std::uint32_t> sceneWidth{0};
+	std::atomic<std::uint32_t> sceneHeight{0};
+};
+PreviewCounters previewCounters[2];
+PreviewCounters &countersFor(EncoderGroup group)
+{
+	return previewCounters[group == EncoderGroup::DskHorizontalCanvas ? 1 : 0];
+}
 #endif
 
 QString itemLabel(const VerticalLayoutItem &item, int index)
 {
-	return item.sourceName.isEmpty() ? QString("Source %1").arg(index + 1) : item.sourceName;
+	return item.sourceName.isEmpty() ? localizedText("Canvas.SourceNumber", "Source %1").arg(index + 1)
+					 : item.sourceName;
 }
 
 QString currentFrontendSceneName()
@@ -113,21 +125,23 @@ QVector<QString> listStableIds(const QListWidget *list)
 	return ids;
 }
 
-bool verticalSetupVisiblePreference()
+bool verticalSetupVisiblePreference(EncoderGroup group)
 {
 	config_t *config = obs_frontend_get_profile_config();
 	if (!config)
 		return true;
-	config_set_default_bool(config, VerticalUiConfigSection, SetupVisibleConfigKey, true);
-	return config_get_bool(config, VerticalUiConfigSection, SetupVisibleConfigKey);
+	const char *section = group == EncoderGroup::DskHorizontalCanvas ? "DSKHorizontalLayout" : VerticalUiConfigSection;
+	config_set_default_bool(config, section, SetupVisibleConfigKey, true);
+	return config_get_bool(config, section, SetupVisibleConfigKey);
 }
 
-void saveVerticalSetupVisiblePreference(bool visible)
+void saveVerticalSetupVisiblePreference(bool visible, EncoderGroup group)
 {
 	config_t *config = obs_frontend_get_profile_config();
 	if (!config)
 		return;
-	config_set_bool(config, VerticalUiConfigSection, SetupVisibleConfigKey, visible);
+	const char *section = group == EncoderGroup::DskHorizontalCanvas ? "DSKHorizontalLayout" : VerticalUiConfigSection;
+	config_set_bool(config, section, SetupVisibleConfigKey, visible);
 	config_save_safe(config, "tmp", "bak");
 }
 
@@ -207,32 +221,36 @@ void drawHandle(float x, float y, float size, const QColor &color)
 } // namespace
 
 #ifdef DSK_INCLUDE_E2E_HOOKS
-VerticalPreviewDiagnostics verticalPreviewDiagnostics()
+VerticalPreviewDiagnostics verticalPreviewDiagnostics(EncoderGroup group)
 {
+	const auto &counters = countersFor(group);
 	return {
-		previewCallbackCount.load(std::memory_order_relaxed),
-		previewRenderedSnapshotCount.load(std::memory_order_relaxed),
-		previewRenderedGenerationCount.load(std::memory_order_relaxed),
-		previewSceneWidth.load(std::memory_order_relaxed),
-		previewSceneHeight.load(std::memory_order_relaxed),
+		counters.callbackCount.load(std::memory_order_relaxed),
+		counters.renderedSnapshotCount.load(std::memory_order_relaxed),
+		counters.renderedGenerationCount.load(std::memory_order_relaxed),
+		counters.sceneWidth.load(std::memory_order_relaxed),
+		counters.sceneHeight.load(std::memory_order_relaxed),
 	};
 }
 
-void resetVerticalPreviewDiagnostics()
+void resetVerticalPreviewDiagnostics(EncoderGroup group)
 {
-	previewCallbackCount.store(0, std::memory_order_relaxed);
-	previewRenderedSnapshotCount.store(0, std::memory_order_relaxed);
-	previewRenderedGenerationCount.store(0, std::memory_order_relaxed);
-	previewLastRenderedGeneration.store(0, std::memory_order_relaxed);
-	previewSceneWidth.store(0, std::memory_order_relaxed);
-	previewSceneHeight.store(0, std::memory_order_relaxed);
+	auto &counters = countersFor(group);
+	counters.callbackCount.store(0, std::memory_order_relaxed);
+	counters.renderedSnapshotCount.store(0, std::memory_order_relaxed);
+	counters.renderedGenerationCount.store(0, std::memory_order_relaxed);
+	counters.lastRenderedGeneration.store(0, std::memory_order_relaxed);
+	counters.sceneWidth.store(0, std::memory_order_relaxed);
+	counters.sceneHeight.store(0, std::memory_order_relaxed);
 }
 #endif
 
 class VerticalRenderWidget : public QWidget {
 public:
-	explicit VerticalRenderWidget(QWidget *parent = nullptr)
-		: QWidget(parent), sceneBuilder_(QStringLiteral("DSK Vertical Preview"))
+	explicit VerticalRenderWidget(QWidget *parent = nullptr, EncoderGroup group = EncoderGroup::DskVertical)
+		: QWidget(parent), sceneBuilder_(group == EncoderGroup::DskHorizontalCanvas ? QStringLiteral("DSK Horizontal Preview")
+									 : QStringLiteral("DSK Vertical Preview")),
+		  horizontal_(group == EncoderGroup::DskHorizontalCanvas)
 	{
 		setAttribute(Qt::WA_PaintOnScreen);
 		setAttribute(Qt::WA_StaticContents);
@@ -249,17 +267,8 @@ public:
 
 	void prepareForUnload()
 	{
-		setSceneSource(nullptr);
-		destroyDisplay();
-		sceneBuilder_.release();
-#ifdef DSK_ENABLE_OBS_CANVAS_API
-		if (previewCanvas_) {
-			obs_canvas_release(previewCanvas_);
-			previewCanvas_ = nullptr;
-		}
-#endif
-		QMutexLocker<QRecursiveMutex> locker(&renderStateMutex_);
-		sceneDirty_ = true;
+		suspendPreview();
+		releasePreviewCanvas();
 	}
 
 	void handleSceneCollectionChanged()
@@ -374,7 +383,9 @@ protected:
 
 	void hideEvent(QHideEvent *event) override
 	{
-		prepareForUnload();
+		// Dock visibility changes are transient. Keep the private video canvas
+		// alive so minimizing or rearranging OBS cannot churn GPU video mixes.
+		suspendPreview();
 		QWidget::hideEvent(event);
 	}
 
@@ -419,12 +430,13 @@ private:
 
 	static void drawPreview(void *param, uint32_t cx, uint32_t cy)
 	{
-#ifdef DSK_INCLUDE_E2E_HOOKS
-		previewCallbackCount.fetch_add(1, std::memory_order_relaxed);
-#endif
 		auto *self = static_cast<VerticalRenderWidget *>(param);
 		if (!self || cx == 0 || cy == 0)
 			return;
+#ifdef DSK_INCLUDE_E2E_HOOKS
+		auto &counters = countersFor(self->horizontal_ ? EncoderGroup::DskHorizontalCanvas : EncoderGroup::DskVertical);
+		counters.callbackCount.fetch_add(1, std::memory_order_relaxed);
+#endif
 
 		RenderSnapshot snapshot;
 		if (!self->tryTakeRenderSnapshot(snapshot))
@@ -447,11 +459,11 @@ private:
 		gs_set_viewport(viewportX, viewportY, viewportWidth, viewportHeight);
 		obs_source_video_render(snapshot.sceneSource);
 #ifdef DSK_INCLUDE_E2E_HOOKS
-		previewRenderedSnapshotCount.fetch_add(1, std::memory_order_relaxed);
+		counters.renderedSnapshotCount.fetch_add(1, std::memory_order_relaxed);
 		const std::uint64_t previousGeneration =
-			previewLastRenderedGeneration.exchange(snapshot.layoutGeneration, std::memory_order_relaxed);
+			counters.lastRenderedGeneration.exchange(snapshot.layoutGeneration, std::memory_order_relaxed);
 		if (previousGeneration != snapshot.layoutGeneration)
-			previewRenderedGenerationCount.fetch_add(1, std::memory_order_relaxed);
+			counters.renderedGenerationCount.fetch_add(1, std::memory_order_relaxed);
 #endif
 		self->drawOverlay(snapshot, float(scale));
 		gs_set_linear_srgb(previous);
@@ -568,6 +580,27 @@ private:
 		display_ = nullptr;
 	}
 
+	void suspendPreview()
+	{
+		setSceneSource(nullptr);
+		destroyDisplay();
+		sceneBuilder_.release();
+		QMutexLocker<QRecursiveMutex> locker(&renderStateMutex_);
+		sceneDirty_ = true;
+	}
+
+	void releasePreviewCanvas()
+	{
+#ifdef DSK_ENABLE_OBS_CANVAS_API
+		if (!previewCanvas_)
+			return;
+		if (!obs_canvas_removed(previewCanvas_))
+			obs_canvas_remove(previewCanvas_);
+		obs_canvas_release(previewCanvas_);
+		previewCanvas_ = nullptr;
+#endif
+	}
+
 	void setSceneSource(obs_source_t *source)
 	{
 		obs_source_t *replacement = source ? obs_source_get_ref(source) : nullptr;
@@ -604,6 +637,9 @@ private:
 
 	void rebuildSceneIfVisible()
 	{
+#ifdef DSK_INCLUDE_E2E_HOOKS
+		auto &counters = countersFor(horizontal_ ? EncoderGroup::DskHorizontalCanvas : EncoderGroup::DskVertical);
+#endif
 		VerticalLayout layout;
 		{
 			QMutexLocker<QRecursiveMutex> locker(&renderStateMutex_);
@@ -618,8 +654,8 @@ private:
 		obs_video_info previewInfo = {};
 		if (layout.width <= 0 || layout.height <= 0 || !obs_get_video_info(&previewInfo)) {
 #ifdef DSK_INCLUDE_E2E_HOOKS
-			previewSceneWidth.store(0, std::memory_order_relaxed);
-			previewSceneHeight.store(0, std::memory_order_relaxed);
+			counters.sceneWidth.store(0, std::memory_order_relaxed);
+			counters.sceneHeight.store(0, std::memory_order_relaxed);
 #endif
 			return;
 		}
@@ -639,19 +675,18 @@ private:
 		if (previewCanvas_ && !previewCanvasMatches) {
 			setSceneSource(nullptr);
 			sceneBuilder_.release();
-			obs_canvas_release(previewCanvas_);
-			previewCanvas_ = nullptr;
+			releasePreviewCanvas();
 		}
 		if (!previewCanvas_) {
 			constexpr uint32_t previewFlags = ACTIVATE | SCENE_REF | EPHEMERAL;
 			previewCanvas_ =
-				obs_canvas_create_private("DSK Vertical Preview Canvas", &previewInfo, previewFlags);
+				obs_canvas_create_private(horizontal_ ? "DSK Horizontal Preview Canvas" : "DSK Vertical Preview Canvas", &previewInfo, previewFlags);
 		}
 		previewCanvas = previewCanvas_;
 		if (!previewCanvas) {
 #ifdef DSK_INCLUDE_E2E_HOOKS
-			previewSceneWidth.store(0, std::memory_order_relaxed);
-			previewSceneHeight.store(0, std::memory_order_relaxed);
+			counters.sceneWidth.store(0, std::memory_order_relaxed);
+			counters.sceneHeight.store(0, std::memory_order_relaxed);
 #endif
 			return;
 		}
@@ -659,8 +694,8 @@ private:
 		obs_source_t *rebuiltSource = sceneBuilder_.rebuild(layout, previewCanvas, &errorMessage);
 		setSceneSource(rebuiltSource);
 #ifdef DSK_INCLUDE_E2E_HOOKS
-		previewSceneWidth.store(rebuiltSource ? obs_source_get_width(rebuiltSource) : 0, std::memory_order_relaxed);
-		previewSceneHeight.store(rebuiltSource ? obs_source_get_height(rebuiltSource) : 0, std::memory_order_relaxed);
+		counters.sceneWidth.store(rebuiltSource ? obs_source_get_width(rebuiltSource) : 0, std::memory_order_relaxed);
+		counters.sceneHeight.store(rebuiltSource ? obs_source_get_height(rebuiltSource) : 0, std::memory_order_relaxed);
 #endif
 		QMutexLocker<QRecursiveMutex> locker(&renderStateMutex_);
 		sceneDirty_ = rebuiltSource == nullptr;
@@ -703,6 +738,7 @@ private:
 	bool drawCallbackAdded_ = false;
 	bool sceneSourceShowing_ = false;
 	bool sceneDirty_ = true;
+	bool horizontal_ = false;
 #ifdef DSK_INCLUDE_E2E_HOOKS
 	std::uint64_t layoutGeneration_ = 0;
 #endif
@@ -711,12 +747,15 @@ private:
 
 class VerticalPreviewWidget : public QWidget {
 public:
-	explicit VerticalPreviewWidget(QWidget *parent = nullptr) : QWidget(parent)
+	explicit VerticalPreviewWidget(QWidget *parent = nullptr, EncoderGroup group = EncoderGroup::DskVertical) : QWidget(parent)
 	{
-		setMinimumSize(VerticalPreviewMinimumWidth, VerticalPreviewMinimumHeight);
+		if (group == EncoderGroup::DskHorizontalCanvas)
+			setMinimumSize(VerticalPreviewMinimumHeight, VerticalPreviewMinimumWidth);
+		else
+			setMinimumSize(VerticalPreviewMinimumWidth, VerticalPreviewMinimumHeight);
 		setMouseTracking(true);
 		setFocusPolicy(Qt::StrongFocus);
-		render_ = new VerticalRenderWidget(this);
+		render_ = new VerticalRenderWidget(this, group);
 	}
 
 	void prepareForUnload()
@@ -1230,9 +1269,18 @@ private:
 	std::function<void(int, const QRectF &, bool)> rectChanged_;
 };
 
-VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *parent)
+QString VerticalLayoutEditor::directionText(QString text) const
+{
+	if (outputGroup_ == EncoderGroup::DskHorizontalCanvas) {
+		text.replace(QStringLiteral("Vertical"), QStringLiteral("Horizontal"));
+		text.replace(QStringLiteral("vertical"), QStringLiteral("horizontal"));
+	}
+	return text;
+}
+
+VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *parent, EncoderGroup group)
 	: QWidget(parent),
-	  manager_(manager)
+	  manager_(manager), outputGroup_(group)
 {
 	auto *root = new QVBoxLayout(this);
 	root->setContentsMargins(4, 4, 4, 4);
@@ -1241,7 +1289,10 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 	saveTimer_->setSingleShot(true);
 	saveTimer_->setInterval(250);
 	connect(saveTimer_, &QTimer::timeout, this, [this]() { saveNow(); });
-	connect(manager_, &OutputManager::verticalLayoutChanged, this, &VerticalLayoutEditor::refreshItems);
+	if (outputGroup_ == EncoderGroup::DskHorizontalCanvas)
+		connect(manager_, &OutputManager::horizontalLayoutChanged, this, &VerticalLayoutEditor::refreshItems);
+	else
+		connect(manager_, &OutputManager::verticalLayoutChanged, this, &VerticalLayoutEditor::refreshItems);
 
 	const auto makeTextToolButton = [this](const QString &text, const QString &toolTip) {
 		auto *button = new QToolButton(this);
@@ -1264,54 +1315,50 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 	};
 
 	activeSceneStatus_ = new QLabel(this);
-	activeSceneStatus_->setObjectName(QStringLiteral("dskVerticalProgramLabel"));
+	activeSceneStatus_->setObjectName(directionText(QStringLiteral("dskVerticalProgramLabel")));
 	activeSceneStatus_->setStyleSheet(QStringLiteral("QLabel { font-weight: 700; padding: 2px 4px; }"));
 	// The program label must not define the dock's minimum width. At compact
 	// widths Qt clips the text while leaving Snap and Setup usable.
 	activeSceneStatus_->setMinimumWidth(0);
 	activeSceneStatus_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 
-	snapping_ = new QCheckBox("Snap", this);
+	snapping_ = new QCheckBox(localizedText("Canvas.Snap", "Snap"), this);
 	snapping_->setChecked(true);
-	snapping_->setToolTip("Snap source edges and centers. Hold Alt while dragging to bypass.");
+	snapping_->setToolTip(localizedText("Canvas.SnapHelp", "Snap source edges and centers. Hold Alt while dragging to bypass."));
 
 	setupToggle_ = new QToolButton(this);
-	setupToggle_->setObjectName(QStringLiteral("dskVerticalSetupToggle"));
-	setupToggle_->setText(QStringLiteral("Setup"));
+	setupToggle_->setObjectName(directionText(QStringLiteral("dskVerticalSetupToggle")));
+	setupToggle_->setText(localizedText("Canvas.Setup", "Setup"));
 	setupToggle_->setIcon(style()->standardIcon(QStyle::SP_FileDialogDetailedView));
 	setupToggle_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
 	setupToggle_->setCheckable(true);
-	setupToggle_->setChecked(verticalSetupVisiblePreference());
+	setupToggle_->setChecked(verticalSetupVisiblePreference(outputGroup_));
 	setupToggle_->setAutoRaise(true);
-	setupToggle_->setToolTip(QStringLiteral("Show vertical scene and source setup."));
+	setupToggle_->setToolTip(directionText(localizedText("Canvas.SetupHelp", "Show vertical scene and source setup.")));
 	transformToggle_ = new QToolButton(this);
-	transformToggle_->setText(QStringLiteral("Transform"));
+	transformToggle_->setText(localizedText("Canvas.Transform", "Transform"));
+	transformToggle_->setIcon(style()->standardIcon(QStyle::SP_FileDialogContentsView));
 	transformToggle_->setCheckable(true);
 	transformToggle_->setAutoRaise(true);
-	transformToggle_->setToolTip(QStringLiteral("Show transform controls for the selected vertical source."));
+	transformToggle_->setToolTip(directionText(localizedText("Canvas.TransformHelp", "Show transform controls for the selected vertical source.")));
 	obsLinksToggle_ = new QToolButton(this);
-	obsLinksToggle_->setText(QStringLiteral("OBS Link"));
+	obsLinksToggle_->setText(localizedText("Canvas.ObsLink", "OBS Link"));
+	obsLinksToggle_->setIcon(style()->standardIcon(QStyle::SP_BrowserReload));
 	obsLinksToggle_->setCheckable(true);
 	obsLinksToggle_->setAutoRaise(true);
-	obsLinksToggle_->setToolTip(QStringLiteral("Show OBS scene link controls."));
+	obsLinksToggle_->setToolTip(localizedText("Canvas.ObsLinkHelp", "Show OBS scene link controls."));
 
-	auto *topBar = new QHBoxLayout();
-	topBar->setContentsMargins(0, 0, 0, 0);
-	topBar->setSpacing(6);
-	topBar->addWidget(activeSceneStatus_, 1);
-	topBar->addWidget(snapping_);
-	topBar->addWidget(setupToggle_);
-	topBar->addWidget(transformToggle_);
-	topBar->addWidget(obsLinksToggle_);
-	root->addLayout(topBar);
+	auto *topBar = new VerticalToolbarWidget(activeSceneStatus_, snapping_, setupToggle_, transformToggle_,
+					       obsLinksToggle_, this);
+	topBar->setObjectName(directionText(QStringLiteral("dskVerticalResponsiveToolbar")));
+	root->addWidget(topBar);
 
-	preview_ = new VerticalPreviewWidget(this);
-	preview_->setObjectName(QStringLiteral("dskVerticalPreview"));
+	preview_ = new VerticalPreviewWidget(this, outputGroup_);
+	preview_->setObjectName(directionText(QStringLiteral("dskVerticalPreview")));
 	connect(snapping_, &QCheckBox::toggled, preview_, &VerticalPreviewWidget::setSnappingEnabled);
 	preview_->setSelectionChanged([this](int row) {
 		if (row < 0) {
-			clearListWidgetSelection(items_);
-			selectItem(-1);
+			clearSourceSelection();
 			return;
 		}
 		if (items_->currentRow() != row)
@@ -1323,12 +1370,6 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 		[this](int row, const QRectF &rect, bool save) { updateItemRectFromPreview(row, rect, save); });
 	root->addWidget(preview_, 1);
 
-	auto *transformPanel = new QWidget(this);
-	transformPanel->setObjectName(QStringLiteral("dskVerticalTransformPanel"));
-	auto *transformLayout = new QGridLayout(transformPanel);
-	transformLayout->setContentsMargins(4, 3, 4, 3);
-	transformLayout->setHorizontalSpacing(5);
-	transformLayout->setVerticalSpacing(3);
 	x_ = new QSpinBox(this);
 	y_ = new QSpinBox(this);
 	w_ = new QSpinBox(this);
@@ -1342,39 +1383,34 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 		connect(spin, &QSpinBox::valueChanged, this, &VerticalLayoutEditor::updateSelectedItem);
 	}
 	fit_ = new QComboBox(this);
-	fit_->addItem("Fit", fitModeToString(FitMode::Fit));
-	fit_->addItem("Fill", fitModeToString(FitMode::Fill));
-	fit_->addItem("Stretch", fitModeToString(FitMode::Stretch));
+	fit_->addItem(localizedText("Canvas.ModeFit", "Fit"), fitModeToString(FitMode::Fit));
+	fit_->addItem(localizedText("Canvas.ModeFill", "Fill"), fitModeToString(FitMode::Fill));
+	fit_->addItem(localizedText("Canvas.ModeStretch", "Stretch"), fitModeToString(FitMode::Stretch));
 	connect(fit_, &QComboBox::currentIndexChanged, this, &VerticalLayoutEditor::updateSelectedItem);
-	visible_ = new QCheckBox("Visible", this);
+	visible_ = new QCheckBox(localizedText("Canvas.Visible", "Visible"), this);
 	connect(visible_, &QCheckBox::checkStateChanged, this, &VerticalLayoutEditor::updateSelectedItem);
+	flipHorizontal_ = new QCheckBox(localizedText("Canvas.FlipHorizontal", "Flip Horizontal"), this);
+	flipVertical_ = new QCheckBox(localizedText("Canvas.FlipVertical", "Flip Vertical"), this);
+	connect(flipHorizontal_, &QCheckBox::checkStateChanged, this, &VerticalLayoutEditor::updateSelectedItem);
+	connect(flipVertical_, &QCheckBox::checkStateChanged, this, &VerticalLayoutEditor::updateSelectedItem);
 
-	auto *center = new QPushButton("Center", this);
-	auto *fitCanvas = new QPushButton("Fit Canvas", this);
-	auto *fillCanvas = new QPushButton("Fill Canvas", this);
+	auto *center = new QPushButton(localizedText("Canvas.Center", "Center to Screen"), this);
+	auto *fitCanvas = new QPushButton(localizedText("Canvas.Fit", "Fit to Screen"), this);
+	auto *fillCanvas = new QPushButton(localizedText("Canvas.Fill", "Fill Canvas"), this);
 	connect(center, &QPushButton::clicked, this, &VerticalLayoutEditor::centerSelectedItem);
 	connect(fitCanvas, &QPushButton::clicked, this, &VerticalLayoutEditor::fitSelectedItemToCanvas);
 	connect(fillCanvas, &QPushButton::clicked, this, &VerticalLayoutEditor::fillSelectedItemToCanvas);
 
-	transformLayout->addWidget(new QLabel("X", this), 0, 0);
-	transformLayout->addWidget(x_, 0, 1);
-	transformLayout->addWidget(new QLabel("Y", this), 0, 2);
-	transformLayout->addWidget(y_, 0, 3);
-	transformLayout->addWidget(new QLabel("W", this), 0, 4);
-	transformLayout->addWidget(w_, 0, 5);
-	transformLayout->addWidget(new QLabel("H", this), 0, 6);
-	transformLayout->addWidget(h_, 0, 7);
-	transformLayout->addWidget(fit_, 1, 0, 1, 2);
-	transformLayout->addWidget(visible_, 1, 2);
-	transformLayout->addWidget(center, 1, 3, 1, 2);
-	transformLayout->addWidget(fitCanvas, 1, 5);
-	transformLayout->addWidget(fillCanvas, 1, 6, 1, 2);
+	auto *transformPanel = createCanvasTransformPanel(this, {x_, y_, w_, h_}, fit_, visible_,
+							{fitCanvas, center, fillCanvas}, flipHorizontal_, flipVertical_,
+							localizedText("Canvas.Mode", "Scaling Mode"));
+	transformPanel->setObjectName(directionText(QStringLiteral("dskVerticalTransformPanel")));
 	transformPanel->setVisible(false);
 	connect(transformToggle_, &QToolButton::toggled, transformPanel, &QWidget::setVisible);
 	root->addWidget(transformPanel);
 
 	auto *workspace = new QSplitter(Qt::Horizontal, this);
-	workspace->setObjectName(QStringLiteral("dskVerticalLists"));
+	workspace->setObjectName(directionText(QStringLiteral("dskVerticalLists")));
 	setupPanel_ = workspace;
 	workspace->setChildrenCollapsible(false);
 	workspace->setMinimumHeight(170);
@@ -1383,16 +1419,16 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 	auto *scenesLayout = new QVBoxLayout(scenesPanel);
 	scenesLayout->setContentsMargins(0, 0, 0, 0);
 	scenesLayout->setSpacing(3);
-	auto *scenesLabel = new QLabel(QStringLiteral("Vertical Scenes"), scenesPanel);
+	auto *scenesLabel = new QLabel(directionText(localizedText("Canvas.Scenes", "Vertical Scenes")), scenesPanel);
 	scenesLabel->setStyleSheet(QStringLiteral("QLabel { font-weight: 700; padding-left: 2px; }"));
 	verticalScenes_ = new QListWidget(scenesPanel);
-	verticalScenes_->setObjectName(QStringLiteral("dskVerticalScenes"));
+	verticalScenes_->setObjectName(directionText(QStringLiteral("dskVerticalScenes")));
 	verticalScenes_->setSelectionMode(QAbstractItemView::SingleSelection);
 	verticalScenes_->setIconSize(QSize(16, 16));
 	verticalScenes_->setDragDropMode(QAbstractItemView::InternalMove);
 	verticalScenes_->setDefaultDropAction(Qt::MoveAction);
 	verticalScenes_->setDropIndicatorShown(true);
-	verticalScenes_->setAccessibleName(QStringLiteral("Vertical scenes. Drag to reorder."));
+	verticalScenes_->setAccessibleName(directionText(localizedText("Canvas.SceneListHelp", "Vertical scenes. Drag to reorder.")));
 	verticalScenes_->setContextMenuPolicy(Qt::CustomContextMenu);
 	connect(verticalScenes_, &QListWidget::currentRowChanged, this, &VerticalLayoutEditor::selectVerticalScene);
 	connect(verticalScenes_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *) { renameScene(); });
@@ -1402,7 +1438,7 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 			return;
 		verticalScenes_->setCurrentItem(sceneItem);
 		QMenu contextMenu(verticalScenes_);
-		auto *renameAction = contextMenu.addAction(QStringLiteral("Rename"));
+		auto *renameAction = contextMenu.addAction(localizedText("Canvas.Rename", "Rename"));
 		if (contextMenu.exec(verticalScenes_->viewport()->mapToGlobal(position)) == renameAction)
 			renameScene();
 	});
@@ -1412,7 +1448,7 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 				return;
 			const QVector<QString> orderedIds = listStableIds(verticalScenes_);
 			QTimer::singleShot(0, this, [this, orderedIds]() {
-				if (!manager_->reorderVerticalScenes(orderedIds))
+				if (!manager_->reorderVerticalScenes(orderedIds, outputGroup_))
 					refreshItems();
 			});
 		});
@@ -1420,10 +1456,10 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 	auto *sceneTools = new QHBoxLayout();
 	sceneTools->setContentsMargins(0, 0, 0, 0);
 	sceneTools->setSpacing(1);
-	auto *newScene = makeTextToolButton("+", QStringLiteral("Create vertical scene"));
-	auto *removeSceneButton = makeTextToolButton("-", QStringLiteral("Remove vertical scene"));
-	auto *sceneUp = makeIconToolButton(QStyle::SP_ArrowUp, QStringLiteral("Move vertical scene up"));
-	auto *sceneDown = makeIconToolButton(QStyle::SP_ArrowDown, QStringLiteral("Move vertical scene down"));
+	auto *newScene = makeTextToolButton("+", directionText(localizedText("Canvas.AddScene", "Create vertical scene")));
+	auto *removeSceneButton = makeTextToolButton("-", directionText(localizedText("Canvas.RemoveScene", "Remove vertical scene")));
+	auto *sceneUp = makeIconToolButton(QStyle::SP_ArrowUp, directionText(localizedText("Canvas.SceneUp", "Move vertical scene up")));
+	auto *sceneDown = makeIconToolButton(QStyle::SP_ArrowDown, directionText(localizedText("Canvas.SceneDown", "Move vertical scene down")));
 	connect(newScene, &QToolButton::clicked, this, &VerticalLayoutEditor::createScene);
 	connect(removeSceneButton, &QToolButton::clicked, this, &VerticalLayoutEditor::removeScene);
 	connect(sceneUp, &QToolButton::clicked, this, &VerticalLayoutEditor::moveSceneUp);
@@ -1442,32 +1478,64 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 	sourcesLayout->setContentsMargins(0, 0, 0, 0);
 	sourcesLayout->setSpacing(3);
 	auto *sourcesTitleRow = new QHBoxLayout();
-	auto *sourcesLabel = new QLabel(QStringLiteral("Vertical Sources"), sourcesPanel);
+	auto *sourcesLabel = new QLabel(directionText(localizedText("Canvas.Sources", "Vertical Sources")), sourcesPanel);
 	sourcesLabel->setStyleSheet(QStringLiteral("QLabel { font-weight: 700; padding-left: 2px; }"));
 	sourcesHeader_ = new QLabel(sourcesPanel);
 	sourcesHeader_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-	sourcesHeader_->setStyleSheet(QStringLiteral("QLabel { color: #aeb4be; padding-right: 2px; }"));
+	sourcesHeader_->setContentsMargins(0, 0, 2, 0);
 	sourcesTitleRow->addWidget(sourcesLabel);
 	sourcesTitleRow->addWidget(sourcesHeader_, 1);
 	items_ = new QListWidget(sourcesPanel);
-	items_->setObjectName(QStringLiteral("dskVerticalSources"));
+	items_->setObjectName(directionText(QStringLiteral("dskVerticalSources")));
 	items_->setSelectionMode(QAbstractItemView::SingleSelection);
 	items_->setIconSize(QSize(16, 16));
 	items_->setDragDropMode(QAbstractItemView::InternalMove);
 	items_->setDefaultDropAction(Qt::MoveAction);
 	items_->setDropIndicatorShown(true);
-	items_->setAccessibleName(QStringLiteral("Vertical sources. Drag to reorder layers."));
+	items_->setAccessibleName(directionText(localizedText("Canvas.SourceListHelp", "Vertical sources. Drag to reorder layers.")));
 	connect(items_, &QListWidget::currentRowChanged, this, &VerticalLayoutEditor::selectItem);
 	connect(items_, &QListWidget::itemChanged, this, &VerticalLayoutEditor::updateItemVisibility);
 	connect(items_, &QListWidget::itemDoubleClicked, this,
 		[this](QListWidgetItem *) { transformToggle_->setChecked(true); });
+	items_->setContextMenuPolicy(Qt::CustomContextMenu);
+	connect(items_, &QWidget::customContextMenuRequested, this, [this, fitCanvas, center, fillCanvas](const QPoint &pos) {
+		const QPersistentModelIndex target(items_->indexAt(pos));
+		if (!target.isValid())
+			return;
+		items_->setCurrentRow(target.row());
+		auto *menu = new QMenu(items_);
+		menu->setAttribute(Qt::WA_DeleteOnClose);
+		auto *transform = menu->addMenu(localizedText("Canvas.Transform", "Transform"));
+		const auto addAction = [this, transform, target](const QString &label, auto apply) {
+			auto *action = transform->addAction(label);
+			connect(action, &QAction::triggered, this, [this, target, apply]() {
+				if (!target.isValid() || selectedIndex() != target.row())
+					return;
+				apply();
+			});
+			return action;
+		};
+		addAction(localizedText("Canvas.EditTransform", "Edit Transform"), [this]() {
+			transformToggle_->setChecked(true);
+		});
+		transform->addSeparator();
+		for (auto *flip : {flipHorizontal_, flipVertical_}) {
+			auto *action = addAction(flip->text(), [flip]() { flip->click(); });
+			action->setCheckable(true);
+			action->setChecked(flip->isChecked());
+		}
+		transform->addSeparator();
+		for (auto *button : {fitCanvas, center, fillCanvas})
+			addAction(button->text(), [button]() { button->click(); });
+		menu->popup(items_->viewport()->mapToGlobal(pos));
+	});
 	connect(items_->model(), &QAbstractItemModel::rowsMoved, this,
 		[this](const QModelIndex &, int, int, const QModelIndex &, int) {
 			if (loading_)
 				return;
 			const QVector<QString> orderedIds = listStableIds(items_);
 			QTimer::singleShot(0, this, [this, orderedIds]() {
-				VerticalLayout layout = manager_->layouts().verticalLayout();
+				VerticalLayout layout = manager_->layouts(outputGroup_).verticalLayout();
 				QVector<VerticalLayoutItem> reordered;
 				if (!reorderValuesByStableIds(layout.items, orderedIds, &reordered)) {
 					refreshItems();
@@ -1485,8 +1553,8 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 					return;
 				}
 				layout.items = std::move(reordered);
-				manager_->layouts().setVerticalLayout(layout);
-				manager_->saveVerticalLayout();
+				manager_->layouts(outputGroup_).setVerticalLayout(layout);
+				manager_->saveVerticalLayout(outputGroup_);
 			});
 		});
 
@@ -1495,7 +1563,7 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 	auto *sourceTools = new QHBoxLayout();
 	sourceTools->setContentsMargins(0, 0, 0, 0);
 	sourceTools->setSpacing(1);
-	auto *addSourceButton = makeTextToolButton("+", QStringLiteral("Add OBS source to vertical scene"));
+	auto *addSourceButton = makeTextToolButton("+", directionText(localizedText("Canvas.AddSource", "Add OBS source to vertical scene")));
 	auto *sourceMenu = new QMenu(addSourceButton);
 	connect(sourceMenu, &QMenu::aboutToShow, this, [this, sourceMenu]() {
 		refreshSourceList();
@@ -1511,16 +1579,16 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 			});
 		}
 		if (sourceMenu->isEmpty()) {
-			auto *empty = sourceMenu->addAction(QStringLiteral("No OBS sources available"));
+			auto *empty = sourceMenu->addAction(localizedText("Canvas.NoSources", "No OBS sources available"));
 			empty->setEnabled(false);
 		}
 	});
 	connect(addSourceButton, &QToolButton::clicked, this, [addSourceButton, sourceMenu]() {
 		sourceMenu->popup(addSourceButton->mapToGlobal(QPoint(0, addSourceButton->height())));
 	});
-	auto *removeSourceButton = makeTextToolButton("-", QStringLiteral("Remove vertical source"));
-	auto *sourceUp = makeIconToolButton(QStyle::SP_ArrowUp, QStringLiteral("Move source up"));
-	auto *sourceDown = makeIconToolButton(QStyle::SP_ArrowDown, QStringLiteral("Move source down"));
+	auto *removeSourceButton = makeTextToolButton("-", directionText(localizedText("Canvas.RemoveSource", "Remove vertical source")));
+	auto *sourceUp = makeIconToolButton(QStyle::SP_ArrowUp, localizedText("Canvas.SourceUp", "Move source up"));
+	auto *sourceDown = makeIconToolButton(QStyle::SP_ArrowDown, localizedText("Canvas.SourceDown", "Move source down"));
 	connect(removeSourceButton, &QToolButton::clicked, this, &VerticalLayoutEditor::removeItem);
 	connect(sourceUp, &QToolButton::clicked, this, &VerticalLayoutEditor::moveItemUp);
 	connect(sourceDown, &QToolButton::clicked, this, &VerticalLayoutEditor::moveItemDown);
@@ -1540,50 +1608,36 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 	workspace->setSizes({260, 340});
 	root->addWidget(workspace);
 
-	followScene_ = new QCheckBox("Follow OBS scene", this);
-	followScene_->setToolTip("Activate the linked DSK vertical scene when the main OBS scene changes.");
-	followScene_->setChecked(manager_->followObsScene());
+	followScene_ = new QCheckBox(localizedText("Canvas.Follow", "Follow OBS scene"), this);
+	followScene_->setToolTip(localizedText("Canvas.FollowHelp", "Activate the linked DSK vertical scene when the main OBS scene changes."));
+	followScene_->setChecked(manager_->followObsScene(outputGroup_));
 	connect(followScene_, &QCheckBox::checkStateChanged, this,
 		[this](Qt::CheckState state) { updateFollowScene(int(state)); });
 
-	auto *sceneLinkRow = new QHBoxLayout();
 	sceneLinkScene_ = new QComboBox(this);
 	sceneLinkScene_->setObjectName(QStringLiteral("dskObsLinkScene"));
 	sceneLinkTemplate_ = new QComboBox(this);
-	sceneLinkTemplate_->setObjectName(QStringLiteral("dskObsLinkVerticalScene"));
-	sceneLinkTemplate_->setToolTip("DSK vertical scene to activate when the selected OBS scene becomes active.");
-	auto *linkScene = new QPushButton("Link", this);
-	auto *unlinkScene = new QPushButton("Unlink", this);
+	sceneLinkTemplate_->setObjectName(directionText(QStringLiteral("dskObsLinkVerticalScene")));
+	sceneLinkTemplate_->setToolTip(localizedText("Canvas.SceneLinkHelp", "DSK vertical scene to activate when the selected OBS scene becomes active."));
+	auto *linkScene = new QPushButton(localizedText("Canvas.Link", "Link"), this);
+	auto *unlinkScene = new QPushButton(localizedText("Canvas.Unlink", "Unlink"), this);
 	unlinkScene->setObjectName(QStringLiteral("dskObsUnlinkScene"));
-	auto *refreshScenes = new QPushButton("Refresh", this);
+	auto *refreshScenes = new QPushButton(localizedText("Canvas.Refresh", "Refresh"), this);
 	connect(linkScene, &QPushButton::clicked, this, &VerticalLayoutEditor::addSceneLink);
 	connect(unlinkScene, &QPushButton::clicked, this, &VerticalLayoutEditor::removeSceneLink);
 	connect(refreshScenes, &QPushButton::clicked, this, &VerticalLayoutEditor::refreshSceneList);
 	connect(sceneLinkScene_, &QComboBox::currentTextChanged, this, &VerticalLayoutEditor::selectSceneLinkForObsScene);
-	sceneLinkRow->addWidget(sceneLinkScene_, 1);
-	sceneLinkRow->addWidget(sceneLinkTemplate_);
-	sceneLinkRow->addWidget(linkScene);
-	sceneLinkRow->addWidget(unlinkScene);
-	sceneLinkRow->addWidget(refreshScenes);
 
 	sceneLinks_ = new QListWidget(this);
 	sceneLinks_->setObjectName(QStringLiteral("dskObsSceneLinks"));
 	sceneLinks_->setMaximumHeight(68);
 	connect(sceneLinks_, &QListWidget::currentRowChanged, this, &VerticalLayoutEditor::selectSceneLink);
 
-	auto *obsLinksPage = new QWidget(this);
-	auto *obsLinksControls = new QVBoxLayout(obsLinksPage);
-	obsLinksControls->setContentsMargins(4, 3, 4, 3);
-	obsLinksControls->setSpacing(4);
 	obsLinkStatus_ = new QLabel(this);
 	obsLinkStatus_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-	obsLinkStatus_->setStyleSheet(QStringLiteral("QLabel { color: #cfd4dc; padding: 2px; }"));
-	auto *followRow = new QHBoxLayout();
-	followRow->addWidget(followScene_);
-	followRow->addWidget(obsLinkStatus_, 1);
-	obsLinksControls->addLayout(followRow);
-	obsLinksControls->addLayout(sceneLinkRow);
-	obsLinksControls->addWidget(sceneLinks_, 1);
+	obsLinkStatus_->setContentsMargins(2, 2, 2, 2);
+	auto *obsLinksPage = createCanvasObsLinksPanel(this, followScene_, obsLinkStatus_, sceneLinkScene_,
+						      sceneLinkTemplate_, {linkScene, unlinkScene, refreshScenes}, sceneLinks_);
 	obsLinksPage->setVisible(false);
 	connect(obsLinksToggle_, &QToolButton::toggled, obsLinksPage, &QWidget::setVisible);
 	root->addWidget(obsLinksPage);
@@ -1596,6 +1650,7 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 	refreshSourceList();
 	refreshItems();
 	setSetupVisible(setupToggle_->isChecked(), false);
+	clearSourceSelection();
 }
 
 void VerticalLayoutEditor::prepareForUnload()
@@ -1604,6 +1659,19 @@ void VerticalLayoutEditor::prepareForUnload()
 		saveTimer_->stop();
 	if (preview_)
 		preview_->prepareForUnload();
+}
+
+void VerticalLayoutEditor::showEvent(QShowEvent *event)
+{
+	QWidget::showEvent(event);
+	// Loading into an already-visible dock creates a native OBS display before
+	// the outer layout has settled. Repaint once after its final geometry is set
+	// so the initial wide/compact toolbar positions cannot remain on screen.
+	QTimer::singleShot(0, this, [this]() {
+		if (layout())
+			layout()->activate();
+		update();
+	});
 }
 
 void VerticalLayoutEditor::handleSceneCollectionChanged()
@@ -1623,17 +1691,30 @@ bool VerticalLayoutEditor::exercisePreviewCanvasReplacementForTest()
 
 bool VerticalLayoutEditor::exerciseSourceVisibilityToggleForTest()
 {
-	if (!items_ || items_->count() == 0 || !manager_)
+	if (!items_ || !manager_)
+		return false;
+	// The E2E runner replaces the synthetic layout after a restored dock may
+	// already have loaded its editor. Exercise the current layout, not old rows.
+	refreshItems();
+	if (items_->count() == 0)
 		return false;
 	const int row = items_->currentRow() >= 0 ? items_->currentRow() : 0;
 	auto *item = items_->item(row);
-	const auto &layout = manager_->layouts().verticalLayout();
+	const auto &layout = manager_->layouts(outputGroup_).verticalLayout();
 	if (!item || row < 0 || row >= layout.items.size())
 		return false;
+	const QString id = layout.items[row].id;
+	if (item->data(Qt::UserRole).toString() != id)
+		return false;
 	const bool initiallyVisible = layout.items[row].visible;
+	const auto checkVisibility = [this, row, &id](bool expected) {
+		const auto &currentItems = manager_->layouts(outputGroup_).verticalLayout().items;
+		return row < currentItems.size() && currentItems[row].id == id && currentItems[row].visible == expected;
+	};
 	item->setCheckState(initiallyVisible ? Qt::Unchecked : Qt::Checked);
+	const bool toggled = checkVisibility(!initiallyVisible);
 	item->setCheckState(initiallyVisible ? Qt::Checked : Qt::Unchecked);
-	return manager_->layouts().verticalLayout().items[row].visible == initiallyVisible;
+	return toggled && checkVisibility(initiallyVisible);
 }
 
 bool VerticalLayoutEditor::exerciseSetupVisibilityToggleForTest()
@@ -1679,7 +1760,9 @@ void VerticalLayoutEditor::refreshSourceList()
 			const QString sourceName = name ? QString::fromUtf8(name) : QString();
 			if (!sourceName.isEmpty() && sourceName != QStringLiteral("DSK Vertical Layout") &&
 			    sourceName != QStringLiteral("DSK Vertical Program") &&
-			    sourceName != QStringLiteral("DSK Vertical Preview"))
+			    sourceName != QStringLiteral("DSK Vertical Preview") &&
+			    sourceName != QStringLiteral("DSK Horizontal Program") &&
+			    sourceName != QStringLiteral("DSK Horizontal Preview"))
 				combo->addItem(obsSourceTypeIcon(source), sourceName);
 			return true;
 		},
@@ -1712,13 +1795,13 @@ void VerticalLayoutEditor::createScene()
 {
 	bool accepted = false;
 	const QString requestedName =
-		QInputDialog::getText(this, QStringLiteral("New DSK Vertical Scene"), QStringLiteral("Scene name"),
-				      QLineEdit::Normal, QStringLiteral("Vertical Scene"), &accepted)
+		QInputDialog::getText(this, directionText(localizedText("Canvas.NewScene", "New DSK Vertical Scene")), localizedText("Canvas.SceneName", "Scene name"),
+				      QLineEdit::Normal, directionText(localizedText("Canvas.DefaultScene", "Vertical Scene")), &accepted)
 			.trimmed();
 	if (!accepted || requestedName.isEmpty())
 		return;
 
-	const QString id = manager_->createVerticalScene(requestedName);
+	const QString id = manager_->createVerticalScene(requestedName, outputGroup_);
 	if (id.isEmpty())
 		return;
 	refreshItems();
@@ -1733,7 +1816,7 @@ void VerticalLayoutEditor::createScene()
 void VerticalLayoutEditor::removeScene()
 {
 	const int row = verticalScenes_ ? verticalScenes_->currentRow() : -1;
-	if (row < 0 || manager_->layouts().verticalScenes().size() <= 1)
+	if (row < 0 || manager_->layouts(outputGroup_).verticalScenes().size() <= 1)
 		return;
 	const auto *item = verticalScenes_->item(row);
 	if (!item)
@@ -1741,12 +1824,12 @@ void VerticalLayoutEditor::removeScene()
 	const QString sceneId = item->data(Qt::UserRole).toString();
 	const QString sceneName = item->text();
 	if (QMessageBox::question(this,
-				  QStringLiteral("Remove Vertical Scene"),
-				  QStringLiteral("Remove '%1'?").arg(sceneName),
+				  directionText(localizedText("Canvas.DeleteSceneTitle", "Remove Vertical Scene")),
+				  localizedText("Canvas.ConfirmDelete", "Remove '%1'?").arg(sceneName),
 				  QMessageBox::Yes | QMessageBox::No,
 				  QMessageBox::No) != QMessageBox::Yes)
 		return;
-	manager_->removeVerticalScene(sceneId);
+	manager_->removeVerticalScene(sceneId, outputGroup_);
 }
 
 void VerticalLayoutEditor::renameScene()
@@ -1761,14 +1844,14 @@ void VerticalLayoutEditor::renameScene()
 	const QString currentName = item->text();
 	bool accepted = false;
 	const QString name = QInputDialog::getText(this,
-						     QStringLiteral("Rename Vertical Scene"),
-						     QStringLiteral("Scene name"),
+						     directionText(localizedText("Canvas.RenameScene", "Rename Vertical Scene")),
+						     localizedText("Canvas.SceneName", "Scene name"),
 						     QLineEdit::Normal,
 						     currentName,
 						     &accepted)
 				     .trimmed();
 	if (accepted && !name.isEmpty())
-		manager_->renameVerticalScene(sceneId, name);
+		manager_->renameVerticalScene(sceneId, name, outputGroup_);
 }
 
 void VerticalLayoutEditor::moveSceneUp()
@@ -1777,7 +1860,7 @@ void VerticalLayoutEditor::moveSceneUp()
 	if (row <= 0)
 		return;
 	const auto *item = verticalScenes_->item(row);
-	if (item && manager_->moveVerticalScene(item->data(Qt::UserRole).toString(), -1))
+	if (item && manager_->moveVerticalScene(item->data(Qt::UserRole).toString(), -1, outputGroup_))
 		verticalScenes_->setCurrentRow(row - 1);
 }
 
@@ -1787,7 +1870,7 @@ void VerticalLayoutEditor::moveSceneDown()
 	if (row < 0 || row >= verticalScenes_->count() - 1)
 		return;
 	const auto *item = verticalScenes_->item(row);
-	if (item && manager_->moveVerticalScene(item->data(Qt::UserRole).toString(), 1))
+	if (item && manager_->moveVerticalScene(item->data(Qt::UserRole).toString(), 1, outputGroup_))
 		verticalScenes_->setCurrentRow(row + 1);
 }
 
@@ -1798,9 +1881,9 @@ void VerticalLayoutEditor::selectVerticalScene(int row)
 	const auto *item = verticalScenes_->item(row);
 	if (!item)
 		return;
-	if (!manager_->layouts().selectVerticalScene(item->data(Qt::UserRole).toString()))
+	if (!manager_->layouts(outputGroup_).selectVerticalScene(item->data(Qt::UserRole).toString()))
 		return;
-	QTimer::singleShot(0, this, [this]() { manager_->saveVerticalLayout(); });
+	QTimer::singleShot(0, this, [this]() { manager_->saveVerticalLayout(outputGroup_); });
 }
 
 void VerticalLayoutEditor::addSceneLink()
@@ -1810,7 +1893,7 @@ void VerticalLayoutEditor::addSceneLink()
 	SceneLayoutLink link;
 	link.sceneName = sceneLinkScene_->currentText();
 	link.verticalSceneId = sceneLinkTemplate_->currentData().toString();
-	manager_->upsertSceneLink(link);
+	manager_->upsertSceneLink(link, outputGroup_);
 	refreshItems();
 	selectSceneLinkForObsScene(link.sceneName);
 }
@@ -1825,7 +1908,7 @@ void VerticalLayoutEditor::removeSceneLink()
 	}
 	if (sceneName.trimmed().isEmpty())
 		return;
-	manager_->removeSceneLink(sceneName, sceneUuid);
+	manager_->removeSceneLink(sceneName, sceneUuid, outputGroup_);
 	refreshItems();
 }
 
@@ -1868,18 +1951,18 @@ void VerticalLayoutEditor::selectSceneLinkForObsScene(const QString &sceneName)
 
 void VerticalLayoutEditor::updateFollowScene(int state)
 {
-	manager_->setFollowObsScene(state == Qt::Checked);
+	manager_->setFollowObsScene(state == Qt::Checked, outputGroup_);
 	updateObsLinkStatus();
 }
 
 void VerticalLayoutEditor::centerSelectedItem()
 {
 	const int index = selectedIndex();
-	const auto &layout = manager_->layouts().verticalLayout();
+	const auto &layout = manager_->layouts(outputGroup_).verticalLayout();
 	if (index < 0 || index >= layout.items.size())
 		return;
 
-	QRectF rect = displayedContentRect(layout.items[index], sourceVideoSize(layout.items[index].sourceName));
+	QRectF rect = layout.items[index].rect;
 	rect.moveCenter(QPointF(layout.width / 2.0, layout.height / 2.0));
 	setSelectedItemRect(rect);
 }
@@ -1887,7 +1970,7 @@ void VerticalLayoutEditor::centerSelectedItem()
 void VerticalLayoutEditor::fitSelectedItemToCanvas()
 {
 	const int index = selectedIndex();
-	VerticalLayout layout = manager_->layouts().verticalLayout();
+	VerticalLayout layout = manager_->layouts(outputGroup_).verticalLayout();
 	if (index < 0 || index >= layout.items.size())
 		return;
 
@@ -1895,7 +1978,7 @@ void VerticalLayoutEditor::fitSelectedItemToCanvas()
 	sourceSize = croppedSourceSize(layout.items[index], sourceSize);
 	layout.items[index].fitMode = FitMode::Fit;
 	layout.items[index].rect = centeredAspectFitRect(sourceSize, QSizeF(layout.width, layout.height));
-	manager_->layouts().setVerticalLayout(layout);
+	manager_->layouts(outputGroup_).setVerticalLayout(layout);
 	saveNow();
 	refreshItems();
 	items_->setCurrentRow(index);
@@ -1904,7 +1987,7 @@ void VerticalLayoutEditor::fitSelectedItemToCanvas()
 void VerticalLayoutEditor::fillSelectedItemToCanvas()
 {
 	const int index = selectedIndex();
-	VerticalLayout layout = manager_->layouts().verticalLayout();
+	VerticalLayout layout = manager_->layouts(outputGroup_).verticalLayout();
 	if (index < 0 || index >= layout.items.size())
 		return;
 
@@ -1921,7 +2004,7 @@ void VerticalLayoutEditor::fillSelectedItemToCanvas()
 	}
 	layout.items[index].fitMode = FitMode::Fill;
 	layout.items[index].rect = rect;
-	manager_->layouts().setVerticalLayout(layout);
+	manager_->layouts(outputGroup_).setVerticalLayout(layout);
 	saveNow();
 	refreshItems();
 	items_->setCurrentRow(index);
@@ -1933,15 +2016,15 @@ void VerticalLayoutEditor::addItem()
 	if (sourceName.isEmpty())
 		return;
 
-	VerticalLayout layout = manager_->layouts().verticalLayout();
+	VerticalLayout layout = manager_->layouts(outputGroup_).verticalLayout();
 	VerticalLayoutItem item;
 	item.id = newTargetId();
 	item.sourceName = sourceName;
 	item.fitMode = FitMode::Fit;
 	item.rect = centeredAspectFitRect(sourceVideoSize(sourceName), QSizeF(layout.width, layout.height));
 	layout.items.push_back(item);
-	manager_->layouts().setVerticalLayout(layout);
-	manager_->saveVerticalLayout();
+	manager_->layouts(outputGroup_).setVerticalLayout(layout);
+	manager_->saveVerticalLayout(outputGroup_);
 	refreshItems();
 	items_->setCurrentRow(layout.items.size() - 1);
 }
@@ -1951,10 +2034,10 @@ void VerticalLayoutEditor::removeItem()
 	const int index = selectedIndex();
 	if (index < 0)
 		return;
-	VerticalLayout layout = manager_->layouts().verticalLayout();
+	VerticalLayout layout = manager_->layouts(outputGroup_).verticalLayout();
 	layout.items.removeAt(index);
-	manager_->layouts().setVerticalLayout(layout);
-	manager_->saveVerticalLayout();
+	manager_->layouts(outputGroup_).setVerticalLayout(layout);
+	manager_->saveVerticalLayout(outputGroup_);
 	refreshItems();
 }
 
@@ -1963,9 +2046,9 @@ void VerticalLayoutEditor::moveItemUp()
 	const int index = selectedIndex();
 	if (index <= 0)
 		return;
-	VerticalLayout layout = manager_->layouts().verticalLayout();
+	VerticalLayout layout = manager_->layouts(outputGroup_).verticalLayout();
 	layout.items.move(index, index - 1);
-	manager_->layouts().setVerticalLayout(layout);
+	manager_->layouts(outputGroup_).setVerticalLayout(layout);
 	saveNow();
 	refreshItems();
 	items_->setCurrentRow(index - 1);
@@ -1974,12 +2057,12 @@ void VerticalLayoutEditor::moveItemUp()
 void VerticalLayoutEditor::moveItemDown()
 {
 	const int index = selectedIndex();
-	const auto &current = manager_->layouts().verticalLayout();
+	const auto &current = manager_->layouts(outputGroup_).verticalLayout();
 	if (index < 0 || index >= current.items.size() - 1)
 		return;
 	VerticalLayout layout = current;
 	layout.items.move(index, index + 1);
-	manager_->layouts().setVerticalLayout(layout);
+	manager_->layouts(outputGroup_).setVerticalLayout(layout);
 	saveNow();
 	refreshItems();
 	items_->setCurrentRow(index + 1);
@@ -1987,7 +2070,7 @@ void VerticalLayoutEditor::moveItemDown()
 
 void VerticalLayoutEditor::selectItem(int row)
 {
-	const auto &layout = manager_->layouts().verticalLayout();
+	const auto &layout = manager_->layouts(outputGroup_).verticalLayout();
 	if (row < 0 || row >= layout.items.size()) {
 		preview_->setSelectedIndex(-1);
 		setLayerControlsEnabled(false);
@@ -2004,6 +2087,8 @@ void VerticalLayoutEditor::selectItem(int row)
 	const int fitIndex = fit_->findData(fitModeToString(item.fitMode));
 	fit_->setCurrentIndex(fitIndex >= 0 ? fitIndex : 1);
 	visible_->setChecked(item.visible);
+	flipHorizontal_->setChecked(item.flipHorizontal);
+	flipVertical_->setChecked(item.flipVertical);
 	loading_ = false;
 	preview_->setSelectedIndex(row);
 }
@@ -2013,7 +2098,7 @@ void VerticalLayoutEditor::updateItemVisibility(QListWidgetItem *item)
 	if (loading_ || !item || !items_)
 		return;
 	const int row = items_->row(item);
-	const auto &current = manager_->layouts().verticalLayout();
+	const auto &current = manager_->layouts(outputGroup_).verticalLayout();
 	if (row < 0 || row >= current.items.size())
 		return;
 	const bool visible = item->checkState() == Qt::Checked;
@@ -2021,7 +2106,7 @@ void VerticalLayoutEditor::updateItemVisibility(QListWidgetItem *item)
 		return;
 	VerticalLayout layout = current;
 	layout.items[row].visible = visible;
-	manager_->layouts().setVerticalLayout(layout);
+	manager_->layouts(outputGroup_).setVerticalLayout(layout);
 	preview_->setLayoutData(layout);
 	QTimer::singleShot(0, this, [this]() { saveNow(); });
 }
@@ -2034,15 +2119,28 @@ void VerticalLayoutEditor::updateSelectedItem()
 	if (index < 0)
 		return;
 
-	VerticalLayout layout = manager_->layouts().verticalLayout();
+	VerticalLayout layout = manager_->layouts(outputGroup_).verticalLayout();
 	auto &item = layout.items[index];
-	item.rect = QRectF(x_->value(), y_->value(), w_->value(), h_->value());
-	item.fitMode = fitModeFromString(fit_->currentData().toString());
-	item.visible = visible_->isChecked();
-	manager_->layouts().setVerticalLayout(layout);
-	manager_->saveVerticalLayout();
-	refreshItems();
-	items_->setCurrentRow(index);
+	if (sender() == x_)
+		item.rect.moveLeft(x_->value());
+	else if (sender() == y_)
+		item.rect.moveTop(y_->value());
+	else if (sender() == w_)
+		item.rect.setWidth(w_->value());
+	else if (sender() == h_)
+		item.rect.setHeight(h_->value());
+	else if (sender() == fit_)
+		item.fitMode = fitModeFromString(fit_->currentData().toString());
+	else if (sender() == visible_)
+		item.visible = visible_->isChecked();
+	else if (sender() == flipHorizontal_)
+		item.flipHorizontal = flipHorizontal_->isChecked();
+	else if (sender() == flipVertical_)
+		item.flipVertical = flipVertical_->isChecked();
+	else
+		return;
+	manager_->layouts(outputGroup_).setVerticalLayout(layout);
+	saveNow();
 }
 
 void VerticalLayoutEditor::refreshItems()
@@ -2068,13 +2166,13 @@ void VerticalLayoutEditor::refreshItems()
 	const QString selectedLinkedSceneId = sceneLinkTemplate_->currentData().toString();
 	sceneLinkTemplate_->clear();
 	int activeVerticalSceneRow = -1;
-	for (const auto &scene : manager_->layouts().verticalScenes()) {
-		const bool activeScene = scene.id == manager_->layouts().activeVerticalSceneId();
+	for (const auto &scene : manager_->layouts(outputGroup_).verticalScenes()) {
+		const bool activeScene = scene.id == manager_->layouts(outputGroup_).activeVerticalSceneId();
 		auto *sceneItem = new QListWidgetItem(activeScene ? style()->standardIcon(QStyle::SP_MediaPlay) : QIcon(),
 						      scene.name);
 		sceneItem->setData(Qt::UserRole, scene.id);
-		sceneItem->setToolTip(activeScene ? QStringLiteral("Active DSK vertical output scene")
-						  : QStringLiteral("DSK vertical scene"));
+		sceneItem->setToolTip(activeScene ? directionText(localizedText("Canvas.ActiveScene", "Active DSK vertical output scene"))
+						  : directionText(localizedText("Canvas.Scene", "DSK vertical scene")));
 		verticalScenes_->addItem(sceneItem);
 		if (activeScene)
 			activeVerticalSceneRow = verticalScenes_->count() - 1;
@@ -2086,24 +2184,24 @@ void VerticalLayoutEditor::refreshItems()
 	if (linkedSceneIndex >= 0)
 		sceneLinkTemplate_->setCurrentIndex(linkedSceneIndex);
 	int selectedSceneLinkRow = -1;
-	for (const auto &link : manager_->sceneLinks()) {
-		const QString sceneName = manager_->layouts().verticalSceneName(link.verticalSceneId);
+	for (const auto &link : manager_->sceneLinks(outputGroup_)) {
+		const QString sceneName = manager_->layouts(outputGroup_).verticalSceneName(link.verticalSceneId);
 		const QString linkedObsScene = manager_->resolvedObsSceneName(link.sceneUuid, link.sceneName);
 		const QString linkedObsSceneDisplay = linkedObsScene.isEmpty()
-						      ? QStringLiteral("Missing: %1").arg(link.sceneName)
+						      ? localizedText("Canvas.MissingLink", "Missing: %1").arg(link.sceneName)
 						      : linkedObsScene;
 		const QString prefix = sceneLinkMatches(link, manager_->currentObsSceneName(), manager_->currentObsSceneUuid())
-					       ? QStringLiteral("Current: ")
+					       ? localizedText("Canvas.Current", "Current: ")
 					       : QString();
 		auto *linkItem = new QListWidgetItem(QString("%1%2 -> %3").arg(
 			prefix,
 			linkedObsSceneDisplay,
-			sceneName.isEmpty() ? QStringLiteral("(missing DSK scene)") : sceneName));
+			sceneName.isEmpty() ? localizedText("Canvas.MissingScene", "(missing DSK scene)") : sceneName));
 		linkItem->setData(SceneLinkNameRole, link.sceneName);
 		linkItem->setData(SceneLinkUuidRole, link.sceneUuid);
 		linkItem->setData(SceneLinkVerticalSceneIdRole, link.verticalSceneId);
 		linkItem->setData(SceneLinkResolvedNameRole, linkedObsScene);
-		linkItem->setToolTip(QStringLiteral("Select this link to edit or unlink it."));
+		linkItem->setToolTip(localizedText("Canvas.SelectLink", "Select this link to edit or unlink it."));
 		sceneLinks_->addItem(linkItem);
 		const bool selectedLinkMatches = !selectedSceneLinkUuid.isEmpty()
 						 ? link.sceneUuid == selectedSceneLinkUuid
@@ -2112,7 +2210,7 @@ void VerticalLayoutEditor::refreshItems()
 			selectedSceneLinkRow = sceneLinks_->count() - 1;
 	}
 	updateObsLinkStatus();
-	const auto &layout = manager_->layouts().verticalLayout();
+	const auto &layout = manager_->layouts(outputGroup_).verticalLayout();
 	for (int i = 0; i < layout.items.size(); ++i) {
 		const auto &layoutItem = layout.items[i];
 		auto *sourceItem = new QListWidgetItem(obsSourceTypeIcon(layoutItem.sourceName),
@@ -2120,7 +2218,7 @@ void VerticalLayoutEditor::refreshItems()
 		sourceItem->setData(Qt::UserRole, layoutItem.id);
 		sourceItem->setFlags(sourceItem->flags() | Qt::ItemIsUserCheckable);
 		sourceItem->setCheckState(layoutItem.visible ? Qt::Checked : Qt::Unchecked);
-		sourceItem->setToolTip(QStringLiteral("%1x%2 at %3,%4")
+		sourceItem->setToolTip(localizedText("Canvas.SourceGeometry", "%1×%2 at %3, %4")
 					       .arg(std::lround(layoutItem.rect.width()))
 					       .arg(std::lround(layoutItem.rect.height()))
 					       .arg(std::lround(layoutItem.rect.x()))
@@ -2137,27 +2235,23 @@ void VerticalLayoutEditor::refreshItems()
 		selectSceneLinkForObsScene(sceneLinkScene_->currentText());
 	}
 	if (!setupToggle_ || !setupToggle_->isChecked()) {
-		items_->setCurrentRow(-1);
-		items_->clearSelection();
-		preview_->setSelectedIndex(-1);
-		setLayerControlsEnabled(false);
+		clearSourceSelection();
 	} else if (selected >= 0 && selected < layout.items.size()) {
 		items_->setCurrentRow(selected);
 		selectItem(selected);
-	} else if (!layout.items.isEmpty()) {
-		items_->setCurrentRow(0);
-		selectItem(0);
 	} else {
-		preview_->setSelectedIndex(-1);
-		setLayerControlsEnabled(false);
+		// OBS scene/source notifications also refresh this list. Preserve an
+		// explicitly cleared selection instead of restoring the first source.
+		clearSourceSelection();
 	}
 }
 
 int VerticalLayoutEditor::selectedIndex() const
 {
 	const int row = items_->currentRow();
-	const auto &layout = manager_->layouts().verticalLayout();
-	if (row < 0 || row >= layout.items.size())
+	const auto &layout = manager_->layouts(outputGroup_).verticalLayout();
+	const auto *item = items_->currentItem();
+	if (!item || row < 0 || row >= layout.items.size() || item->data(Qt::UserRole).toString() != layout.items[row].id)
 		return -1;
 	return row;
 }
@@ -2165,13 +2259,13 @@ int VerticalLayoutEditor::selectedIndex() const
 void VerticalLayoutEditor::setSelectedItemRect(const QRectF &rect)
 {
 	const int row = selectedIndex();
-	const auto &currentLayout = manager_->layouts().verticalLayout();
+	const auto &currentLayout = manager_->layouts(outputGroup_).verticalLayout();
 	if (row < 0 || row >= currentLayout.items.size())
 		return;
 
 	VerticalLayout layout = currentLayout;
 	layout.items[row].rect = rect;
-	manager_->layouts().setVerticalLayout(layout);
+	manager_->layouts(outputGroup_).setVerticalLayout(layout);
 	saveNow();
 	refreshItems();
 	items_->setCurrentRow(row);
@@ -2188,7 +2282,7 @@ void VerticalLayoutEditor::saveNow()
 	if (saveTimer_)
 		saveTimer_->stop();
 	if (manager_)
-		manager_->saveVerticalLayout();
+		manager_->saveVerticalLayout(outputGroup_);
 }
 
 void VerticalLayoutEditor::setSetupVisible(bool visible, bool persist)
@@ -2204,32 +2298,37 @@ void VerticalLayoutEditor::setSetupVisible(bool visible, bool persist)
 			setupSelectedRow_ = items_->currentRow();
 		transformToggle_->setChecked(false);
 		obsLinksToggle_->setChecked(false);
-		if (items_) {
-			const QSignalBlocker blocker(items_);
-			items_->setCurrentRow(-1);
-			items_->clearSelection();
-		}
-		if (preview_)
-			preview_->setSelectedIndex(-1);
-		setLayerControlsEnabled(false);
+		clearSourceSelection();
 	} else if (items_ && setupSelectedRow_ >= 0 && setupSelectedRow_ < items_->count()) {
 		items_->setCurrentRow(setupSelectedRow_);
 		selectItem(setupSelectedRow_);
 	}
 
 	if (persist)
-		saveVerticalSetupVisiblePreference(visible);
+		saveVerticalSetupVisiblePreference(visible, outputGroup_);
+}
+
+void VerticalLayoutEditor::clearSourceSelection()
+{
+	if (items_) {
+		const QSignalBlocker blocker(items_);
+		items_->setCurrentRow(-1);
+		items_->clearSelection();
+	}
+	if (preview_)
+		preview_->setSelectedIndex(-1);
+	setLayerControlsEnabled(false);
 }
 
 void VerticalLayoutEditor::updateItemRectFromPreview(int row, const QRectF &rect, bool save)
 {
-	const auto &currentLayout = manager_->layouts().verticalLayout();
+	const auto &currentLayout = manager_->layouts(outputGroup_).verticalLayout();
 	if (row < 0 || row >= currentLayout.items.size())
 		return;
 
 	VerticalLayout layout = currentLayout;
 	layout.items[row].rect = rect;
-	manager_->layouts().setVerticalLayout(layout);
+	manager_->layouts(outputGroup_).setVerticalLayout(layout);
 	if (save)
 		saveNow();
 	else
@@ -2260,6 +2359,10 @@ void VerticalLayoutEditor::setLayerControlsEnabled(bool enabled)
 		fit_->setEnabled(enabled);
 	if (visible_)
 		visible_->setEnabled(enabled);
+	if (flipHorizontal_)
+		flipHorizontal_->setEnabled(enabled);
+	if (flipVertical_)
+		flipVertical_->setEnabled(enabled);
 }
 
 void VerticalLayoutEditor::updateSceneStatus()
@@ -2267,15 +2370,15 @@ void VerticalLayoutEditor::updateSceneStatus()
 	if (!manager_)
 		return;
 
-	const QString active = manager_->layouts().activeVerticalSceneName().isEmpty() ?
-				       QStringLiteral("(none)") :
-				       manager_->layouts().activeVerticalSceneName();
+	const QString active = manager_->layouts(outputGroup_).activeVerticalSceneName().isEmpty() ?
+				       localizedText("Canvas.None", "(none)") :
+				       manager_->layouts(outputGroup_).activeVerticalSceneName();
 
 	if (activeSceneStatus_)
-		activeSceneStatus_->setText(QStringLiteral("Vertical Program: %1").arg(active));
+		activeSceneStatus_->setText(directionText(localizedText("Canvas.Program", "Vertical Program: %1")).arg(active));
 
 	if (sourcesHeader_)
-		sourcesHeader_->setText(QString::number(manager_->layouts().verticalLayout().items.size()));
+		sourcesHeader_->setText(QString::number(manager_->layouts(outputGroup_).verticalLayout().items.size()));
 }
 
 void VerticalLayoutEditor::updateObsLinkStatus()
@@ -2286,18 +2389,19 @@ void VerticalLayoutEditor::updateObsLinkStatus()
 	const QString obsScene = currentFrontendSceneName();
 	const QString obsSceneUuid = manager_->currentObsSceneUuid();
 	QString linkedScene;
-	for (const auto &link : manager_->sceneLinks()) {
+	for (const auto &link : manager_->sceneLinks(outputGroup_)) {
 		if (sceneLinkMatches(link, obsScene, obsSceneUuid)) {
-			linkedScene = manager_->layouts().verticalSceneName(link.verticalSceneId);
+			linkedScene = manager_->layouts(outputGroup_).verticalSceneName(link.verticalSceneId);
 			if (linkedScene.isEmpty())
-				linkedScene = QStringLiteral("(missing DSK scene)");
+				linkedScene = localizedText("Canvas.MissingScene", "(missing DSK scene)");
 			break;
 		}
 	}
 
-	const QString obsName = obsScene.isEmpty() ? QStringLiteral("(no OBS scene)") : obsScene;
-	const QString linkText = linkedScene.isEmpty() ? QStringLiteral("Not linked") : linkedScene;
+	const QString obsName = obsScene.isEmpty() ? localizedText("Canvas.NoObsScene", "(no OBS scene)") : obsScene;
+	const QString linkText = linkedScene.isEmpty() ? localizedText("Canvas.NotLinked", "Not linked") : linkedScene;
 	obsLinkStatus_->setText(QStringLiteral("%1 -> %2").arg(obsName, linkText));
+	obsLinkStatus_->setToolTip(obsLinkStatus_->text());
 	updateSceneStatus();
 }
 

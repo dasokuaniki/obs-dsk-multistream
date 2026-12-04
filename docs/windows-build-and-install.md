@@ -1,6 +1,9 @@
 # Windows Build and Install
 
-This project targets OBS Studio 32.x. As of 2026-06-02, the current OBS documentation site is for OBS Studio 32.1.2.
+The Windows x64 build uses the OBS Studio 32.1.2 SDK so the same DLL can
+run on OBS 32.1.2 and OBS 33.0.1. On OBS 33 the plugin queries the loaded
+runtime for per-canvas video activity, allowing an idle canvas to retain
+its identity when resized while another output is active.
 
 Official references:
 
@@ -117,7 +120,7 @@ Scene Routing is retained for internal testing but hidden from normal beta users
 
 ## Build the Distribution Installer
 
-Use Inno Setup 6.7.3 (the pinned CI compiler), then build the plugin and run:
+Install the required Inno Setup 6.7.3 compiler, then build the plugin and run:
 
 ```powershell
 powershell.exe -ExecutionPolicy Bypass -File scripts\build-windows-installer.ps1 -BuildDir build\windows-x64-sdk3
@@ -125,12 +128,12 @@ powershell.exe -ExecutionPolicy Bypass -File scripts\build-windows-installer.ps1
 
 The packaging script rejects build trees or DLLs that contain E2E automation hooks. If this build directory was used for OBS-integrated E2E testing, run the normal configure command again without `-EnableE2eHooks` and rebuild before packaging.
 
-Windows CI installs the fixed official compiler into its temporary runner
-directory after checking SHA-256 and the upstream Authenticode signature and
-timestamp. A synthetic `Output=no` compilation checks the compiler engine
-version, and packaging receives that exact compiler via `-IsccPath`, rather than
-relying on the runner image or an unpinned package-manager install. This CI-only
-toolchain change does not replace the separately signed public download.
+Windows CI installs the same fixed compiler into its temporary runner directory,
+after checking the official immutable release asset's SHA-256 and upstream
+Authenticode signature/timestamp. It passes that compiler via `-IsccPath` rather
+than relying on the runner image's preinstalled Inno Setup version. The packaging
+script's exact compiler-version check remains mandatory. CI artifacts do not
+replace the separately verified and signed public download.
 
 The script stages only the runtime DLL, locale files, platform presets, and a SHA-256 manifest. It validates the staged layout, rejects development artifacts, compiles the installer without warnings, and writes:
 
@@ -140,6 +143,13 @@ release\DSK-Multistream-<version>-Windows-x64-Setup.exe.sha256
 ```
 
 The installer requires Windows 10 or later, 64-bit OBS Studio 32 or later, and administrator approval because it installs for all users under `%ProgramData%\obs-studio\plugins\obs-dsk-multistream`. Close OBS before installing or uninstalling. A newer package with the same application ID performs an in-place update.
+
+OBS 33 continues to discover this legacy install layout. For a fresh OBS 33
+portable test, use the self-contained layout
+`plugins/obs-dsk-multistream/obs-dsk-multistream.dll` and
+`plugins/obs-dsk-multistream/data/`. Do not put the same module in both
+layouts in one test: verify the loaded DLL path and hash.
+See the [OBS legacy plugin layout guide](https://obsproject.com/kb/legacy-plugin-developer-info).
 
 Uninstall from **Windows Settings > Apps > Installed apps > DSK Multistream for OBS > Uninstall**. Uninstall removes the dedicated plugin directory and Windows uninstall registration. OBS profiles, DSK target/layout settings, stream keys, and OAuth credentials are stored outside that directory and are intentionally preserved so reinstalling does not erase user configuration.
 
@@ -164,7 +174,7 @@ The script checks:
 
 - Built DLL exists.
 - Installed DLL exists and matches the built DLL after normalizing the PE signature area.
-- Platform presets are valid JSON and include Twitch, YouTube, Kick, TikTok, and Custom RTMP.
+- Platform presets are valid JSON and include Twitch, YouTube, Kick, and Manual RTMP.
 - `en-US` and `ja-JP` locale files have matching keys.
 - The OBS runtime contains a valid Authenticode-signed `libcurl.dll`, and the DSK package contains no obsolete Qt TLS plugins.
 
@@ -234,6 +244,31 @@ For SignPath release signing, configure these repository values after the SignPa
 Upload `signing/signpath-plugin.xml` and `signing/signpath-installer.xml` as the two SignPath artifact configurations. The workflow signs the plugin DLL first, verifies it, embeds it into the installer, then signs and verifies the installer. Signing runs only for a `v<version>` tag and requires manual approval in SignPath. The tag must match the version in `buildspec.json` and `CMakeLists.txt`.
 
 The optional `DSK_OAUTH_APP_CONFIG_JSON` repository secret supplies the publisher-managed YouTube OAuth desktop application to release builds. Pull-request builds do not require it and produce a compatible build without bundled publisher credentials.
+
+SignPath Foundation was not approved for this project, so it is not the current
+release route. The active SSL.com route signs interactively on the private home
+server and uses Inno Setup's external signed-uninstaller flow. Start by staging
+the reviewed unsigned plugin DLL:
+
+```powershell
+powershell.exe -ExecutionPolicy Bypass -File scripts\external-windows-signing.ps1 -Phase StagePlugin -BuildDir build\windows-x64-sdk3 -WorkDir build\windows-external-signing-<commit>
+```
+
+Sign the reported DLL on the private server, return it to the same path, and run
+`-Phase PrepareUninstaller`. Sign the reported `.e32` file on the private server,
+return it, and run `-Phase BuildInstaller`. Sign the reported setup EXE on the
+private server, return it, then run `-Phase VerifyRelease`. The verifier rejects
+a missing signature, missing trusted timestamp, signer mismatch, E2E-enabled
+build, unexpected version, or pre-existing output. It writes the public SHA-256
+file only after every layer passes.
+
+The Windows CKA helper `scripts\sign-windows-release.ps1 -PlanOnly` remains
+available for diagnostics and for environments where the provider works, but a
+CKA failure is not a reason to omit any signature. Never put an eSigner password,
+OTP value, credential identifier, or private-key material in this repository,
+command history, build log, or support message. The installer E2E check with
+`-RequireValidSignatures` must still confirm that the installed uninstaller has
+the same signer and a trusted timestamp.
 
 After signing both the built DLL and staged package DLL, enforce the local release gate with:
 

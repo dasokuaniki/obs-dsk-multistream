@@ -19,6 +19,8 @@ void outputTargetFromJsonInto(const QJsonObject &object, OutputTarget &target)
 	target.name = object.value("name").toString("Untitled");
 	target.platformId = object.value("platformId").toString("custom");
 	target.authMode = targetAuthModeFromString(object.value("authMode").toString("manual-rtmp"));
+	target.youtubeBroadcastMode = youtubeBroadcastModeFromString(
+		object.value("youtubeBroadcastMode").toString("normal"));
 	target.authAccountName = object.value("authAccountName").toString();
 	target.authCredentialRef = object.value("authCredentialRef").toString();
 	target.oauthClientId = object.value("oauthClientId").toString();
@@ -68,6 +70,7 @@ QJsonObject outputTargetToJson(const OutputTarget &target)
 	object.insert("name", target.name);
 	object.insert("platformId", target.platformId);
 	object.insert("authMode", targetAuthModeToString(target.authMode));
+	object.insert("youtubeBroadcastMode", youtubeBroadcastModeToString(target.youtubeBroadcastMode));
 	object.insert("authAccountName", target.authAccountName);
 	object.insert("authCredentialRef", target.authCredentialRef);
 	object.insert("oauthClientId", target.oauthClientId);
@@ -128,11 +131,11 @@ QJsonObject sceneLayoutLinkToJson(const SceneLayoutLink &link)
 	return object;
 }
 
-VerticalLayout verticalLayoutFromJson(const QJsonObject &object)
+VerticalLayout verticalLayoutFromJson(const QJsonObject &object, int defaultWidth, int defaultHeight)
 {
 	VerticalLayout layout;
-	layout.width = object.value("width").toInt(1080);
-	layout.height = object.value("height").toInt(1920);
+	layout.width = object.value("width").toInt(defaultWidth);
+	layout.height = object.value("height").toInt(defaultHeight);
 	layout.templateId = object.value("templateId").toString("full-screen");
 
 	const QJsonArray items = object.value("items").toArray();
@@ -145,10 +148,12 @@ VerticalLayout verticalLayoutFromJson(const QJsonObject &object)
 		layout.items.push_back({
 			itemObject.value("id").toString(newTargetId()),
 			itemObject.value("sourceName").toString(),
-			QRectF(rect.value("x").toDouble(), rect.value("y").toDouble(), rect.value("w").toDouble(1080), rect.value("h").toDouble(1920)),
+			QRectF(rect.value("x").toDouble(), rect.value("y").toDouble(), rect.value("w").toDouble(layout.width), rect.value("h").toDouble(layout.height)),
 			QRectF(crop.value("left").toDouble(), crop.value("top").toDouble(), crop.value("right").toDouble(), crop.value("bottom").toDouble()),
 			fitModeFromString(itemObject.value("fitMode").toString("fill")),
 			itemObject.value("visible").toBool(true),
+			itemObject.value("flipHorizontal").toBool(false),
+			itemObject.value("flipVertical").toBool(false),
 		});
 	}
 	return layout;
@@ -182,19 +187,21 @@ QJsonObject verticalLayoutToJson(const VerticalLayout &layout)
 		itemObject.insert("crop", crop);
 		itemObject.insert("fitMode", fitModeToString(item.fitMode));
 		itemObject.insert("visible", item.visible);
+		itemObject.insert("flipHorizontal", item.flipHorizontal);
+		itemObject.insert("flipVertical", item.flipVertical);
 		items.push_back(itemObject);
 	}
 	object.insert("items", items);
 	return object;
 }
 
-VerticalLayoutScene verticalLayoutSceneFromJson(const QJsonObject &object)
+VerticalLayoutScene verticalLayoutSceneFromJson(const QJsonObject &object, int defaultWidth, int defaultHeight)
 {
 	VerticalLayoutScene scene;
 	scene.id = object.value("id").toString(newTargetId());
 	scene.name = object.value("name").toString("Vertical Scene");
-	scene.layout = verticalLayoutFromJson(object.value("layout").toObject());
-	normalizeLoadedVerticalLayout(scene.layout);
+	scene.layout = verticalLayoutFromJson(object.value("layout").toObject(), defaultWidth, defaultHeight);
+	normalizeVerticalLayoutGeometry(scene.layout, defaultWidth, defaultHeight);
 	return scene;
 }
 

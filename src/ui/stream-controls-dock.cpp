@@ -1,5 +1,8 @@
 #include "ui/stream-controls-dock.hpp"
+#include "ui/localized-text.hpp"
 
+#include "ui/stream-control-visuals.hpp"
+#include "ui/stream-control-assets.hpp"
 #include "ui/stream-controls-state.hpp"
 
 #include "core/diagnostics.hpp"
@@ -8,23 +11,27 @@
 
 #include <obs.h>
 #include <obs-frontend-api.h>
-#include <util/bmem.h>
 
 #include <QDateTime>
-#include <QFile>
+#include <QFrame>
+#include <QGraphicsDropShadowEffect>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QJsonArray>
-#include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
-#include <QPainter>
-#include <QPainterPath>
+#include <QMenu>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QSizePolicy>
 #include <QSet>
 #include <QShowEvent>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
+
+#include <limits>
 
 namespace dsk {
 namespace {
@@ -35,119 +42,6 @@ struct ObsNativeStreamInfo {
 	QString serviceName = "OBS Native Stream";
 	QString accountLabel;
 	QString detail = "OBS native stream";
-};
-
-class PlatformBadge : public QWidget {
-public:
-	explicit PlatformBadge(QString platformId, QString fallbackText, QWidget *parent = nullptr)
-		: QWidget(parent),
-		  platformId_(platformId.toLower()),
-		  fallbackText_(fallbackText.trimmed().isEmpty() ? QStringLiteral("?") : fallbackText.trimmed().left(2).toUpper())
-	{
-		setFixedSize(30, 30);
-	}
-
-	void setIdentity(const QString &platformId, const QString &fallbackText)
-	{
-		const QString nextPlatformId = platformId.toLower();
-		const QString nextFallback = fallbackText.trimmed().isEmpty()
-					     ? QStringLiteral("?")
-					     : fallbackText.trimmed().left(2).toUpper();
-		if (platformId_ == nextPlatformId && fallbackText_ == nextFallback)
-			return;
-		platformId_ = nextPlatformId;
-		fallbackText_ = nextFallback;
-		update();
-	}
-
-protected:
-	void paintEvent(QPaintEvent *) override
-	{
-		QPainter p(this);
-		p.setRenderHint(QPainter::Antialiasing, true);
-
-		const QRectF r = rect().adjusted(1, 1, -1, -1);
-		if (platformId_ == "youtube") {
-			p.setPen(Qt::NoPen);
-			p.setBrush(QColor("#ff0033"));
-			p.drawRoundedRect(r, 4, 4);
-			QPainterPath play;
-			play.moveTo(12, 9);
-			play.lineTo(12, 21);
-			play.lineTo(22, 15);
-			play.closeSubpath();
-			p.setBrush(Qt::white);
-			p.drawPath(play);
-			return;
-		}
-
-		if (platformId_ == "kick") {
-			p.setPen(Qt::NoPen);
-			p.setBrush(QColor("#53fc18"));
-			p.drawRoundedRect(r, 4, 4);
-			p.setPen(QColor("#111318"));
-			QFont f = p.font();
-			f.setBold(true);
-			f.setPixelSize(20);
-			p.setFont(f);
-			p.drawText(rect(), Qt::AlignCenter, "K");
-			return;
-		}
-
-		if (platformId_ == "tiktok") {
-			p.setPen(Qt::NoPen);
-			p.setBrush(QColor("#111318"));
-			p.drawRoundedRect(r, 4, 4);
-			QPen cyan(QColor("#25f4ee"), 4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-			QPen red(QColor("#fe2c55"), 4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-			QPen white(Qt::white, 4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-			auto drawNote = [&](const QPen &pen, qreal dx, qreal dy) {
-				p.setPen(pen);
-				p.drawLine(QPointF(18 + dx, 7 + dy), QPointF(18 + dx, 20 + dy));
-				p.drawLine(QPointF(18 + dx, 7 + dy), QPointF(24 + dx, 11 + dy));
-				p.drawEllipse(QPointF(13 + dx, 21 + dy), 4, 4);
-			};
-			drawNote(cyan, -2, 1);
-			drawNote(red, 2, -1);
-			drawNote(white, 0, 0);
-			return;
-		}
-
-		if (platformId_ == "twitch") {
-			p.setPen(Qt::NoPen);
-			p.setBrush(QColor("#9146ff"));
-			p.drawRoundedRect(r, 4, 4);
-			QPainterPath bubble;
-			bubble.moveTo(7, 6);
-			bubble.lineTo(24, 6);
-			bubble.lineTo(24, 19);
-			bubble.lineTo(19, 24);
-			bubble.lineTo(15, 24);
-			bubble.lineTo(15, 21);
-			bubble.lineTo(7, 21);
-			bubble.closeSubpath();
-			p.setBrush(Qt::white);
-			p.drawPath(bubble);
-			p.setBrush(QColor("#9146ff"));
-			p.drawRect(QRectF(12, 10, 2.5, 7));
-			p.drawRect(QRectF(18, 10, 2.5, 7));
-			return;
-		}
-
-		p.setPen(Qt::NoPen);
-		p.setBrush(QColor("#7a8494"));
-		p.drawRoundedRect(r, 4, 4);
-		p.setPen(QColor("#111318"));
-		QFont f = p.font();
-		f.setBold(true);
-		f.setPixelSize(12);
-		p.setFont(f);
-		p.drawText(rect(), Qt::AlignCenter, fallbackText_);
-	}
-
-private:
-	QString platformId_;
-	QString fallbackText_;
 };
 
 bool isRunning(const OutputTarget &target)
@@ -173,8 +67,10 @@ bool hasYouTubeApiLogin(const OutputTarget &target)
 	       (!target.oauthRefreshToken.trimmed().isEmpty() || !target.oauthRefreshTokenRef.trimmed().isEmpty());
 }
 
-QString rowDetailText(const OutputTarget &target, const TargetRuntimeStatus &runtime)
+QString rowDetailText(const OutputTarget &target, const TargetRuntimeStatus &runtime, bool suppressIndependentTwitch = false)
 {
+	if (shouldSuppressIndependentTwitchTarget(target, suppressIndependentTwitch) && !isRunning(target, runtime))
+		return QStringLiteral("Handled by OBS Twitch Dual Format");
 	if (runtimeHasSession(runtime) || runtimeTransportIsRunning(runtime)) {
 		if (isYouTubeTarget(target) && runtimeTransportIsRunning(runtime) &&
 		    runtimePlatformIsWarning(runtime.platform)) {
@@ -213,7 +109,27 @@ QString rowDetailText(const OutputTarget &target, const TargetRuntimeStatus &run
 		return liveYouTubeApiWarningRowText(target.lastError.trimmed());
 	if (!target.startWithAll && target.state == TargetState::Stopped)
 		return "Start All off";
+	if (target.state == TargetState::Stopped) {
+		QString error;
+		return validateOutputTargetConfig(target, &error) ? QStringLiteral("Ready") : QStringLiteral("Needs setup");
+	}
 	return targetStateToString(target.state);
+}
+
+QString compactRowDetail(const OutputTarget &target, const QString &detail)
+{
+	const QString clean = detail.trimmed();
+	if (!isYouTubeTarget(target) || !clean.contains(QStringLiteral("archive"), Qt::CaseInsensitive))
+		return clean;
+
+	const QString lower = clean.toLower();
+	if (lower.contains(QStringLiteral("retry")))
+		return QStringLiteral("YouTube Live - retrying");
+	if (lower.contains(QStringLiteral("complete")))
+		return QStringLiteral("YouTube Live");
+	if (lower.contains(QStringLiteral("attention")))
+		return QStringLiteral("YouTube Live - action needed");
+	return QStringLiteral("YouTube Live - switching");
 }
 
 QString actionText(const OutputTarget &target, const TargetRuntimeStatus &runtime)
@@ -256,36 +172,38 @@ QString youtubeBroadcastChoiceLabel(const QJsonObject &broadcast)
 	return details.isEmpty() ? title : QStringLiteral("%1 — %2").arg(title, details.join(QStringLiteral(" / ")));
 }
 
-QString buttonStyle(const OutputTarget &target, const TargetRuntimeStatus &runtime)
+QString buttonStyle(const OutputTarget &target, const TargetRuntimeStatus &runtime, bool suppressIndependentTwitch = false)
 {
-	if (target.state == TargetState::Stopping || runtime.transport == TransportState::Stopping)
-		return "QPushButton { min-height: 24px; padding: 2px 6px; font-weight: 700; color: #d6d8dc; "
-		       "background-color: #4a4d54; border: 1px solid #5b6068; border-radius: 3px; }";
-	if (runtime.transport == TransportState::Reconnecting)
-		return "QPushButton { min-height: 24px; padding: 2px 6px; font-weight: 800; color: #f4eefc; "
-		       "background-color: #5b3a82; border: 1px solid #7a57a6; border-radius: 3px; }";
-	if (isRunning(target, runtime))
-		return "QPushButton { min-height: 24px; padding: 2px 6px; font-weight: 800; color: white; "
-		       "background-color: #8b3232; border: 1px solid #aa4444; border-radius: 3px; }"
-		       "QPushButton:hover { background-color: #9b3838; }";
-	return "QPushButton { min-height: 24px; padding: 2px 6px; font-weight: 800; color: white; "
-	       "background-color: #26763d; border: 1px solid #3f9458; border-radius: 3px; }"
-	       "QPushButton:hover { background-color: #2d8547; }";
+	const bool transitioning = target.state == TargetState::Starting || target.state == TargetState::Stopping ||
+				   runtimeTransportIsBusy(runtime);
+	const QString color = suppressIndependentTwitch ? QStringLiteral("#66717a")
+				     : transitioning ? QStringLiteral("#8e979f")
+				     : (isRunning(target, runtime) ? QStringLiteral("#ff6c72")
+								   : QStringLiteral("#e6e9ec"));
+	return QStringLiteral("QPushButton#dskTargetPrimaryAction { color: %1; background: transparent; border: 0; padding: 0; }")
+		.arg(color);
 }
 
 QString allControlStyle(bool stopMode)
 {
 	if (stopMode)
-		return QStringLiteral("QPushButton { padding: 4px 8px; font-weight: 800; color: #f7f0f0; "
-				      "background-color: #673437; border: 1px solid #87494d; border-radius: 3px; }"
-				      "QPushButton:hover { background-color: #783d42; }"
-				      "QPushButton:disabled { color: #85898f; background-color: #3d4046; "
-				      "border-color: #5b6068; }");
-	return QStringLiteral("QPushButton { padding: 4px 8px; font-weight: 800; color: #f3f7f4; "
-			      "background-color: #2b6f3f; border: 1px solid #438a56; border-radius: 3px; }"
-			      "QPushButton:hover { background-color: #327e49; }"
-			      "QPushButton:disabled { color: #85898f; background-color: #3d4046; "
-			      "border-color: #5b6068; }");
+		return QStringLiteral("QPushButton#dskAllStreamsToggle { padding: 0; font-family: 'Bahnschrift SemiBold Condensed'; "
+				      "font-size: 12px; font-weight: 800; letter-spacing: 1px; background: transparent; border: 0; }");
+	return QStringLiteral("QPushButton#dskAllStreamsToggle { padding: 0 7px; font-family: 'Bahnschrift SemiBold Condensed'; "
+			      "font-size: 12px; font-weight: 800; letter-spacing: 1px; background: transparent; border: 0; }");
+}
+
+QColor statusColor(const OutputTarget &target, const TargetRuntimeStatus &runtime)
+{
+	if (target.state == TargetState::Error || !target.lastError.isEmpty())
+		return QColor(QStringLiteral("#ff646d"));
+	if (runtimePlatformIsWarning(runtime.platform) || runtimeTransportIsBusy(runtime))
+		return QColor(QStringLiteral("#e8bd59"));
+	if (isRunning(target, runtime))
+		return QColor(QStringLiteral("#58e58a"));
+	if (!target.enabled)
+		return QColor(QStringLiteral("#78828a"));
+	return QColor(QStringLiteral("#2ed47a"));
 }
 
 QString platformFromService(const QString &serviceName, const QString &server, const QString &type)
@@ -305,38 +223,52 @@ QString platformFromService(const QString &serviceName, const QString &server, c
 ObsNativeStreamInfo obsNativeStreamInfo()
 {
 	ObsNativeStreamInfo info;
-	char *profilePathRaw = obs_frontend_get_current_profile_path();
-	if (!profilePathRaw)
+	// The frontend API returns a borrowed service pointer. Do not release it.
+	obs_service_t *service = obs_frontend_get_streaming_service();
+	if (!service)
 		return info;
 
-	const QString servicePath = QString::fromUtf8(profilePathRaw) + QStringLiteral("/service.json");
-	bfree(profilePathRaw);
-
-	QFile file(servicePath);
-	if (!file.open(QIODevice::ReadOnly))
-		return info;
-
-	const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
-	if (!document.isObject())
-		return info;
-
-	const QJsonObject root = document.object();
-	const QJsonObject settings = root.value("settings").toObject();
-	const QString type = root.value("type").toString();
-	const QString serviceName = settings.value("service").toString().trimmed();
-	const QString server = settings.value("server").toString().trimmed();
-	const QString name = settings.value("name").toString().trimmed();
-	const QString username = settings.value("username").toString().trimmed();
-	const QString account = settings.value("account").toString().trimmed();
+	obs_data_t *settings = obs_service_get_settings(service);
+	const auto setting = [settings](const char *name) {
+		return settings ? QString::fromUtf8(obs_data_get_string(settings, name)).trimmed() : QString();
+	};
+	const QString serviceName = setting("service");
+	const QString server = setting("server");
+	const QString name = setting("name");
+	const QString username = setting("username");
+	const QString account = setting("account");
+	const char *typeRaw = obs_service_get_type(service);
+	const char *idRaw = obs_service_get_id(service);
+	const QString type = typeRaw ? QString::fromUtf8(typeRaw).trimmed() : QString();
+	const QString id = idRaw ? QString::fromUtf8(idRaw).trimmed() : QString();
+	if (settings)
+		obs_data_release(settings);
 
 	info.available = obsNativeServiceConfigured(!serviceName.isEmpty(), !name.isEmpty(), !server.isEmpty(),
-						 !type.trimmed().isEmpty());
+						 !type.isEmpty());
 	info.serviceName = !serviceName.isEmpty() ? serviceName : (!name.isEmpty() ? name : QStringLiteral("OBS Native Stream"));
-	info.platformId = platformFromService(info.serviceName, server, type);
+	info.platformId = platformFromService(info.serviceName, server, QStringLiteral("%1 %2").arg(type, id));
 	info.accountLabel = !username.isEmpty() ? username : account;
 	info.detail = info.accountLabel.isEmpty() ? QStringLiteral("OBS native stream")
 						 : QString("OBS native stream - %1").arg(info.accountLabel);
 	return info;
+}
+
+QString twitchDualFormatRowStatus(TwitchDualFormatState state)
+{
+	switch (state) {
+	case TwitchDualFormatState::NotTwitch:
+		return QStringLiteral("Ready");
+	case TwitchDualFormatState::VerticalCanvasUnavailable:
+		return QStringLiteral("DSK Vertical unavailable");
+	case TwitchDualFormatState::EnhancedBroadcastingDisabled:
+		return QStringLiteral("Enable Enhanced Broadcasting");
+	case TwitchDualFormatState::VerticalCanvasNotSelected:
+		return QStringLiteral("Select DSK Vertical canvas");
+	case TwitchDualFormatState::Ready:
+		return QStringLiteral("Dual Format ready");
+	}
+	return QStringLiteral("Ready");
 }
 
 } // namespace
@@ -346,27 +278,54 @@ StreamControlsDock::StreamControlsDock(OutputManager *manager, QWidget *parent)
 	  manager_(manager)
 {
 	logInfo("Stream Controls dock constructor begin");
+	setObjectName(QStringLiteral("dskStreamingControlSurface"));
 	auto *layout = new QVBoxLayout(this);
-	layout->setContentsMargins(4, 2, 4, 4);
-	layout->setSpacing(5);
+	layout->setContentsMargins(0, 0, 0, 0);
+	layout->setSpacing(0);
 
-	buttons_ = new QVBoxLayout();
-	buttons_->setContentsMargins(0, 0, 0, 0);
-	buttons_->setSpacing(4);
-	layout->addLayout(buttons_);
+	auto *scrollArea = new QScrollArea(this);
+	scrollArea->setObjectName(QStringLiteral("dskStreamingRowsViewport"));
+	scrollArea->setWidgetResizable(true);
+	scrollArea->setFrameShape(QFrame::NoFrame);
+	scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	scrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
 
-	auto *footer = new QHBoxLayout();
-	footer->setContentsMargins(0, 0, 0, 0);
-	footer->setSpacing(5);
-	allToggle_ = new QPushButton("Start All", this);
-	allToggle_->setMinimumHeight(26);
+	auto *rows = new QWidget(scrollArea);
+	rows->setObjectName(QStringLiteral("dskStreamingRows"));
+
+	buttons_ = new QVBoxLayout(rows);
+	buttons_->setContentsMargins(5, 5, 5, 0);
+	buttons_->setSpacing(5);
+	buttons_->setAlignment(Qt::AlignTop);
+	scrollArea->setWidget(rows);
+	layout->addWidget(scrollArea, 1);
+
+	delayedStopNotice_ = new QLabel(localizedText(
+		"Stream.DelayStopNotice",
+		"Stopping delayed streams. OBS is still sending buffered video. Keep OBS open until the affected streams stop."),
+		this);
+	delayedStopNotice_->setObjectName(QStringLiteral("dskDelayedStopNotice"));
+	delayedStopNotice_->setTextFormat(Qt::PlainText);
+	delayedStopNotice_->setWordWrap(true);
+	delayedStopNotice_->setContentsMargins(6, 4, 6, 4);
+	delayedStopNotice_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Minimum);
+	delayedStopNotice_->hide();
+	layout->addWidget(delayedStopNotice_);
+
+	allToggle_ = new ReferenceAllButton(this);
+	allToggle_->setText(QStringLiteral("START ALL"));
+	allToggle_->setObjectName(QStringLiteral("dskAllStreamsToggle"));
+	allToggle_->setFixedSize(90, 28);
+	allToggle_->setAccessibleName(QStringLiteral("Start all streams"));
 	allToggle_->setStyleSheet(allControlStyle(false));
 	connect(allToggle_, &QPushButton::clicked, this, &StreamControlsDock::handleAllToggle);
-	footer->addWidget(allToggle_);
-	layout->addLayout(footer);
-	layout->addStretch(1);
 
-	setStyleSheet("StreamControlsDock { background-color: #1f1f1f; }");
+	setStyleSheet(QStringLiteral(
+		"QWidget#dskStreamingControlSurface, QWidget#dskStreamingRows { background-color: #0f141d; }"
+		"QScrollArea#dskStreamingRowsViewport { background-color: #0f141d; border: 0; }"
+		"QScrollBar:vertical { width: 8px; background: #0c1114; margin: 0; }"
+		"QScrollBar::handle:vertical { min-height: 28px; background: #34434b; border-radius: 4px; }"
+		"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"));
 
 	if (manager_) {
 		connect(manager_, &OutputManager::targetsChanged, this, &StreamControlsDock::scheduleRefresh,
@@ -384,6 +343,11 @@ StreamControlsDock::StreamControlsDock(OutputManager *manager, QWidget *parent)
 		scheduleRefresh();
 	});
 	logInfo("Stream Controls dock constructor complete");
+}
+
+QPushButton *StreamControlsDock::allToggleButton() const
+{
+	return allToggle_;
 }
 
 void StreamControlsDock::showEvent(QShowEvent *event)
@@ -489,6 +453,10 @@ void StreamControlsDock::showNextYouTubeBroadcastSelection()
 									 request.selectionGeneration,
 									 request.ids.at(index));
 				}
+			} else if (result != QDialog::Accepted && isYouTubeBroadcastRequestCurrent(request)) {
+				manager_->cancelYouTubeBroadcastSelection(request.targetId,
+									  request.sessionSerial,
+									  request.selectionGeneration);
 			}
 
 			QTimer::singleShot(0, this, [this]() {
@@ -590,16 +558,22 @@ void StreamControlsDock::refresh()
 
 	const QVector<OutputTarget> targets = manager_ ? manager_->targets() : QVector<OutputTarget>{};
 	const bool obsNativeActive = obs_frontend_streaming_active();
+	bool hasDelayedStop = obsNativeTransitioning_ && !obsNativeExpectedActive_ && obsNativeStopDelaySeconds_ > 0;
 	const ObsNativeStreamInfo nativeInfo = obsNativeProbeReady_ ? obsNativeStreamInfo() : ObsNativeStreamInfo{};
+	const TwitchDualFormatState dualFormatState = manager_ ? manager_->twitchDualFormatState()
+								     : TwitchDualFormatState::NotTwitch;
+	const bool dualFormatActive = twitchDualFormatActive(dualFormatState);
 	const bool hasObsNative =
 		obsNativeRowAvailable(obsNativeProbeReady_, nativeInfo.available, obsNativeActive, obsNativeTransitioning_);
 	removeStaleTargetRows(targets);
 	if (!hasObsNative)
 		removeRow(obsNativeRow_);
 	if (targets.isEmpty() && !hasObsNative) {
+		delayedStopNotice_->hide();
 		setEmptyStateVisible(true);
 		allToggleStops_ = false;
-		allToggle_->setText(QStringLiteral("Start All"));
+		allToggle_->setText(QStringLiteral("START ALL"));
+		allToggle_->setAccessibleName(QStringLiteral("Start all streams"));
 		allToggle_->setStyleSheet(allControlStyle(false));
 		allToggle_->setEnabled(false);
 		refreshing_ = false;
@@ -611,7 +585,8 @@ void StreamControlsDock::refresh()
 	if (hasObsNative) {
 		if (!obsNativeRow_.row)
 			obsNativeRow_ = createObsNativeRow();
-		updateObsNativeRow(obsNativeRow_, nativeInfo.platformId, nativeInfo.serviceName, nativeInfo.detail);
+		updateObsNativeRow(obsNativeRow_, nativeInfo.platformId, nativeInfo.serviceName,
+				   twitchDualFormatRowStatus(dualFormatState), nativeInfo.detail);
 		placeRow(obsNativeRow_.row, rowIndex++);
 	}
 
@@ -619,15 +594,17 @@ void StreamControlsDock::refresh()
 	runtimes.reserve(targets.size());
 	for (const auto &target : targets) {
 		const TargetRuntimeStatus runtime = manager_->runtimeStatusForTarget(target.id);
+		const bool delayedStop = manager_->delayedStopSecondsForTarget(target.id) > 0;
+		hasDelayedStop |= delayedStop;
 		runtimes.insert(target.id, runtime);
-		if (targetCanStartWithAll(target, runtime))
+		if (targetCanStartWithAll(target, runtime, dualFormatActive))
 			++eligibleStartAllCount;
-		if (targetBlocksStartAll(target, runtime))
+		if (targetBlocksStartAll(target, runtime, dualFormatActive))
 			startAllBlockedByTransition = true;
 		auto row = targetRows_.find(target.id);
 		if (row == targetRows_.end())
 			row = targetRows_.insert(target.id, createTargetRow(target));
-		updateTargetRow(target, runtime, row.value());
+		updateTargetRow(target, runtime, dualFormatActive, delayedStop, row.value());
 		placeRow(row->row, rowIndex++);
 	}
 
@@ -648,13 +625,16 @@ void StreamControlsDock::refresh()
 						      startObsNative, obsNativeActive, obsNativeTransitioning_,
 						      obsNativeExpectedActive_, hasRunningTarget, hasStoppingTarget);
 	allToggleStops_ = state.stopMode;
-	allToggle_->setText(state.stopMode ? QStringLiteral("Stop All") : QStringLiteral("Start All"));
+	allToggle_->setText(state.stopMode ? QStringLiteral("STOP ALL") : QStringLiteral("START ALL"));
+	allToggle_->setAccessibleName(state.stopMode ? QStringLiteral("Stop all streams")
+						      : QStringLiteral("Start all streams"));
 	allToggle_->setStyleSheet(allControlStyle(state.stopMode));
 	allToggle_->setEnabled(state.enabled);
 	allToggle_->setToolTip(state.stopMode
 				       ? QStringLiteral("Stop OBS native streaming and all running DSK targets.")
 				       : QStringLiteral("Start OBS native streaming and %1 included DSK target(s).")
 						 .arg(eligibleStartAllCount));
+	delayedStopNotice_->setVisible(hasDelayedStop);
 	refreshing_ = false;
 }
 
@@ -668,6 +648,7 @@ void StreamControlsDock::handleObsNativeStreamingStateChanged(bool active)
 			manager_->clearNextObsAutoStopSuppression();
 	}
 	obsNativeExpectedActive_ = active;
+	obsNativeStopDelaySeconds_ = 0;
 	if (obsNativeTransitioning_) {
 		obsNativeTransitioning_ = false;
 		++obsNativeTransitionGeneration_;
@@ -677,12 +658,21 @@ void StreamControlsDock::handleObsNativeStreamingStateChanged(bool active)
 
 void StreamControlsDock::beginObsNativeTransition(bool expectedActive)
 {
+	obsNativeStopDelaySeconds_ = 0;
+	if (!expectedActive) {
+		if (obs_output_t *output = obs_frontend_get_streaming_output()) {
+			obsNativeStopDelaySeconds_ = obs_output_get_active_delay(output);
+			obs_output_release(output);
+		}
+	}
 	obsNativeExpectedActive_ = expectedActive;
 	obsNativeTransitioning_ = true;
 	const int generation = ++obsNativeTransitionGeneration_;
 	scheduleRefresh();
 
-	QTimer::singleShot(15000, this, [this, generation]() {
+	const int timeoutMs = int(qMin(qint64(std::numeric_limits<int>::max()),
+				       15000 + qint64(obsNativeStopDelaySeconds_) * 1000));
+	QTimer::singleShot(timeoutMs, this, [this, generation]() {
 		if (!obsNativeTransitioning_ || obsNativeTransitionGeneration_ != generation)
 			return;
 		if (manager_) {
@@ -692,6 +682,7 @@ void StreamControlsDock::beginObsNativeTransition(bool expectedActive)
 				manager_->clearNextObsAutoStopSuppression();
 		}
 		obsNativeTransitioning_ = false;
+		obsNativeStopDelaySeconds_ = 0;
 		scheduleRefresh();
 	});
 }
@@ -735,6 +726,9 @@ void StreamControlsDock::handleButtonClicked()
 		if (isRunning(target, runtime)) {
 			manager_->stopTarget(id);
 		} else {
+			if (shouldBlockIndependentTwitchStart(
+				    target, twitchDualFormatActive(manager_->twitchDualFormatState()), false))
+				return;
 			requestStartTargets({id});
 		}
 		return;
@@ -754,11 +748,12 @@ void StreamControlsDock::handleStartEnabled()
 	QVector<QString> ids;
 	bool startAllBlockedByTransition = false;
 	const QVector<OutputTarget> targets = manager_ ? manager_->targets() : QVector<OutputTarget>{};
+	const bool dualFormatActive = manager_ && twitchDualFormatActive(manager_->twitchDualFormatState());
 	for (const OutputTarget &target : targets) {
 		const TargetRuntimeStatus runtime = manager_->runtimeStatusForTarget(target.id);
-		if (targetCanStartWithAll(target, runtime))
+		if (targetCanStartWithAll(target, runtime, dualFormatActive))
 			ids.push_back(target.id);
-		if (targetBlocksStartAll(target, runtime))
+		if (targetBlocksStartAll(target, runtime, dualFormatActive))
 			startAllBlockedByTransition = true;
 	}
 
@@ -873,121 +868,205 @@ void StreamControlsDock::requestStartTargets(const QVector<QString> &ids)
 		logWarning(QStringLiteral("Start All completed with %1 started and %2 failed target(s).").arg(started).arg(failed));
 }
 
-StreamControlsDock::RowWidgets StreamControlsDock::createTargetRow(const OutputTarget &target)
+StreamControlsDock::RowWidgets StreamControlsDock::createVisualRow(const QString &platformId, const QString &displayName)
 {
 	auto *row = new QWidget(this);
-	row->setObjectName("targetRow");
-	row->setStyleSheet("QWidget#targetRow { background-color: #292929; border: 1px solid #3a3a3a; border-radius: 4px; }");
-	auto *layout = new QHBoxLayout(row);
-	layout->setContentsMargins(6, 5, 6, 5);
-	layout->setSpacing(6);
+	row->setObjectName(QStringLiteral("dskTargetRow"));
+	row->setFixedHeight(50);
+	row->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+	row->setStyleSheet(QStringLiteral(
+		"QWidget#dskTargetRow { background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+		"stop:0 #1a202b, stop:0.5 #141a24, stop:1 #1b212c); border: 1px solid #2d3541; "
+		"border-radius: 9px; }"));
 
-	auto *badge = new PlatformBadge(target.platformId, target.name, row);
+	auto *layout = new QGridLayout(row);
+	layout->setContentsMargins(10, 4, 10, 4);
+	layout->setHorizontalSpacing(8);
+	layout->setVerticalSpacing(0);
+	layout->setColumnStretch(2, 1);
 
-	auto *textColumn = new QVBoxLayout();
-	textColumn->setContentsMargins(0, 0, 0, 0);
-	textColumn->setSpacing(0);
-	auto *name = new QLabel(target.name.isEmpty() ? QStringLiteral("Untitled") : target.name, row);
-	name->setStyleSheet("QLabel { color: #ececec; font-size: 12px; font-weight: 800; border: 0; background: transparent; }");
+	auto *badge = new PlatformBadge(platformId, displayName, row);
+	layout->addWidget(badge, 0, 1, 2, 1, Qt::AlignCenter);
+
+	auto *name = new QLabel(displayName.isEmpty() ? QStringLiteral("Untitled") : displayName, row);
+	name->setObjectName(QStringLiteral("dskTargetName"));
+	name->setMinimumWidth(0);
+	name->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	name->setToolTip(displayName);
+	name->setStyleSheet(QStringLiteral(
+		"QLabel#dskTargetName { color: #f1f3f5; font-family: 'Bahnschrift SemiBold Condensed'; "
+		"font-size: 15px; font-weight: 650; letter-spacing: 0.5px; border: 0; background: transparent; }"));
+	auto *nameShadow = new QGraphicsDropShadowEffect(name);
+	nameShadow->setBlurRadius(1.2);
+	nameShadow->setOffset(1, 1);
+	nameShadow->setColor(QColor(0, 0, 0, 220));
+	name->setGraphicsEffect(nameShadow);
+	layout->addWidget(name, 0, 2, Qt::AlignLeft | Qt::AlignBottom);
+
+	auto *statusLine = new QWidget(row);
+	statusLine->setObjectName(QStringLiteral("dskTargetStatusLine"));
+	statusLine->setMinimumWidth(0);
+	statusLine->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	statusLine->setStyleSheet(QStringLiteral("QWidget#dskTargetStatusLine { background: transparent; border: 0; }"));
+	auto *statusLayout = new QHBoxLayout(statusLine);
+	statusLayout->setContentsMargins(0, 0, 0, 0);
+	statusLayout->setSpacing(5);
+	auto *statusLight = new StatusLight(statusLine);
 	auto *details = new QLabel(row);
+	details->setObjectName(QStringLiteral("dskTargetState"));
+	details->setMinimumWidth(0);
+	details->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 	details->setTextInteractionFlags(Qt::TextSelectableByMouse);
-	details->setMaximumHeight(14);
-	textColumn->addWidget(name);
-	textColumn->addWidget(details);
+	details->setStyleSheet(QStringLiteral(
+		"QLabel#dskTargetState { color: #aeb7c1; font-family: 'Bahnschrift Light Condensed'; "
+		"font-size: 12px; font-weight: 350; letter-spacing: 0.5px; border: 0; background: transparent; }"));
+	statusLayout->addWidget(statusLight);
+	statusLayout->addWidget(details, 1);
+	layout->addWidget(statusLine, 1, 2, Qt::AlignLeft | Qt::AlignTop);
 
-	auto *button = new QPushButton(row);
-	button->setFixedWidth(64);
-	button->setProperty("targetId", target.id);
-	connect(button, &QPushButton::clicked, this, &StreamControlsDock::handleButtonClicked);
+	auto *button = new ReferenceActionButton(row);
+	button->setObjectName(QStringLiteral("dskTargetPrimaryAction"));
+	button->setFixedSize(42, 30);
 
-	layout->addWidget(badge);
-	layout->addLayout(textColumn, 1);
-	layout->addWidget(button);
-	return {row, badge, name, details, button};
+	auto *actionMenu = new ReferenceMenuButton(row);
+	actionMenu->setObjectName(QStringLiteral("dskTargetActionMenu"));
+	actionMenu->setPopupMode(QToolButton::InstantPopup);
+	actionMenu->setFixedSize(32, 30);
+	actionMenu->setStyleSheet(QStringLiteral(
+		"QToolButton#dskTargetActionMenu { background: transparent; border: 0; padding: 0; }"
+		"QToolButton#dskTargetActionMenu::menu-indicator { image: none; width: 0; height: 0; }"
+		"QToolButton#dskTargetActionMenu:hover { background: transparent; }"));
+
+	auto *actionBar = new QWidget(row);
+	actionBar->setFixedWidth(80);
+	actionBar->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+	auto *actionLayout = new QHBoxLayout(actionBar);
+	actionLayout->setContentsMargins(0, 0, 0, 0);
+	actionLayout->setSpacing(6);
+	actionLayout->addWidget(actionMenu);
+	actionLayout->addWidget(button);
+	layout->addWidget(actionBar, 0, 3, 2, 1, Qt::AlignRight | Qt::AlignCenter);
+
+	return {row, badge, name, details, statusLight, button, actionMenu};
+}
+
+StreamControlsDock::RowWidgets StreamControlsDock::createTargetRow(const OutputTarget &target)
+{
+	RowWidgets widgets = createVisualRow(target.platformId, target.name);
+	widgets.button->setProperty("targetId", target.id);
+	connect(widgets.button, &QPushButton::clicked, this, &StreamControlsDock::handleButtonClicked);
+
+	auto *actionMenu = new QMenu(widgets.actionMenu);
+	auto *toggleAction = actionMenu->addAction(QStringLiteral("Start or stop this target"));
+	connect(toggleAction, &QAction::triggered, widgets.button, &QPushButton::click);
+	auto *actionEdit = actionMenu->addAction(QStringLiteral("Edit target"));
+	connect(actionEdit, &QAction::triggered, this, [this, id = target.id]() { emit editTargetRequested(id); });
+	widgets.actionMenu->setMenu(actionMenu);
+
+	return widgets;
 }
 
 void StreamControlsDock::updateTargetRow(const OutputTarget &target, const TargetRuntimeStatus &runtime,
-					 RowWidgets &widgets)
+					 bool suppressIndependentTwitch, bool delayedStop, RowWidgets &widgets)
 {
 	if (!widgets.row)
 		return;
+	const bool running = isRunning(target, runtime);
+	const bool startSuppressed = shouldBlockIndependentTwitchStart(target, suppressIndependentTwitch, running);
 	static_cast<PlatformBadge *>(widgets.badge)->setIdentity(target.platformId, target.name);
 	widgets.name->setText(target.name.isEmpty() ? QStringLiteral("Untitled") : target.name);
-	widgets.details->setText(rowDetailText(target, runtime));
+	widgets.name->setToolTip(target.name);
+	const QString detail = delayedStop
+		? localizedText("Stream.DelayStopping", "Sending buffered video")
+		: rowDetailText(target, runtime, startSuppressed);
+	const QString compactDetail = compactRowDetail(target, detail);
+	widgets.details->setText(compactDetail);
+	widgets.details->setToolTip(compactDetail == detail ? QString() : detail);
 	const bool liveWarning = isYouTubeTarget(target) && runtimePlatformIsWarning(runtime.platform) &&
 				 runtimeTransportIsRunning(runtime);
 	const QString detailStyle = liveWarning
-		? QStringLiteral("QLabel { color: #d0a84f; font-size: 10px; border: 0; background: transparent; }")
-		: QStringLiteral("QLabel { color: #a4a4a4; font-size: 10px; border: 0; background: transparent; }");
+		? QStringLiteral("QLabel#dskTargetState { color: #e8bd59; font-family: 'Bahnschrift Light Condensed'; font-size: 12px; letter-spacing: 0.5px; border: 0; background: transparent; }")
+		: (isRunning(target, runtime)
+			   ? QStringLiteral("QLabel#dskTargetState { color: #b8c4cc; font-family: 'Bahnschrift Light Condensed'; font-size: 12px; letter-spacing: 0.5px; border: 0; background: transparent; }")
+			   : QStringLiteral("QLabel#dskTargetState { color: #aeb7c1; font-family: 'Bahnschrift Light Condensed'; font-size: 12px; letter-spacing: 0.5px; border: 0; background: transparent; }"));
 	if (widgets.details->styleSheet() != detailStyle)
 		widgets.details->setStyleSheet(detailStyle);
+	if (widgets.statusLight)
+		static_cast<StatusLight *>(widgets.statusLight)
+			->setColor(startSuppressed ? QColor(QStringLiteral("#66717a")) : statusColor(target, runtime));
 	widgets.button->setProperty("targetId", target.id);
-	widgets.button->setText(actionText(target, runtime));
-	widgets.button->setToolTip(isRunning(target, runtime) ? QString("Stop only %1.").arg(target.name)
-							      : QString("Start only %1.").arg(target.name));
-	widgets.button->setEnabled(!isBusy(target, runtime));
-	const QString style = buttonStyle(target, runtime);
+	const QString action = actionText(target, runtime);
+	widgets.button->setText(action.toUpper());
+	widgets.button->setAccessibleName(QString("%1 %2").arg(action, target.name));
+	widgets.button->setToolTip(startSuppressed
+					  ? QStringLiteral("Use the OBS Twitch row for Dual Format streaming.")
+					  : (running ? QString("Stop only %1.").arg(target.name)
+									: QString("Start only %1.").arg(target.name)));
+	if (widgets.actionMenu) {
+		widgets.actionMenu->setAccessibleName(QString("More stream actions for %1").arg(target.name));
+		widgets.actionMenu->setToolTip(QString("More stream actions for %1.").arg(target.name));
+	}
+	widgets.button->setEnabled(!startSuppressed && !isBusy(target, runtime));
+	const QString style = buttonStyle(target, runtime, startSuppressed);
 	if (widgets.button->styleSheet() != style)
 		widgets.button->setStyleSheet(style);
 }
 
 StreamControlsDock::RowWidgets StreamControlsDock::createObsNativeRow()
 {
-	auto *row = new QWidget(this);
-	row->setObjectName("targetRow");
-	row->setStyleSheet("QWidget#targetRow { background-color: #24262a; border: 1px solid #464b53; border-radius: 4px; }");
-	auto *layout = new QHBoxLayout(row);
-	layout->setContentsMargins(6, 5, 6, 5);
-	layout->setSpacing(6);
-
-	auto *badge = new PlatformBadge(QStringLiteral("custom"), QStringLiteral("OBS"), row);
-
-	auto *textColumn = new QVBoxLayout();
-	textColumn->setContentsMargins(0, 0, 0, 0);
-	textColumn->setSpacing(0);
-	auto *name = new QLabel(row);
-	name->setStyleSheet("QLabel { color: #f0f0f0; font-size: 12px; font-weight: 800; border: 0; background: transparent; }");
-	auto *details = new QLabel(row);
-	details->setTextInteractionFlags(Qt::TextSelectableByMouse);
-	details->setStyleSheet("QLabel { color: #aeb4bd; font-size: 10px; border: 0; background: transparent; }");
-	details->setMaximumHeight(14);
-	textColumn->addWidget(name);
-	textColumn->addWidget(details);
-
-	auto *button = new QPushButton(row);
-	button->setFixedWidth(64);
-	connect(button, &QPushButton::clicked, this, &StreamControlsDock::handleObsNativeClicked);
-
-	layout->addWidget(badge);
-	layout->addLayout(textColumn, 1);
-	layout->addWidget(button);
-	return {row, badge, name, details, button};
+	RowWidgets widgets = createVisualRow(QStringLiteral("custom"), QStringLiteral("OBS Native Stream"));
+	connect(widgets.button, &QPushButton::clicked, this, &StreamControlsDock::handleObsNativeClicked);
+	auto *actionMenu = new QMenu(widgets.actionMenu);
+	auto *toggleAction = actionMenu->addAction(QStringLiteral("Start or stop OBS native stream"));
+	connect(toggleAction, &QAction::triggered, widgets.button, &QPushButton::click);
+	widgets.actionMenu->setMenu(actionMenu);
+	auto *notice = actionMenu->addAction(QStringLiteral("Managed by OBS stream settings"));
+	notice->setEnabled(false);
+	return widgets;
 }
 
 void StreamControlsDock::updateObsNativeRow(RowWidgets &widgets, const QString &platformId,
-					    const QString &serviceName, const QString &detail)
+					    const QString &serviceName, const QString &statusText,
+					    const QString &detail)
 {
 	if (!widgets.row)
 		return;
 	const bool active = obs_frontend_streaming_active();
 	static_cast<PlatformBadge *>(widgets.badge)->setIdentity(platformId, serviceName);
-	widgets.name->setText(QString("%1 (OBS)").arg(serviceName));
-	widgets.details->setText(obsNativeTransitioning_
+	widgets.name->setText(serviceName);
+	widgets.details->setText(obsNativeTransitioning_ && !obsNativeExpectedActive_ && obsNativeStopDelaySeconds_ > 0
+				 ? localizedText("Stream.DelayStopping", "Sending buffered video")
+				 : obsNativeTransitioning_
 				 ? (obsNativeExpectedActive_ ? QStringLiteral("Starting OBS native stream")
 							     : QStringLiteral("Stopping OBS native stream"))
-				 : (active ? QStringLiteral("Live - OBS native stream") : detail));
-	widgets.button->setText(obsNativeTransitioning_ ? (obsNativeExpectedActive_ ? QStringLiteral("Starting")
-									    : QStringLiteral("Stopping"))
-							     : (active ? QStringLiteral("Stop") : QStringLiteral("Start")));
+				 : (active ? (statusText == QStringLiteral("Dual Format ready")
+					      ? QStringLiteral("Live - Twitch Dual Format")
+					      : QStringLiteral("Live - OBS native stream"))
+					   : statusText));
+	widgets.details->setToolTip(detail);
+	const QString action = obsNativeTransitioning_ ? (obsNativeExpectedActive_ ? QStringLiteral("Starting")
+									     : QStringLiteral("Stopping"))
+						      : (active ? QStringLiteral("Stop") : QStringLiteral("Start"));
+	widgets.button->setText(action.toUpper());
+	widgets.button->setAccessibleName(QString("%1 OBS native streaming").arg(action));
 	widgets.button->setToolTip(obsNativeTransitioning_
 				   ? QStringLiteral("OBS native streaming is changing state.")
 				   : (active ? QStringLiteral("Stop OBS native streaming.")
 					     : QStringLiteral("Start OBS native streaming with the OBS account/settings.")));
 	widgets.button->setEnabled(!obsNativeTransitioning_);
-	const QString style = obsNativeTransitioning_
-		? QStringLiteral("QPushButton { min-height: 24px; padding: 2px 6px; font-weight: 700; color: #d6d8dc; background-color: #4a4d54; border: 1px solid #5b6068; border-radius: 3px; }")
-		: (active ? QStringLiteral("QPushButton { min-height: 24px; padding: 2px 6px; font-weight: 800; color: white; background-color: #8b3232; border: 1px solid #aa4444; border-radius: 3px; } QPushButton:hover { background-color: #9b3838; }")
-			  : QStringLiteral("QPushButton { min-height: 24px; padding: 2px 6px; font-weight: 800; color: white; background-color: #2f6f9f; border: 1px solid #4c87b8; border-radius: 3px; } QPushButton:hover { background-color: #397ead; }"));
+	if (widgets.statusLight) {
+		const QColor color = obsNativeTransitioning_ ? QColor(QStringLiteral("#e8bd59"))
+							      : (active ? QColor(QStringLiteral("#58e58a"))
+									: QColor(QStringLiteral("#2ed47a")));
+		static_cast<StatusLight *>(widgets.statusLight)->setColor(color);
+	}
+	const QString nativeColor = obsNativeTransitioning_ ? QStringLiteral("#8e979f")
+						     : (active ? QStringLiteral("#ff6c72") : QStringLiteral("#e6e9ec"));
+	const QString style = QStringLiteral(
+		"QPushButton#dskTargetPrimaryAction { color: %1; background: transparent; border: 0; "
+		"font-family: 'Bahnschrift SemiBold Condensed'; font-size: 12px; font-weight: 700; }"
+		"QPushButton#dskTargetPrimaryAction:hover { color: white; }")
+		.arg(nativeColor);
 	if (widgets.button->styleSheet() != style)
 		widgets.button->setStyleSheet(style);
 }

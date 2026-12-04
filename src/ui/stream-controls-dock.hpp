@@ -13,6 +13,7 @@ class QVBoxLayout;
 class QPushButton;
 class QLabel;
 class QCheckBox;
+class QToolButton;
 class QJsonArray;
 class QInputDialog;
 class QShowEvent;
@@ -25,6 +26,10 @@ class StreamControlsDock : public QWidget {
 public:
 	explicit StreamControlsDock(OutputManager *manager, QWidget *parent = nullptr);
 	void handleObsNativeStreamingStateChanged(bool active);
+	QPushButton *allToggleButton() const;
+
+signals:
+	void editTargetRequested(const QString &targetId);
 
 private slots:
 	void refresh();
@@ -57,14 +62,18 @@ private:
 		QWidget *badge = nullptr;
 		QLabel *name = nullptr;
 		QLabel *details = nullptr;
+		QWidget *statusLight = nullptr;
 		QPushButton *button = nullptr;
+		QToolButton *actionMenu = nullptr;
 	};
 
+	RowWidgets createVisualRow(const QString &platformId, const QString &name);
 	RowWidgets createTargetRow(const OutputTarget &target);
 	RowWidgets createObsNativeRow();
-	void updateTargetRow(const OutputTarget &target, const TargetRuntimeStatus &runtime, RowWidgets &widgets);
+	void updateTargetRow(const OutputTarget &target, const TargetRuntimeStatus &runtime, bool suppressIndependentTwitch,
+			     bool delayedStop, RowWidgets &widgets);
 	void updateObsNativeRow(RowWidgets &widgets, const QString &platformId, const QString &serviceName,
-				const QString &detail);
+				const QString &statusText, const QString &detail);
 	void removeStaleTargetRows(const QVector<OutputTarget> &targets);
 	void placeRow(QWidget *row, int index);
 	void removeRow(RowWidgets &widgets);
@@ -89,6 +98,8 @@ private:
 	QHash<QString, RowWidgets> targetRows_;
 	RowWidgets obsNativeRow_;
 	QLabel *emptyState_ = nullptr;
+	QLabel *delayedStopNotice_ = nullptr;
+	uint32_t obsNativeStopDelaySeconds_ = 0;
 	int obsNativeTransitionGeneration_ = 0;
 	bool obsNativeTransitioning_ = false;
 	bool obsNativeExpectedActive_ = false;

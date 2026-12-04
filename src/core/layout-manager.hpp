@@ -19,6 +19,8 @@ struct VerticalLayoutItem {
 	QRectF crop{0.0, 0.0, 0.0, 0.0};
 	FitMode fitMode = FitMode::Fill;
 	bool visible = true;
+	bool flipHorizontal = false;
+	bool flipVertical = false;
 };
 
 struct VerticalLayout {
@@ -46,6 +48,7 @@ FitMode fitModeFromString(const QString &value);
 
 class LayoutManager {
 public:
+	explicit LayoutManager(int width = 1080, int height = 1920);
 	void initializeVerticalScenes(const QVector<VerticalLayoutScene> &scenes,
 				      const QString &activeSceneId,
 				      const VerticalLayout &fallbackLayout);

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28...3.30)
 
-project(obs-dsk-multistream VERSION 0.1.0 LANGUAGES CXX)
+project(obs-dsk-multistream VERSION 0.5.2 LANGUAGES CXX)
 
 # CMake 4.2 can mojibake the UTF-8 /showIncludes prefix from Japanese MSVC,
 # leaving Ninja with no header dependencies and stale incremental objects.
@@ -34,6 +34,7 @@ endif()
 option(DSK_ENABLE_OBS_CANVAS_API "Enable OBS canvas API path for real vertical video output" ON)
 option(DSK_BUILD_TESTS "Build DSK non-OBS smoke tests" ON)
 option(DSK_INCLUDE_E2E_HOOKS "Compile OBS E2E automation hooks into the plugin" OFF)
+option(DSK_PUBLISHER_RELEASE "Require publisher OAuth credentials for release builds" OFF)
 set(DSK_TEST_RUNTIME_DIR "" CACHE PATH "Signed OBS runtime directory used by Windows tests")
 set(DSK_OAUTH_APP_CONFIG "" CACHE FILEPATH "Publisher OAuth application JSON used at build time")
 if(WIN32 AND NOT DSK_TEST_RUNTIME_DIR AND IS_DIRECTORY "C:/Program Files/obs-studio/bin/64bit")
@@ -43,35 +44,24 @@ endif()
 set(DSK_BUNDLED_YOUTUBE_CLIENT_ID "")
 set(DSK_BUNDLED_YOUTUBE_CLIENT_SECRET "")
 if(DSK_OAUTH_APP_CONFIG)
-  if(NOT EXISTS "${DSK_OAUTH_APP_CONFIG}")
-    message(FATAL_ERROR "DSK_OAUTH_APP_CONFIG does not exist: ${DSK_OAUTH_APP_CONFIG}")
-  endif()
-
-  file(READ "${DSK_OAUTH_APP_CONFIG}" dsk_oauth_app_config_json)
-  string(JSON DSK_BUNDLED_YOUTUBE_CLIENT_ID ERROR_VARIABLE dsk_youtube_client_id_error
-    GET "${dsk_oauth_app_config_json}" youtube clientId)
-  string(JSON DSK_BUNDLED_YOUTUBE_CLIENT_SECRET ERROR_VARIABLE dsk_youtube_client_secret_error
-    GET "${dsk_oauth_app_config_json}" youtube clientSecret)
-  if(NOT dsk_youtube_client_id_error STREQUAL "NOTFOUND" OR
-     NOT dsk_youtube_client_secret_error STREQUAL "NOTFOUND")
-    message(FATAL_ERROR "DSK_OAUTH_APP_CONFIG must contain youtube.clientId and youtube.clientSecret")
-  endif()
-
-  string(LENGTH "${DSK_BUNDLED_YOUTUBE_CLIENT_ID}" dsk_youtube_client_id_length)
-  string(LENGTH "${DSK_BUNDLED_YOUTUBE_CLIENT_SECRET}" dsk_youtube_client_secret_length)
-  if(dsk_youtube_client_id_length LESS 20 OR dsk_youtube_client_id_length GREATER 300 OR
-     NOT DSK_BUNDLED_YOUTUBE_CLIENT_ID MATCHES "^[A-Za-z0-9._-]+$")
-    message(FATAL_ERROR "youtube.clientId in DSK_OAUTH_APP_CONFIG has an invalid format")
-  endif()
-  if(dsk_youtube_client_secret_length LESS 10 OR dsk_youtube_client_secret_length GREATER 300 OR
-     NOT DSK_BUNDLED_YOUTUBE_CLIENT_SECRET MATCHES "^[A-Za-z0-9._-]+$")
-    message(FATAL_ERROR "youtube.clientSecret in DSK_OAUTH_APP_CONFIG has an invalid format")
-  endif()
-
-  message(STATUS "DSK publisher YouTube OAuth application: configured")
+  include(cmake/dsk-oauth-config.cmake)
+  dsk_load_youtube_oauth_config(
+    "${DSK_OAUTH_APP_CONFIG}"
+    DSK_BUNDLED_YOUTUBE_CLIENT_ID
+    DSK_BUNDLED_YOUTUBE_CLIENT_SECRET
+    dsk_oauth_config_format
+  )
+  message(STATUS "DSK publisher YouTube OAuth application: configured (${dsk_oauth_config_format})")
 else()
   message(STATUS "DSK publisher YouTube OAuth application: not configured")
 endif()
+
+include(cmake/dsk-release-validation.cmake)
+dsk_validate_release_configuration(
+  "${DSK_PUBLISHER_RELEASE}" "${DSK_OAUTH_APP_CONFIG}"
+  "${DSK_BUNDLED_YOUTUBE_CLIENT_ID}" "${DSK_BUNDLED_YOUTUBE_CLIENT_SECRET}"
+  "${DSK_INCLUDE_E2E_HOOKS}"
+)
 
 set(DSK_GENERATED_INCLUDE_DIR "${CMAKE_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${DSK_GENERATED_INCLUDE_DIR}")
@@ -129,18 +119,26 @@ target_sources(
     src/core/secret-store.hpp
     src/core/settings-store.cpp
     src/core/settings-store.hpp
+    src/core/twitch-dual-format.hpp
     src/core/vertical-scene-builder.cpp
     src/core/vertical-scene-builder.hpp
     src/core/vertical-layout-geometry.hpp
     src/core/youtube-broadcast-selector.cpp
     src/core/youtube-broadcast-selector.hpp
+    src/core/youtube-archive-rotation.cpp
+    src/core/youtube-archive-rotation.hpp
+    src/core/youtube-stream-options.cpp
+    src/core/youtube-stream-options.hpp
     src/integration/comment-viewer-integration.cpp
     src/integration/comment-viewer-integration.hpp
     src/ui/main-dock.cpp
     src/ui/main-dock.hpp
+    src/ui/canvas-settings-panels.hpp
     src/ui/layout-widget-utils.hpp
     src/ui/scene-router-dock.cpp
     src/ui/scene-router-dock.hpp
+    src/ui/stream-control-assets.hpp
+    src/ui/stream-control-visuals.hpp
     src/ui/stream-controls-dock.cpp
     src/ui/stream-controls-dock.hpp
     src/ui/stream-controls-state.hpp
@@ -196,6 +194,10 @@ if(WIN32)
   target_sources(obs-dsk-multistream PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/obs-dsk-multistream-version.rc")
   target_compile_definitions(obs-dsk-multistream PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(obs-dsk-multistream PRIVATE Advapi32)
+  if(MSVC)
+    target_compile_options(obs-dsk-multistream PRIVATE /guard:cf)
+    target_link_options(obs-dsk-multistream PRIVATE /guard:cf)
+  endif()
 endif()
 
 if(DSK_ENABLE_OBS_CANVAS_API)
@@ -209,6 +211,47 @@ install(DIRECTORY data/ DESTINATION "${CMAKE_INSTALL_DATADIR}/obs/obs-plugins/ob
 
 if(DSK_BUILD_TESTS)
   enable_testing()
+
+  add_test(
+    NAME dsk-oauth-config-format-test
+    COMMAND
+      "${CMAKE_COMMAND}"
+      "-DOAUTH_CONFIG_MODULE=${CMAKE_CURRENT_SOURCE_DIR}/cmake/dsk-oauth-config.cmake"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/oauth-config-format-test.cmake"
+  )
+  set_tests_properties(dsk-oauth-config-format-test PROPERTIES LABELS "unit;oauth;no-obs")
+
+  add_test(
+    NAME dsk-configure-windows-dependency-discovery-test
+    COMMAND
+      "${CMAKE_COMMAND}"
+      "-DCONFIGURE_WINDOWS_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/scripts/configure-windows.ps1"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/configure-windows-dependency-discovery-test.cmake"
+  )
+  set_tests_properties(
+    dsk-configure-windows-dependency-discovery-test
+    PROPERTIES LABELS "unit;build;no-obs"
+  )
+
+  add_test(NAME dsk-release-gates-test COMMAND "${CMAKE_COMMAND}" "-DCMAKE_LIST=${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt" "-DCONFIGURE_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/scripts/configure-windows.ps1" "-DBUILD_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/scripts/build-windows-installer.ps1" "-DEXTERNAL_SIGNING_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/scripts/external-windows-signing.ps1" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/release-gates-test.cmake")
+  set_tests_properties(dsk-release-gates-test PROPERTIES LABELS "unit;packaging;security;no-obs")
+
+  add_test(
+    NAME dsk-publisher-release-test
+    COMMAND "${CMAKE_COMMAND}"
+      "-DVALIDATION_MODULE=${CMAKE_CURRENT_SOURCE_DIR}/cmake/dsk-release-validation.cmake"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/publisher-release-test.cmake"
+  )
+  set_tests_properties(dsk-publisher-release-test PROPERTIES LABELS "unit;packaging;security;no-obs")
+  if(WIN32)
+    add_test(
+      NAME dsk-release-validation-test
+      COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/release-validation-test.ps1"
+        -ValidationScript "${CMAKE_CURRENT_SOURCE_DIR}/scripts/dsk-release-validation.ps1"
+    )
+    set_tests_properties(dsk-release-validation-test PROPERTIES LABELS "unit;packaging;security;no-obs")
+  endif()
 
   function(dsk_configure_test_runtime test_name qt_target)
     set(runtime_modifications "PATH=path_list_prepend:$<TARGET_FILE_DIR:${qt_target}>")
@@ -249,6 +292,10 @@ if(DSK_BUILD_TESTS)
     src/core/secret-store.hpp
     src/core/youtube-broadcast-selector.cpp
     src/core/youtube-broadcast-selector.hpp
+    src/core/youtube-archive-rotation.cpp
+    src/core/youtube-archive-rotation.hpp
+    src/core/youtube-stream-options.cpp
+    src/core/youtube-stream-options.hpp
     src/core/vertical-layout-geometry.hpp
   )
 
@@ -267,6 +314,55 @@ if(DSK_BUILD_TESTS)
       LABELS "unit;no-obs"
   )
   dsk_configure_test_runtime(dsk-smoke-tests Qt6::Core)
+
+  add_executable(dsk-additional-layout-tests
+    tests/additional-layout-tests.cpp
+    src/core/encoder-profile-manager.cpp
+    src/core/layout-manager.cpp
+    src/core/output-target.cpp
+    src/core/settings-codec.cpp)
+  target_include_directories(dsk-additional-layout-tests PRIVATE src)
+  target_link_libraries(dsk-additional-layout-tests PRIVATE Qt6::Core)
+  add_test(NAME dsk-additional-layout-tests COMMAND dsk-additional-layout-tests)
+  set_tests_properties(dsk-additional-layout-tests PROPERTIES LABELS "unit;layout;no-obs")
+  dsk_configure_test_runtime(dsk-additional-layout-tests Qt6::Core)
+  add_test(NAME dsk-additional-output-contract-test COMMAND "${CMAKE_COMMAND}"
+    "-DSOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/additional-output-contract-test.cmake")
+  set_tests_properties(dsk-additional-output-contract-test PROPERTIES LABELS "contract;layout;no-obs")
+  if(WIN32)
+    find_program(DSK_POWERSHELL_EXECUTABLE NAMES pwsh.exe powershell.exe REQUIRED)
+    add_test(NAME dsk-obs-e2e-isolation-tests COMMAND "${DSK_POWERSHELL_EXECUTABLE}"
+      -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/obs-e2e-isolation-tests.ps1")
+    set_tests_properties(dsk-obs-e2e-isolation-tests PROPERTIES LABELS "unit;harness;no-obs")
+  endif()
+
+  add_executable(
+    dsk-youtube-archive-rotation-simulation-tests
+    tests/youtube-archive-rotation-simulation-tests.cpp
+    src/core/youtube-archive-rotation.cpp
+    src/core/youtube-archive-rotation.hpp
+  )
+  target_include_directories(
+    dsk-youtube-archive-rotation-simulation-tests
+    PRIVATE src "${DSK_GENERATED_INCLUDE_DIR}"
+  )
+  target_link_libraries(dsk-youtube-archive-rotation-simulation-tests PRIVATE Qt6::Core)
+  if(WIN32)
+    target_compile_definitions(
+      dsk-youtube-archive-rotation-simulation-tests
+      PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
+    )
+  endif()
+  add_test(
+    NAME dsk-youtube-archive-rotation-simulation-tests
+    COMMAND dsk-youtube-archive-rotation-simulation-tests
+  )
+  set_tests_properties(
+    dsk-youtube-archive-rotation-simulation-tests
+    PROPERTIES LABELS "unit;simulation;stability;no-obs"
+  )
+  dsk_configure_test_runtime(dsk-youtube-archive-rotation-simulation-tests Qt6::Core)
 
   add_test(
     NAME dsk-no-tools-menu-test
@@ -290,6 +386,16 @@ if(DSK_BUILD_TESTS)
   set_tests_properties(dsk-no-comment-viewer-setting-test PROPERTIES LABELS "unit;ui;no-obs")
 
   add_test(
+    NAME dsk-comment-viewer-dock-rendering-test
+    COMMAND
+      "${CMAKE_COMMAND}"
+      "-DCOMMENT_VIEWER_INTEGRATION_CPP=${CMAKE_CURRENT_SOURCE_DIR}/src/integration/comment-viewer-integration.cpp"
+      "-DCOMMENT_VIEWER_CONTRACT_HPP=${CMAKE_CURRENT_SOURCE_DIR}/src/core/comment-viewer-contract.hpp"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/comment-viewer-dock-rendering-test.cmake"
+  )
+  set_tests_properties(dsk-comment-viewer-dock-rendering-test PROPERTIES LABELS "unit;ui;no-obs")
+
+  add_test(
     NAME dsk-stream-controls-refresh-test
     COMMAND
       "${CMAKE_COMMAND}"
@@ -306,9 +412,22 @@ if(DSK_BUILD_TESTS)
       "-DMAIN_DOCK_HPP=${CMAKE_CURRENT_SOURCE_DIR}/src/ui/main-dock.hpp"
       "-DSTREAM_CONTROLS_CPP=${CMAKE_CURRENT_SOURCE_DIR}/src/ui/stream-controls-dock.cpp"
       "-DSTREAM_CONTROLS_HPP=${CMAKE_CURRENT_SOURCE_DIR}/src/ui/stream-controls-dock.hpp"
+      "-DSTREAM_CONTROL_ASSETS_HPP=${CMAKE_CURRENT_SOURCE_DIR}/src/ui/stream-control-assets.hpp"
+      "-DSTREAM_CONTROL_VISUALS_HPP=${CMAKE_CURRENT_SOURCE_DIR}/src/ui/stream-control-visuals.hpp"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/streaming-dock-surface-test.cmake"
   )
   set_tests_properties(dsk-streaming-dock-surface-test PROPERTIES LABELS "unit;ui;no-obs")
+
+  add_test(
+    NAME dsk-install-user-plugin-test
+    COMMAND
+      "${CMAKE_COMMAND}"
+      "-DINSTALL_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/scripts/install-user-plugin.ps1"
+      "-DINSTALLER_DEFINITION=${CMAKE_CURRENT_SOURCE_DIR}/installer/dsk-multistream.iss"
+      "-DVALIDATE_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/scripts/validate-package.ps1"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/install-user-plugin-test.cmake"
+  )
+  set_tests_properties(dsk-install-user-plugin-test PROPERTIES LABELS "unit;packaging;no-obs")
 
   add_test(
     NAME dsk-vertical-list-actions-test
@@ -318,6 +437,39 @@ if(DSK_BUILD_TESTS)
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/vertical-list-actions-test.cmake"
   )
   set_tests_properties(dsk-vertical-list-actions-test PROPERTIES LABELS "unit;ui;no-obs")
+
+  add_test(
+    NAME dsk-vertical-preview-lifecycle-test
+    COMMAND
+      "${CMAKE_COMMAND}"
+      "-DVERTICAL_EDITOR_CPP=${CMAKE_CURRENT_SOURCE_DIR}/src/ui/vertical-layout-editor.cpp"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/vertical-preview-lifecycle-test.cmake"
+  )
+  set_tests_properties(dsk-vertical-preview-lifecycle-test PROPERTIES LABELS "unit;ui;stability;no-obs")
+
+  add_test(
+    NAME dsk-obs-startup-selection-test
+    COMMAND
+      "${CMAKE_COMMAND}"
+      "-DPLUGIN_MAIN=${CMAKE_CURRENT_SOURCE_DIR}/src/plugin-main.cpp"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/obs-startup-selection-test.cmake"
+  )
+  set_tests_properties(dsk-obs-startup-selection-test PROPERTIES LABELS "unit;ui;stability;no-obs")
+
+  add_test(
+    NAME dsk-twitch-dual-format-contract-test
+    COMMAND
+      "${CMAKE_COMMAND}"
+      "-DOUTPUT_MANAGER_CPP=${CMAKE_CURRENT_SOURCE_DIR}/src/core/output-manager.cpp"
+      "-DSTREAM_CONTROLS_DOCK_CPP=${CMAKE_CURRENT_SOURCE_DIR}/src/ui/stream-controls-dock.cpp"
+      "-DVERTICAL_SCENE_BUILDER_CPP=${CMAKE_CURRENT_SOURCE_DIR}/src/core/vertical-scene-builder.cpp"
+      "-DPLUGIN_MAIN=${CMAKE_CURRENT_SOURCE_DIR}/src/plugin-main.cpp"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/twitch-dual-format-contract-test.cmake"
+  )
+  set_tests_properties(
+    dsk-twitch-dual-format-contract-test
+    PROPERTIES LABELS "unit;twitch;streaming;stability;no-obs"
+  )
 
   add_test(
     NAME dsk-release-e2e-hooks-test
@@ -333,6 +485,57 @@ if(DSK_BUILD_TESTS)
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/release-e2e-hooks-test.cmake"
   )
   set_tests_properties(dsk-release-e2e-hooks-test PROPERTIES LABELS "unit;packaging;no-obs")
+
+  add_test(
+    NAME dsk-distribution-compliance-test
+    COMMAND
+      "${CMAKE_COMMAND}"
+      "-DINNO_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/installer/dsk-multistream.iss"
+      "-DBUILD_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/scripts/build-windows-installer.ps1"
+      "-DINSTALLER_E2E_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-windows-installer.ps1"
+      "-DVALIDATOR=${CMAKE_CURRENT_SOURCE_DIR}/scripts/validate-installer-layout.ps1"
+      "-DBETA_GUIDE=${CMAKE_CURRENT_SOURCE_DIR}/docs/beta-distribution.md"
+      "-DPRIVACY=${CMAKE_CURRENT_SOURCE_DIR}/docs/privacy.md"
+      "-DNOTICE=${CMAKE_CURRENT_SOURCE_DIR}/docs/third-party-notices.md"
+      "-DREMOVAL_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/scripts/remove-user-data.ps1"
+      "-DSIGNING_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/scripts/sign-windows-release.ps1"
+      "-DEXTERNAL_SIGNING_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/scripts/external-windows-signing.ps1"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/distribution-compliance-test.cmake"
+  )
+  set_tests_properties(dsk-distribution-compliance-test PROPERTIES LABELS "unit;packaging;compliance;no-obs")
+
+  if(WIN32)
+    add_test(
+      NAME dsk-windows-pe-hardening-test
+      COMMAND
+        "$ENV{SystemRoot}/System32/WindowsPowerShell/v1.0/powershell.exe"
+        -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/windows-pe-hardening-test.ps1"
+        -PluginDll "$<TARGET_FILE:obs-dsk-multistream>"
+    )
+    set_tests_properties(dsk-windows-pe-hardening-test PROPERTIES LABELS "unit;security;packaging;no-obs")
+
+    add_test(
+      NAME dsk-remove-user-data-test
+      COMMAND
+        "$ENV{SystemRoot}/System32/WindowsPowerShell/v1.0/powershell.exe"
+        -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/remove-user-data-test.ps1"
+        -RemovalScript "${CMAKE_CURRENT_SOURCE_DIR}/scripts/remove-user-data.ps1"
+        -TestRoot "${CMAKE_CURRENT_BINARY_DIR}/remove-user-data-test"
+    )
+    set_tests_properties(dsk-remove-user-data-test PROPERTIES LABELS "unit;packaging;security;no-obs")
+
+    add_test(
+      NAME dsk-signing-certificate-eku-test
+      COMMAND
+        "$ENV{SystemRoot}/System32/WindowsPowerShell/v1.0/powershell.exe"
+        -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/signing-certificate-eku-test.ps1"
+        -SigningCertificateUtils "${CMAKE_CURRENT_SOURCE_DIR}/scripts/signing-certificate-utils.ps1"
+    )
+    set_tests_properties(dsk-signing-certificate-eku-test PROPERTIES LABELS "unit;security;packaging;no-obs")
+  endif()
 
   add_test(
     NAME dsk-windows-release-installer-toolchain-test
@@ -357,6 +560,8 @@ if(DSK_BUILD_TESTS)
     src/core/http-client.hpp
     src/core/oauth-connector.cpp
     src/core/oauth-connector.hpp
+    src/core/youtube-stream-options.cpp
+    src/core/youtube-stream-options.hpp
     src/ui/target-edit-dialog.cpp
     src/ui/target-edit-dialog.hpp
   )
@@ -364,6 +569,9 @@ if(DSK_BUILD_TESTS)
   target_include_directories(dsk-ui-smoke-tests PRIVATE src "${DSK_GENERATED_INCLUDE_DIR}")
   target_link_libraries(dsk-ui-smoke-tests PRIVATE Qt6::Core Qt6::Network Qt6::Widgets CURL::libcurl)
   target_compile_definitions(dsk-ui-smoke-tests PRIVATE DSK_DIAGNOSTICS_QT_FALLBACK)
+  if(DSK_PUBLISHER_RELEASE)
+    target_compile_definitions(dsk-ui-smoke-tests PRIVATE DSK_PUBLISHER_RELEASE)
+  endif()
   if(WIN32)
     target_compile_definitions(dsk-ui-smoke-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   endif()
@@ -383,6 +591,24 @@ if(DSK_BUILD_TESTS)
       LABELS "unit;ui;no-obs"
   )
   dsk_configure_test_runtime(dsk-ui-smoke-tests Qt6::Widgets)
+
+  add_executable(dsk-canvas-settings-panels-tests tests/canvas-settings-panels-tests.cpp)
+  target_include_directories(dsk-canvas-settings-panels-tests PRIVATE src)
+  target_link_libraries(dsk-canvas-settings-panels-tests PRIVATE Qt6::Widgets)
+  add_test(NAME dsk-canvas-settings-panels-tests COMMAND dsk-canvas-settings-panels-tests)
+  set_tests_properties(dsk-canvas-settings-panels-tests PROPERTIES LABELS "unit;ui;no-obs")
+  dsk_configure_test_runtime(dsk-canvas-settings-panels-tests Qt6::Widgets)
+
+  add_executable(dsk-dock-state-restore-tests tests/dock-state-restore-tests.cpp)
+  target_include_directories(dsk-dock-state-restore-tests PRIVATE src)
+  target_link_libraries(dsk-dock-state-restore-tests PRIVATE Qt6::Widgets)
+  add_test(NAME dsk-dock-state-restore-tests COMMAND dsk-dock-state-restore-tests)
+  set_tests_properties(dsk-dock-state-restore-tests PROPERTIES LABELS "unit;ui;lifecycle;no-obs")
+  dsk_configure_test_runtime(dsk-dock-state-restore-tests Qt6::Widgets)
+  add_test(NAME dsk-dock-shell-startup-test COMMAND "${CMAKE_COMMAND}"
+    "-DSOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/dock-shell-startup-test.cmake")
+  set_tests_properties(dsk-dock-shell-startup-test PROPERTIES LABELS "contract;ui;lifecycle;no-obs")
 
   add_executable(
     dsk-http-client-tests

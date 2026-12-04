@@ -18,6 +18,14 @@ $requiredFiles = @(
     "data\locale\en-US.ini",
     "data\locale\ja-JP.ini",
     "data\presets\platforms.json",
+    "data\ui\settings-button.png",
+    "data\ui\kick-icon-green.png",
+    "docs\beta-distribution.md",
+    "docs\privacy.md",
+    "docs\third-party-notices.md",
+    "docs\simulcast-guidelines.md",
+    "tools\remove-user-data.ps1",
+    "LICENSE",
     "dsk-package-manifest.json"
 )
 foreach ($relativePath in $requiredFiles) {

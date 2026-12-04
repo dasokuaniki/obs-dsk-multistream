@@ -30,18 +30,6 @@ namespace {
 constexpr auto DockTitle = "DSK Comments";
 constexpr auto DockId = "dskcommentsviewer";
 
-void showDock(QWidget *contents)
-{
-	if (!contents)
-		return;
-	contents->show();
-	if (auto *dock = qobject_cast<QDockWidget *>(contents->parentWidget())) {
-		dock->setVisible(true);
-		dock->show();
-		dock->raise();
-	}
-}
-
 } // namespace
 
 CommentViewerIntegration::CommentViewerIntegration(QObject *parent) : QObject(parent) {}
@@ -53,12 +41,21 @@ CommentViewerIntegration::~CommentViewerIntegration()
 
 void CommentViewerIntegration::initialize()
 {
-	enabled_ = commentViewerIntegrationEnabledAtStartup(isCommentViewerInstalled());
+	prepareDockShell();
 	registerOpenViewerMenu();
 	if (enabled_)
 		beginProbe();
 	else
 		removeDock();
+}
+
+void CommentViewerIntegration::prepareDockShell()
+{
+	if (shuttingDown_)
+		return;
+	enabled_ = commentViewerIntegrationEnabledAtStartup(isCommentViewerInstalled());
+	if (enabled_)
+		registerDockShell();
 }
 
 void CommentViewerIntegration::shutdown()
@@ -98,6 +95,52 @@ void CommentViewerIntegration::setEnabled(bool enabled)
 bool CommentViewerIntegration::enabled() const
 {
 	return enabled_;
+}
+
+bool CommentViewerIntegration::registerDockShell()
+{
+	if (shuttingDown_ || !enabled_)
+		return false;
+	if (dockContents_)
+		return true;
+
+	hideLegacyDock();
+	removeLegacyDockConfig();
+	auto *mainWindow = static_cast<QWidget *>(obs_frontend_get_main_window());
+	if (!mainWindow) {
+		logWarning("OBS main window is unavailable; the DSK Comments dock shell was not registered.");
+		return false;
+	}
+
+	auto *dockHost = new QWidget(mainWindow);
+	dockHost->setObjectName(QStringLiteral("dskCommentsHost"));
+	auto *layout = new QVBoxLayout(dockHost);
+	layout->setContentsMargins(0, 0, 0, 0);
+	layout->setSpacing(0);
+	auto *placeholder = new QWidget(dockHost);
+	placeholder->setObjectName(QStringLiteral("dskCommentsPlaceholder"));
+	layout->addWidget(placeholder);
+
+	if (!obs_frontend_add_dock_by_id(DockId, DockTitle, dockHost)) {
+		delete dockHost;
+		logWarning("OBS refused to register the DSK Comments dock shell.");
+		return false;
+	}
+
+	dockContents_ = dockHost;
+	dockPlaceholder_ = placeholder;
+	logInfo("Registered the stable DSK Comments dock shell before browser discovery.");
+	return true;
+}
+
+void CommentViewerIntegration::onBrowserUrlChanged(const QString &url)
+{
+	logInfo(QStringLiteral("DSK Comments browser navigated to: %1").arg(url));
+}
+
+void CommentViewerIntegration::onBrowserTitleChanged(const QString &title)
+{
+	logInfo(QStringLiteral("DSK Comments browser title changed to: %1").arg(title));
 }
 
 void CommentViewerIntegration::openViewer(void *privateData)
@@ -159,12 +202,13 @@ void CommentViewerIntegration::scheduleProbe(quint64 generation, bool launchAtte
 		http_ = std::make_unique<HttpClient>();
 
 	HttpRequest request;
-	request.url = commentViewerObsIntegrationUrl();
+	const QUrl baseUrl = commentViewerBaseUrl();
+	request.url = commentViewerObsIntegrationUrlForBase(baseUrl);
 	request.timeoutMs = 750;
 	request.maxResponseBytes = 16 * 1024;
 	request.headers.push_back({QByteArrayLiteral("Accept"), QByteArrayLiteral("application/json")});
-	http_->send(std::move(request), [this, generation, launchAttempted, attempt](HttpResponse response) {
-		const auto integration = response.isSuccess() ? parseCommentViewerObsIntegration(response.body)
+	http_->send(std::move(request), [this, generation, launchAttempted, attempt, baseUrl](HttpResponse response) {
+		const auto integration = response.isSuccess() ? parseCommentViewerObsIntegration(response.body, baseUrl)
 							      : std::nullopt;
 		const auto action = commentViewerProbeAction(enabled_, probeGeneration_, generation,
 							   integration.has_value(), launchAttempted,
@@ -190,7 +234,6 @@ void CommentViewerIntegration::scheduleProbe(quint64 generation, bool launchAtte
 			});
 			return;
 		case CommentViewerProbeAction::GiveUp:
-			removeDock();
 			logWarning("DSK Comment Viewer is installed but its OBS integration API v1 is unavailable.");
 			return;
 		}
@@ -199,58 +242,72 @@ void CommentViewerIntegration::scheduleProbe(quint64 generation, bool launchAtte
 
 bool CommentViewerIntegration::createDock(const QUrl &viewerUrl)
 {
-	const QUrl expectedUrl(QStringLiteral("http://127.0.0.1:17321/viewer?dock=chat&send=1"));
-	if (viewerUrl != expectedUrl) {
+	const QUrl dockUrl = commentViewerBrowserDockUrl(viewerUrl);
+	if (dockUrl.isEmpty()) {
 		logWarning("Refused an unexpected DSK Comment Viewer dock URL.");
 		return false;
 	}
-	if (dockContents_) {
-		showDock(dockContents_);
+	if (!dockContents_ && !registerDockShell())
+		return false;
+	if (browser_) {
+		browser_->setURL(dockUrl.toEncoded(QUrl::FullyEncoded).toStdString());
 		return true;
 	}
 
-	hideLegacyDock();
-	removeLegacyDockConfig();
 	if (dskObsBrowserPanelVersion() <= 0) {
-		logWarning("OBS Browser is unavailable; DSK Comments dock was not created.");
+		logWarning("OBS Browser is unavailable; the DSK Comments dock page was not created.");
 		return false;
 	}
 
-	auto browserPanel = std::unique_ptr<QCef>(dskCreateObsBrowserPanel());
-	if (!browserPanel) {
-		logWarning("Could not load the OBS Browser panel API; DSK Comments dock was not created.");
-		return false;
+	if (!browserPanel_) {
+		browserPanel_ = std::unique_ptr<QCef>(dskCreateObsBrowserPanel());
+		if (!browserPanel_) {
+			logWarning("Could not load the OBS Browser panel API; DSK Comments dock was not created.");
+			return false;
+		}
 	}
-	if (!browserPanel->init_browser() && !browserPanel->wait_for_browser_init()) {
-		logWarning("OBS Browser did not initialize; DSK Comments dock was not created.");
+	if (!browserPanel_->initialized() && !browserPanel_->init_browser()) {
+		QTimer::singleShot(250, this, [this, viewerUrl]() {
+			if (!shuttingDown_ && enabled_)
+				createDock(viewerUrl);
+		});
+		logInfo("Waiting for OBS Browser initialization without blocking the OBS UI thread.");
+		return true;
+	}
+
+	// REGRESSION GUARD: Do not change dockUrl back to 127.0.0.1.
+	// OBS Browser shares one Chromium connection pool for all panels and browser
+	// sources. The Comment Viewer has several long-lived 127.0.0.1 connections,
+	// which can consume Chromium's per-host limit before this dock loads. The
+	// server is unchanged; using the equivalent localhost name gives the dock an
+	// independent pool and removes the startup-order race. See
+	// docs/comment-viewer-integration.md.
+	const std::string encodedUrl = dockUrl.toEncoded(QUrl::FullyEncoded).toStdString();
+	auto *layout = qobject_cast<QVBoxLayout *>(dockContents_->layout());
+	if (!layout) {
+		logWarning("The DSK Comments dock shell has no compatible layout.");
 		return false;
 	}
 
-	auto *contents = new QWidget();
-	contents->setObjectName(QStringLiteral("dskCommentsDockContents"));
-	auto *layout = new QVBoxLayout(contents);
-	layout->setContentsMargins(0, 0, 0, 0);
-	const std::string encodedUrl = viewerUrl.toEncoded(QUrl::FullyEncoded).toStdString();
-	QCefWidget *browser = browserPanel->create_widget(contents, encodedUrl, nullptr);
+	QCefWidget *browser = browserPanel_->create_widget(dockContents_, encodedUrl, nullptr);
 	if (!browser) {
-		delete contents;
 		logWarning("OBS Browser could not create the DSK Comments page.");
 		return false;
 	}
+	QObject::connect(browser, SIGNAL(urlChanged(QString)), this,
+			 SLOT(onBrowserUrlChanged(QString)));
+	QObject::connect(browser, SIGNAL(titleChanged(QString)), this,
+			 SLOT(onBrowserTitleChanged(QString)));
 	browser->setObjectName(QStringLiteral("dskCommentsBrowser"));
-	layout->addWidget(browser);
-
-	if (!obs_frontend_add_dock_by_id(DockId, DockTitle, contents)) {
-		delete contents;
-		logWarning("OBS refused to register the DSK Comments dock.");
-		return false;
+	if (dockPlaceholder_) {
+		layout->removeWidget(dockPlaceholder_);
+		dockPlaceholder_->deleteLater();
+		dockPlaceholder_ = nullptr;
 	}
-
-	browserPanel_ = std::move(browserPanel);
-	dockContents_ = contents;
+	layout->addWidget(browser);
 	browser_ = browser;
-	showDock(contents);
-	logInfo("Created the DSK Comments dock with the validated Comment Viewer URL.");
+	logInfo(QStringLiteral("Attached the DSK Comments browser using an isolated connection pool: %1")
+			.arg(QString::fromStdString(encodedUrl)));
 	return true;
 }
 
@@ -262,6 +319,7 @@ void CommentViewerIntegration::removeDock()
 	if (dockContents_)
 		obs_frontend_remove_dock(DockId);
 	browser_ = nullptr;
+	dockPlaceholder_ = nullptr;
 	dockContents_ = nullptr;
 	browserPanel_.reset();
 

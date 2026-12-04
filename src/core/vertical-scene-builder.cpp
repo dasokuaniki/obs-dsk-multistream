@@ -31,6 +31,8 @@ void applyItemTransform(obs_sceneitem_t *item, const VerticalLayoutItem &layoutI
 		obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_SCALE_OUTER);
 	else
 		obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_STRETCH);
+	vec2 scale = {layoutItem.flipHorizontal ? -1.0f : 1.0f, layoutItem.flipVertical ? -1.0f : 1.0f};
+	obs_sceneitem_set_scale(item, &scale);
 
 	obs_sceneitem_crop crop;
 	crop.left = int(layoutItem.crop.x());
@@ -106,7 +108,12 @@ obs_source_t *VerticalSceneBuilder::rebuild(const VerticalLayout &layout, obs_ca
 	if (!scene_) {
 		const QByteArray sceneName = sceneName_.toUtf8();
 		if (canvas) {
-			scene_ = obs_canvas_scene_create(canvas, sceneName.constData());
+			// A non-ephemeral canvas may have been saved by OBS before a crash.
+			// Adopt the restored scene to keep one stable program scene instead of
+			// creating a deduplicated copy on every recovery.
+			scene_ = obs_canvas_get_scene_by_name(canvas, sceneName.constData());
+			if (!scene_)
+				scene_ = obs_canvas_scene_create(canvas, sceneName.constData());
 			sceneUsesCanvas_ = scene_ != nullptr;
 		} else {
 #ifdef DSK_ENABLE_OBS_CANVAS_API
@@ -206,11 +213,11 @@ void VerticalSceneBuilder::clear()
 	}
 }
 
-void VerticalSceneBuilder::release()
+void VerticalSceneBuilder::release(bool removeFromCanvas)
 {
 	clear();
 	if (scene_) {
-		if (sceneUsesCanvas_)
+		if (sceneUsesCanvas_ && removeFromCanvas)
 			obs_canvas_scene_remove(scene_);
 		obs_scene_release(scene_);
 		scene_ = nullptr;
