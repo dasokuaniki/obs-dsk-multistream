@@ -2,7 +2,9 @@
 
 All notable user-facing changes are documented in this file.
 
-## [0.5.2] - Beta - Unreleased
+## [0.5.2] - Public beta - 2026-12-04
+
+The signed Windows installer and corresponding source are available from [DSK LABS](https://dsk.dasoku.org/releases).
 
 ### Added
 
@@ -15,7 +17,7 @@ All notable user-facing changes are documented in this file.
 - Delayed DSK stops wait for the active stream delay before applying the normal stop timeout.
 - OBS 33 can reconfigure an idle DSK canvas without replacing it while another canvas is streaming.
 
-## [0.5.1] - Beta candidate - Unreleased
+## [0.5.1] - Public beta - 2026-10-17
 
 ### Fixed
 
@@ -29,8 +31,7 @@ All notable user-facing changes are documented in this file.
 
 - This candidate includes the Horizontal functionality from the unreleased
   0.5.0 candidate. The earlier 0.5.0 signing input and tag remain unchanged;
-  they do not contain this correction. Publication still requires the normal
-  signature and installation-lifecycle gates.
+  they do not contain this correction.
 
 ## [0.5.0] - Beta candidate - Unreleased
 

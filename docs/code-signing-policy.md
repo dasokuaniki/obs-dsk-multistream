@@ -15,11 +15,11 @@ All executable layers are signed and timestamped by the same publisher:
 2. Inno Setup generates and signs the uninstaller before embedding it in the package.
 3. The Inno Setup installer is built with the signed DLL and uninstaller, signed, and verified before publication.
 
-Every release-signing request requires manual approval. A version tag may create
-an explicitly named `unsigned-beta` artifact for private verification, but an
-unsigned artifact is never described or published as a release. If a commercial
-certificate or cloud signing service replaces SignPath, the same three-layer
-signature verification and exact-source controls remain mandatory.
+Every release-signing request requires manual approval. GitHub Actions checks
+source, build, and packaging. Branch and pull-request builds may upload an
+explicitly named unsigned development artifact. On a version tag, CI runs the
+same checks without uploading an installer. Official Windows packages use the
+separate SSL.com publisher flow below and require all three signature checks.
 
 ## Team roles
 
@@ -75,8 +75,8 @@ See the project [privacy policy](privacy.md). DSK Multistream has no analytics o
 
 ## Release controls
 
-- Signing is restricted to version tags matching `v*`.
-- GitHub-hosted Windows runners are used for every job leading to a signing request.
+- The signing candidate must match the reviewed versioned release source.
+- GitHub-hosted Windows runners check unsigned builds and never submit signing requests.
 - Third-party GitHub Actions are pinned to full commit hashes.
 - Source archives and OBS dependencies are verified against committed SHA-256 hashes.
 - The plugin DLL and installer must expose matching product name and version metadata.

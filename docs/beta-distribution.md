@@ -1,4 +1,4 @@
-# DSK Multistream 0.5.1 public beta guide
+# DSK Multistream 0.5.2 public beta guide
 
 DSK Multistream is free and open-source software. This public beta is intended
 for evaluation before a stable release. Download it only from
@@ -56,7 +56,7 @@ tokens, client secrets, and personal information before sending a log.
 
 ---
 
-# DSK Multistream 0.5.1 公開ベータ案内
+# DSK Multistream 0.5.2 公開ベータ案内
 
 DSK Multistreamは無料のオープンソースソフトウェアです。この公開ベータは、
 安定版公開前の評価を目的としています。インストーラーは

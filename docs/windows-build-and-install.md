@@ -230,30 +230,21 @@ Run the read-only diagnostic to distinguish an application failure from a policy
 powershell.exe -ExecutionPolicy Bypass -File scripts\diagnose-first-run.ps1 -OutputPath build\dsk-first-run-diagnostic.json
 ```
 
-Release packages intended for other machines are built by `.github/workflows/windows-release.yml`. The workflow downloads pinned OBS dependencies, builds the plugin, runs tests, and creates the installer on a GitHub-hosted Windows runner.
+The [Windows CI workflow](../.github/workflows/windows-release.yml) downloads
+pinned OBS dependencies, builds the plugin, runs tests, and verifies installer
+packaging without publisher credentials. It uploads explicitly unsigned
+development installers from non-tag refs. Version tags must match
+`buildspec.json` and run validation without uploading an installer.
 
-For SignPath release signing, configure these repository values after the SignPath Foundation application is approved:
-
-- Secret: `SIGNPATH_API_TOKEN`
-- Variable: `SIGNPATH_ORGANIZATION_ID`
-- Variable: `SIGNPATH_PROJECT_SLUG`
-- Variable: `SIGNPATH_SIGNING_POLICY_SLUG`
-- Variable: `SIGNPATH_PLUGIN_ARTIFACT_CONFIGURATION_SLUG`
-- Variable: `SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG`
-
-Upload `signing/signpath-plugin.xml` and `signing/signpath-installer.xml` as the two SignPath artifact configurations. The workflow signs the plugin DLL first, verifies it, embeds it into the installer, then signs and verifies the installer. Signing runs only for a `v<version>` tag and requires manual approval in SignPath. The tag must match the version in `buildspec.json` and `CMakeLists.txt`.
-
-The optional `DSK_OAUTH_APP_CONFIG_JSON` repository secret supplies the publisher-managed YouTube OAuth desktop application to release builds. Pull-request builds do not require it and produce a compatible build without bundled publisher credentials.
-
-SignPath Foundation was not approved for this project, so it is not the current
-release route. The active SSL.com route signs interactively on the private home
+The active SSL.com route signs interactively on the private home
 server and uses Inno Setup's external signed-uninstaller flow. Start by staging
 the reviewed unsigned plugin DLL:
 
 ```powershell
-powershell.exe -ExecutionPolicy Bypass -File scripts\external-windows-signing.ps1 -Phase StagePlugin -BuildDir build\windows-x64-sdk3 -WorkDir build\windows-external-signing-<commit>
+powershell.exe -ExecutionPolicy Bypass -File scripts\external-windows-signing.ps1 -Phase StagePlugin -BuildDir build\windows-x64-sdk3 -WorkDir build\windows-external-signing-<commit> -ExpectedSignerThumbprint <approved-thumbprint>
 ```
 
+Use the same independently approved signer thumbprint for all four phases.
 Sign the reported DLL on the private server, return it to the same path, and run
 `-Phase PrepareUninstaller`. Sign the reported `.e32` file on the private server,
 return it, and run `-Phase BuildInstaller`. Sign the reported setup EXE on the

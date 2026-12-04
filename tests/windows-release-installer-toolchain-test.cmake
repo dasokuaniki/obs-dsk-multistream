@@ -54,3 +54,28 @@ if(install_step GREATER build_step)
 endif()
 
 message(STATUS "Windows release workflow verifies pinned Inno Setup before packaging")
+
+# A public tag must never reintroduce the obsolete, incomplete signing path.
+foreach(forbidden IN ITEMS "signpath" "SIGNPATH_" "signed-release" "unsigned-beta" "secrets.")
+  string(FIND "${workflow_source}" "${forbidden}" found)
+  if(NOT found LESS 0)
+    message(FATAL_ERROR "Windows CI may build unsigned development packages only: ${forbidden}")
+  endif()
+endforeach()
+
+string(REGEX MATCHALL "uses: actions/upload-artifact@" artifact_uploads "${workflow_source}")
+list(LENGTH artifact_uploads upload_count)
+if(NOT upload_count EQUAL 1)
+  message(FATAL_ERROR "Windows CI must have exactly one artifact upload, for development builds")
+endif()
+
+set(expected_upload [=[- name: Upload unsigned development installer
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@]=])
+string(FIND "${workflow_source}" "${expected_upload}" guarded_upload)
+string(FIND "${workflow_source}" "Windows-x64-unsigned-development" dev_label)
+if(guarded_upload LESS 0 OR dev_label LESS 0)
+  message(FATAL_ERROR "Development artifacts must be explicitly unsigned and excluded on version tags")
+endif()
+
+message(STATUS "Windows CI does not publish an installer from a version tag")

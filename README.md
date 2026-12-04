@@ -2,7 +2,9 @@
 
 DSK Multistream is an OBS Studio plugin for sending one OBS session to Twitch, YouTube, Kick, and Manual RTMP destinations.
 
-This repository targets the OBS 32.x plugin stack on Windows x64. It provides native OBS docks, profile-based target settings, and independent horizontal and vertical canvas editors. The working tree contains the 0.5.1 Beta candidate; publication is subject to the release checks below.
+This repository contains the source for the **0.5.2 public beta**. The signed Windows installer is available from [DSK LABS](https://dsk.dasoku.org/download). It requires Windows 10 or later and 64-bit OBS Studio 32 or later, including OBS 33.
+
+[Official download page](https://dsk.dasoku.org/download) · [Release notes](https://dsk.dasoku.org/releases)
 
 ## Scope
 
