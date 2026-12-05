@@ -44,6 +44,7 @@ public:
 	void prepareForUnload();
 	void handleSceneCollectionChanged();
 	void setStackedDockPresentation(bool compact, int previewHeightReserve, bool shortWorkArea);
+	int normalPresentationHeightDelta() const;
 #ifdef DSK_INCLUDE_E2E_HOOKS
 	bool exercisePreviewCanvasReplacementForTest();
 	bool exerciseSourceVisibilityToggleForTest();
@@ -80,6 +81,7 @@ private slots:
 	void refreshItems();
 
 private:
+	int normalPreviewMinimumHeight() const;
 	QString directionText(QString text) const;
 	int selectedIndex() const;
 	void setSelectedItemRect(const QRectF &rect);

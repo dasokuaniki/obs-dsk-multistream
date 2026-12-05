@@ -1671,10 +1671,15 @@ void VerticalLayoutEditor::prepareForUnload()
 		preview_->prepareForUnload();
 }
 
+int VerticalLayoutEditor::normalPreviewMinimumHeight() const
+{
+	return outputGroup_ == EncoderGroup::DskHorizontalCanvas ? VerticalPreviewMinimumWidth
+								: VerticalPreviewMinimumHeight;
+}
+
 void VerticalLayoutEditor::setStackedDockPresentation(bool compact, int previewHeightReserve, bool shortWorkArea)
 {
-	const int previewMinimum = outputGroup_ == EncoderGroup::DskHorizontalCanvas ? VerticalPreviewMinimumWidth
-											    : VerticalPreviewMinimumHeight;
+	const int previewMinimum = normalPreviewMinimumHeight();
 	const int setupHeight = shortWorkArea ? (compact ? 40 : 62)
 					    : (compact ? CompactSetupPanelHeight - previewHeightReserve : SetupPanelMinimumHeight);
 	const int previewHeight = (shortWorkArea ? previewMinimum / 2 : previewMinimum) + previewHeightReserve;
@@ -1686,6 +1691,12 @@ void VerticalLayoutEditor::setStackedDockPresentation(bool compact, int previewH
 	setupPanel_->setMaximumHeight(compact || shortWorkArea ? setupHeight : QWIDGETSIZE_MAX);
 	setupPanel_->setMinimumHeight(setupHeight);
 	preview_->setMinimumHeight(previewHeight);
+}
+
+int VerticalLayoutEditor::normalPresentationHeightDelta() const
+{
+	const int setupDelta = setupPanel_->isVisible() ? SetupPanelMinimumHeight - setupPanel_->minimumHeight() : 0;
+	return setupDelta + normalPreviewMinimumHeight() - preview_->minimumHeight();
 }
 
 void VerticalLayoutEditor::showEvent(QShowEvent *event)

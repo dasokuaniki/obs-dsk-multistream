@@ -11,11 +11,13 @@
 #include <obs-frontend-api.h>
 #include <obs-module.h>
 
+#include <QCoreApplication>
 #include <QDockWidget>
 #include <QElapsedTimer>
 #include <QEvent>
 #include <QLabel>
 #include <QMainWindow>
+#include <QMouseEvent>
 #include <QObject>
 #include <QPointer>
 #include <QResizeEvent>
@@ -29,6 +31,11 @@
 
 #include <algorithm>
 #include <memory>
+
+#ifdef _WIN32
+#include <QAbstractNativeEventFilter>
+#include <windows.h>
+#endif
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-dsk-multistream", "en-US")
@@ -97,6 +104,11 @@ public:
 	{
 		if (editor_)
 			editor_->handleSceneCollectionChanged();
+	}
+
+	int normalPresentationHeightDelta() const
+	{
+		return editor_ ? editor_->normalPresentationHeightDelta() : 0;
 	}
 
 	bool hasEditor() const { return editor_ != nullptr; }
@@ -220,12 +232,22 @@ void showDockForWidget(QWidget *widget)
 	widget->activateWindow();
 }
 
-class MainWindowEventFilter final : public QObject {
+class MainWindowEventFilter final : public QObject
+#ifdef _WIN32
+	, public QAbstractNativeEventFilter
+#endif
+{
 public:
 	explicit MainWindowEventFilter(QWidget *parent) : QObject(parent), window_(qobject_cast<QMainWindow *>(parent))
 	{
 		if (!window_)
 			return;
+		fullScreenExitTimer_.setSingleShot(true);
+		fullScreenExitTimer_.setInterval(110);
+		connect(&fullScreenExitTimer_, &QTimer::timeout, this, &MainWindowEventFilter::scheduleDockResize);
+#ifdef _WIN32
+		QCoreApplication::instance()->installNativeEventFilter(this);
+#endif
 		watchWorkArea(window_->screen());
 		if (auto *handle = window_->windowHandle())
 			connect(handle, &QWindow::screenChanged, this, &MainWindowEventFilter::watchWorkArea);
@@ -238,7 +260,8 @@ public:
 		resizePending_ = true;
 		QTimer::singleShot(0, this, [this]() {
 			resizePending_ = false;
-			if (!window_ || shutdownPrepared || frontendExiting || window_->isMinimized())
+			if (!window_ || shutdownPrepared || frontendExiting || window_->isMinimized() ||
+			    fullScreenExitTimer_.isActive())
 				return;
 			const bool fullScreen = window_->isFullScreen();
 			const bool maximized = window_->isMaximized() && !fullScreen;
@@ -251,14 +274,13 @@ public:
 			const QRect workArea = screen ? (fullScreen ? screen->geometry() : screen->availableGeometry())
 						      : window_->frameGeometry();
 			const QSize usableSize = window_->size().boundedTo(workArea.size());
-			// Restoring the taller lists can make Windows leave full-screen mode.
-			const int normalMinimumHeight = normalMinimumHeight_ > 0 ? normalMinimumHeight_ : normalSize.height();
-			const bool compactFullScreen = fullScreen && normalMinimumHeight > workArea.height();
 			auto *verticalWidget = dockWidget(verticalDock);
 			auto *horizontalWidget = dockWidget(horizontalDock);
 			const bool stacked = stackedSideDocks(verticalWidget, horizontalWidget);
 			const bool shortWorkArea = stacked && workArea.height() < 850;
-			const bool compact = stacked && (maximized || compactFullScreen || (fullScreen && shortWorkArea));
+			const bool compactFullScreen = fullScreen && stacked &&
+						       (shortWorkArea || normalPresentationHeight() > workArea.height());
+			const bool compact = stacked && (maximized || compactFullScreen);
 			const int previewHeightReserve =
 				compact ? dsk::stackedCanvasPreviewHeightReserve(normalSize.height(), usableSize.height()) : 0;
 			if (verticalDock)
@@ -295,20 +317,109 @@ public:
 protected:
 	bool eventFilter(QObject *watched, QEvent *event) override
 	{
-		if (event && event->type() == QEvent::Close)
-			cancelVerticalEditorLoad();
-		if (event && event->type() == QEvent::WindowStateChange && window_ &&
-		    (window_->isMaximized() || window_->isMinimized() || window_->isFullScreen())) {
-			++restoreGeneration_;
-			restoreScheduled_ = false;
+		if (!window_ || !event)
+			return false;
+
+		if (watched == window_.data()) {
+			switch (event->type()) {
+			case QEvent::Close:
+				cancelVerticalEditorLoad();
+				break;
+			case QEvent::WindowStateChange:
+				if (!normalWindowState()) {
+					fullScreenExitTimer_.stop();
+					++restoreGeneration_;
+					restoreScheduled_ = false;
+				} else if (static_cast<QWindowStateChangeEvent *>(event)->oldState().testFlag(Qt::WindowFullScreen)) {
+					// A window manager can briefly report normal during a
+					// full-screen transition. Taller lists could undo the transition.
+					fullScreenExitTimer_.start();
+				}
+				scheduleDockResize();
+				break;
+			case QEvent::LayoutRequest:
+				// Dock moves and tab changes can relayout OBS without resizing it.
+				scheduleDockResize();
+				break;
+			default:
+				break;
+			}
 		}
-		// Dock moves and tab changes can relayout the main window without resizing it.
-		if (event && (event->type() == QEvent::WindowStateChange || event->type() == QEvent::LayoutRequest))
-			scheduleDockResize();
-		return QObject::eventFilter(watched, event);
+
+		if (canCancelRestoreForInput() && userLayoutInput(watched, event))
+			cancelRestoreForInput();
+		return false;
 	}
 
+#ifdef _WIN32
+	bool nativeEventFilter(const QByteArray &eventType, void *message, qintptr *) override
+	{
+		// A title-bar drag or the system menu can enter the native move/resize
+		// loop without a corresponding Qt mouse event.
+		if (eventType != "windows_generic_MSG" || !message || !canCancelRestoreForInput())
+			return false;
+		const auto *msg = static_cast<const MSG *>(message);
+		if (msg->message == WM_ENTERSIZEMOVE && msg->hwnd == reinterpret_cast<HWND>(window_->internalWinId()))
+			cancelRestoreForInput();
+		return false;
+	}
+#endif
+
 private:
+	bool canCancelRestoreForInput() const
+	{
+		return window_ && (restorePending_ || restoreScheduled_) && normalWindowState();
+	}
+
+	void cancelRestoreForInput()
+	{
+		++restoreGeneration_;
+		restorePending_ = false;
+		restoreScheduled_ = false;
+		scheduleDockResize();
+	}
+
+	bool normalWindowState() const
+	{
+		return !window_->isMaximized() && !window_->isMinimized() && !window_->isFullScreen();
+	}
+
+	bool userLayoutInput(QObject *watched, const QEvent *event) const
+	{
+		if (!event->spontaneous())
+			return false;
+
+		switch (event->type()) {
+		case QEvent::MouseButtonPress:
+		case QEvent::NonClientAreaMouseButtonPress:
+		case QEvent::KeyPress:
+		case QEvent::TouchBegin:
+			break;
+		case QEvent::MouseMove:
+		case QEvent::NonClientAreaMouseMove:
+			if (static_cast<const QMouseEvent *>(event)->buttons() == Qt::NoButton)
+				return false;
+			break;
+		default:
+			return false;
+		}
+
+		if (watched == window_.data() || watched == window_->windowHandle())
+			return true;
+		const auto *widget = qobject_cast<QWidget *>(watched);
+		return widget && widget->window() == window_.data();
+	}
+
+	int normalPresentationHeight() const
+	{
+		// The lists can be opened while maximized, after the cached normal
+		// minimum was captured. Account for the height they need right now.
+		const int currentMinimum = std::max(window_->minimumHeight(), window_->layout()->minimumSize().height());
+		const int normalPresentationDelta = verticalDock->normalPresentationHeightDelta() +
+						    horizontalDock->normalPresentationHeightDelta();
+		return std::max(normalMinimumHeight_, currentMinimum + normalPresentationDelta);
+	}
+
 	struct ShortStackGeometry {
 		QPointer<QScreen> screen;
 		QRect workArea;
@@ -411,6 +522,7 @@ private:
 	QSize normalWindowSize_;
 	int normalMinimumHeight_ = 0;
 	QMetaObject::Connection workAreaChanged_;
+	QTimer fullScreenExitTimer_;
 	ShortStackGeometry shortStack_;
 	bool restorePending_ = false;
 	bool restoreScheduled_ = false;
@@ -844,7 +956,7 @@ void initializeFrontendUi()
 	if (!mainWindowEventFilter) {
 		if (auto *mainWindow = static_cast<QWidget *>(obs_frontend_get_main_window())) {
 			mainWindowEventFilter = new MainWindowEventFilter(mainWindow);
-			mainWindow->installEventFilter(mainWindowEventFilter);
+			QCoreApplication::instance()->installEventFilter(mainWindowEventFilter);
 		}
 	}
 
