@@ -31,6 +31,15 @@ public:
 		refreshMode();
 	}
 
+	void setShortWorkArea(bool enabled)
+	{
+		if (shortWorkArea_ == enabled)
+			return;
+		shortWorkArea_ = enabled;
+		initialized_ = false;
+		applyMode(enabled || width() < wideMinimumWidth_);
+	}
+
 	QSize minimumSizeHint() const override
 	{
 		return QSize(VerticalPreviewMinimumWidth, layout_->minimumSize().height());
@@ -40,7 +49,7 @@ protected:
 	void resizeEvent(QResizeEvent *event) override
 	{
 		QWidget::resizeEvent(event);
-		applyMode(event->size().width() < wideMinimumWidth_);
+		applyMode(shortWorkArea_ || event->size().width() < wideMinimumWidth_);
 	}
 
 	void changeEvent(QEvent *event) override
@@ -57,7 +66,7 @@ private:
 		// text buttons fit at a fixed width. This also handles OBS UI scale changes.
 		applyMode(false);
 		wideMinimumWidth_ = qMax(VerticalToolbarCompactWidth, layout_->minimumSize().width());
-		applyMode(width() < wideMinimumWidth_);
+		applyMode(shortWorkArea_ || width() < wideMinimumWidth_);
 	}
 
 	void applyMode(bool compact)
@@ -76,13 +85,22 @@ private:
 			snapping_->setText(QString());
 			for (QToolButton *button : {setup_, transform_, obsLinks_})
 				button->setToolButtonStyle(Qt::ToolButtonIconOnly);
-			layout_->addWidget(status_, 0, 0, 1, 2);
-			layout_->addWidget(snapping_, 1, 0);
-			layout_->addWidget(setup_, 1, 1);
-			layout_->addWidget(transform_, 2, 0);
-			layout_->addWidget(obsLinks_, 2, 1);
-			layout_->setColumnStretch(0, 1);
-			layout_->setColumnStretch(1, 1);
+			if (shortWorkArea_) {
+				layout_->addWidget(status_, 0, 0);
+				layout_->addWidget(snapping_, 0, 1);
+				layout_->addWidget(setup_, 0, 2);
+				layout_->addWidget(transform_, 0, 3);
+				layout_->addWidget(obsLinks_, 0, 4);
+				layout_->setColumnStretch(0, 1);
+			} else {
+				layout_->addWidget(status_, 0, 0, 1, 2);
+				layout_->addWidget(snapping_, 1, 0);
+				layout_->addWidget(setup_, 1, 1);
+				layout_->addWidget(transform_, 2, 0);
+				layout_->addWidget(obsLinks_, 2, 1);
+				layout_->setColumnStretch(0, 1);
+				layout_->setColumnStretch(1, 1);
+			}
 		} else {
 			snapping_->setText(snappingLabel_);
 			for (QToolButton *button : {setup_, transform_, obsLinks_})
@@ -109,6 +127,7 @@ private:
 	QToolButton *obsLinks_ = nullptr;
 	QGridLayout *layout_ = nullptr;
 	const QString snappingLabel_;
+	bool shortWorkArea_ = false;
 	bool initialized_ = false;
 	bool compact_ = false;
 	int wideMinimumWidth_ = VerticalToolbarCompactWidth;

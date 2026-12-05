@@ -39,6 +39,7 @@
 #include <QSpinBox>
 #include <QSignalBlocker>
 #include <QSizePolicy>
+#include <QScrollArea>
 #include <QSplitter>
 #include <QStyle>
 #include <QTimer>
@@ -65,6 +66,9 @@
 namespace dsk {
 
 namespace {
+
+constexpr int SetupPanelMinimumHeight = 170;
+constexpr int CompactSetupPanelHeight = 120;
 
 #ifdef DSK_INCLUDE_E2E_HOOKS
 struct PreviewCounters {
@@ -1348,10 +1352,10 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 	obsLinksToggle_->setAutoRaise(true);
 	obsLinksToggle_->setToolTip(localizedText("Canvas.ObsLinkHelp", "Show OBS scene link controls."));
 
-	auto *topBar = new VerticalToolbarWidget(activeSceneStatus_, snapping_, setupToggle_, transformToggle_,
+	toolbar_ = new VerticalToolbarWidget(activeSceneStatus_, snapping_, setupToggle_, transformToggle_,
 					       obsLinksToggle_, this);
-	topBar->setObjectName(directionText(QStringLiteral("dskVerticalResponsiveToolbar")));
-	root->addWidget(topBar);
+	toolbar_->setObjectName(directionText(QStringLiteral("dskVerticalResponsiveToolbar")));
+	root->addWidget(toolbar_);
 
 	preview_ = new VerticalPreviewWidget(this, outputGroup_);
 	preview_->setObjectName(directionText(QStringLiteral("dskVerticalPreview")));
@@ -1409,11 +1413,17 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 	connect(transformToggle_, &QToolButton::toggled, transformPanel, &QWidget::setVisible);
 	root->addWidget(transformPanel);
 
-	auto *workspace = new QSplitter(Qt::Horizontal, this);
-	workspace->setObjectName(directionText(QStringLiteral("dskVerticalLists")));
-	setupPanel_ = workspace;
+	auto *setupScroll = new QScrollArea(this);
+	setupScroll->setObjectName(directionText(QStringLiteral("dskVerticalLists")));
+	setupScroll->setWidgetResizable(true);
+	setupScroll->setFrameShape(QFrame::NoFrame);
+	setupScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	setupScroll->setMinimumHeight(SetupPanelMinimumHeight);
+	setupPanel_ = setupScroll;
+	auto *workspace = new QSplitter(Qt::Horizontal, setupScroll);
 	workspace->setChildrenCollapsible(false);
-	workspace->setMinimumHeight(170);
+	workspace->setMinimumHeight(CompactSetupPanelHeight);
+	setupScroll->setWidget(workspace);
 
 	auto *scenesPanel = new QWidget(workspace);
 	auto *scenesLayout = new QVBoxLayout(scenesPanel);
@@ -1606,7 +1616,7 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 	workspace->setStretchFactor(0, 1);
 	workspace->setStretchFactor(1, 1);
 	workspace->setSizes({260, 340});
-	root->addWidget(workspace);
+	root->addWidget(setupPanel_);
 
 	followScene_ = new QCheckBox(localizedText("Canvas.Follow", "Follow OBS scene"), this);
 	followScene_->setToolTip(localizedText("Canvas.FollowHelp", "Activate the linked DSK vertical scene when the main OBS scene changes."));
@@ -1659,6 +1669,23 @@ void VerticalLayoutEditor::prepareForUnload()
 		saveTimer_->stop();
 	if (preview_)
 		preview_->prepareForUnload();
+}
+
+void VerticalLayoutEditor::setStackedDockPresentation(bool compact, int previewHeightReserve, bool shortWorkArea)
+{
+	const int previewMinimum = outputGroup_ == EncoderGroup::DskHorizontalCanvas ? VerticalPreviewMinimumWidth
+											    : VerticalPreviewMinimumHeight;
+	const int setupHeight = shortWorkArea ? (compact ? 40 : 62)
+					    : (compact ? CompactSetupPanelHeight - previewHeightReserve : SetupPanelMinimumHeight);
+	const int previewHeight = (shortWorkArea ? previewMinimum / 2 : previewMinimum) + previewHeightReserve;
+	toolbar_->setShortWorkArea(shortWorkArea);
+	if (setupPanel_->minimumHeight() == setupHeight && preview_->minimumHeight() == previewHeight)
+		return;
+	// On a short work area Qt can shrink the dock as its list shrinks. Reserve
+	// some of the recovered space in the preview itself.
+	setupPanel_->setMaximumHeight(compact || shortWorkArea ? setupHeight : QWIDGETSIZE_MAX);
+	setupPanel_->setMinimumHeight(setupHeight);
+	preview_->setMinimumHeight(previewHeight);
 }
 
 void VerticalLayoutEditor::showEvent(QShowEvent *event)

@@ -18,6 +18,8 @@ class QToolButton;
 
 namespace dsk {
 
+class VerticalToolbarWidget;
+
 class VerticalPreviewWidget;
 
 #ifdef DSK_INCLUDE_E2E_HOOKS
@@ -41,6 +43,7 @@ public:
 				      EncoderGroup group = EncoderGroup::DskVertical);
 	void prepareForUnload();
 	void handleSceneCollectionChanged();
+	void setStackedDockPresentation(bool compact, int previewHeightReserve, bool shortWorkArea);
 #ifdef DSK_INCLUDE_E2E_HOOKS
 	bool exercisePreviewCanvasReplacementForTest();
 	bool exerciseSourceVisibilityToggleForTest();
@@ -114,6 +117,7 @@ private:
 	QToolButton *transformToggle_ = nullptr;
 	QToolButton *obsLinksToggle_ = nullptr;
 	QWidget *setupPanel_ = nullptr;
+	VerticalToolbarWidget *toolbar_ = nullptr;
 	VerticalPreviewWidget *preview_ = nullptr;
 	QTimer *saveTimer_ = nullptr;
 	int setupSelectedRow_ = -1;

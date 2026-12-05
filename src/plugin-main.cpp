@@ -4,6 +4,7 @@
 #endif
 #include "core/output-manager.hpp"
 #include "integration/comment-viewer-integration.hpp"
+#include "ui/canvas-dock-maximize-layout.hpp"
 #include "ui/main-dock.hpp"
 #include "ui/vertical-layout-editor.hpp"
 
@@ -14,14 +15,17 @@
 #include <QElapsedTimer>
 #include <QEvent>
 #include <QLabel>
+#include <QMainWindow>
 #include <QObject>
 #include <QPointer>
+#include <QResizeEvent>
 #include <QScreen>
 #include <QShowEvent>
 #include <QStringList>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <QWindow>
 
 #include <algorithm>
 #include <memory>
@@ -40,7 +44,7 @@ QPointer<dsk::MainDock> mainDock;
 QPointer<QWidget> mainDockHost;
 QObject *timerContext = nullptr;
 QPointer<QTimer> verticalEditorLoadTimer;
-QPointer<QObject> mainWindowCloseFilter;
+QPointer<QObject> mainWindowEventFilter;
 bool frontendCallbackRegistered = false;
 bool frontendUiRemoved = false;
 bool shutdownPrepared = false;
@@ -48,20 +52,8 @@ bool frontendExiting = false;
 bool frontendUiInitialized = false;
 
 void cancelVerticalEditorLoad();
+void scheduleCanvasDockResize();
 void scheduleVerticalEditorLoad(int delayMs = 0);
-
-class MainWindowCloseFilter final : public QObject {
-public:
-	using QObject::QObject;
-
-protected:
-	bool eventFilter(QObject *watched, QEvent *event) override
-	{
-		if (event && event->type() == QEvent::Close)
-			cancelVerticalEditorLoad();
-		return QObject::eventFilter(watched, event);
-	}
-};
 
 class VerticalLayoutDockHost : public QWidget {
 public:
@@ -92,6 +84,7 @@ public:
 		}
 		layout_->addWidget(editor_, 1);
 		QTimer::singleShot(0, this, [this]() { fitFloatingDockToScreen(); });
+		scheduleCanvasDockResize();
 	}
 
 	void prepareForUnload()
@@ -107,7 +100,37 @@ public:
 	}
 
 	bool hasEditor() const { return editor_ != nullptr; }
+
+	QDockWidget *dockWidget() const
+	{
+		for (auto *widget = parentWidget(); widget; widget = widget->parentWidget()) {
+			if (auto *dock = qobject_cast<QDockWidget *>(widget))
+				return dock;
+		}
+		return nullptr;
+	}
+
+	QSize extraPreviewSize() const
+	{
+		if (!editor_ || !manager_)
+			return QSize(0, 0);
+		const bool horizontal = group_ == dsk::EncoderGroup::DskHorizontalCanvas;
+		const auto *preview = editor_->findChild<QWidget *>(
+			horizontal ? QStringLiteral("dskHorizontalPreview") : QStringLiteral("dskVerticalPreview"));
+		if (!preview || !preview->isVisible())
+			return QSize(0, 0);
+		const auto &layout = manager_->layouts(group_).verticalLayout();
+		const QSize canvas(layout.width, layout.height);
+		return {dsk::extraCanvasPreviewWidth(preview->size(), canvas),
+			dsk::extraCanvasPreviewHeight(preview->size(), canvas)};
+	}
+
 	void setOutputManager(dsk::OutputManager *outputManager) { manager_ = outputManager; }
+	void setStackedDockPresentation(bool compact, int previewHeightReserve, bool shortWorkArea)
+	{
+		if (editor_)
+			editor_->setStackedDockPresentation(compact, previewHeightReserve, shortWorkArea);
+	}
 #ifdef DSK_INCLUDE_E2E_HOOKS
 	bool exercisePreviewCanvasReplacementForTest()
 	{
@@ -124,21 +147,31 @@ public:
 #endif
 
 protected:
+	void hideEvent(QHideEvent *event) override
+	{
+		QWidget::hideEvent(event);
+		scheduleCanvasDockResize();
+	}
+
 	void showEvent(QShowEvent *event) override
 	{
 		QWidget::showEvent(event);
 		if (!editor_ && manager_)
 			scheduleVerticalEditorLoad(0);
+		scheduleCanvasDockResize();
+	}
+
+	void resizeEvent(QResizeEvent *event) override
+	{
+		QWidget::resizeEvent(event);
+		if (!window()->isMaximized())
+			scheduleCanvasDockResize();
 	}
 
 private:
 	void fitFloatingDockToScreen()
 	{
-		QDockWidget *dock = nullptr;
-		for (QWidget *widget = parentWidget(); widget; widget = widget->parentWidget()) {
-			if ((dock = qobject_cast<QDockWidget *>(widget)))
-				break;
-		}
+		auto *dock = dockWidget();
 		if (!dock || !dock->isFloating() || !dock->screen())
 			return;
 
@@ -185,6 +218,210 @@ void showDockForWidget(QWidget *widget)
 	widget->show();
 	widget->raise();
 	widget->activateWindow();
+}
+
+class MainWindowEventFilter final : public QObject {
+public:
+	explicit MainWindowEventFilter(QWidget *parent) : QObject(parent), window_(qobject_cast<QMainWindow *>(parent))
+	{
+		if (!window_)
+			return;
+		watchWorkArea(window_->screen());
+		if (auto *handle = window_->windowHandle())
+			connect(handle, &QWindow::screenChanged, this, &MainWindowEventFilter::watchWorkArea);
+	}
+
+	void scheduleDockResize()
+	{
+		if (resizePending_ || !window_)
+			return;
+		resizePending_ = true;
+		QTimer::singleShot(0, this, [this]() {
+			resizePending_ = false;
+			if (!window_ || shutdownPrepared || frontendExiting || window_->isMinimized())
+				return;
+			const bool fullScreen = window_->isFullScreen();
+			const bool maximized = window_->isMaximized() && !fullScreen;
+			if (!maximized && !fullScreen && !restorePending_ && !restoreScheduled_) {
+				normalWindowSize_ = window_->size();
+				normalMinimumHeight_ = window_->minimumHeight();
+			}
+			const QSize normalSize = normalWindowSize_.isEmpty() ? window_->normalGeometry().size() : normalWindowSize_;
+			const auto *screen = window_->screen();
+			const QRect workArea = screen ? (fullScreen ? screen->geometry() : screen->availableGeometry())
+						      : window_->frameGeometry();
+			const QSize usableSize = window_->size().boundedTo(workArea.size());
+			// Restoring the taller lists can make Windows leave full-screen mode.
+			const int normalMinimumHeight = normalMinimumHeight_ > 0 ? normalMinimumHeight_ : normalSize.height();
+			const bool compactFullScreen = fullScreen && normalMinimumHeight > workArea.height();
+			auto *verticalWidget = dockWidget(verticalDock);
+			auto *horizontalWidget = dockWidget(horizontalDock);
+			const bool stacked = stackedSideDocks(verticalWidget, horizontalWidget);
+			const bool shortWorkArea = stacked && workArea.height() < 850;
+			const bool compact = stacked && (maximized || compactFullScreen || (fullScreen && shortWorkArea));
+			const int previewHeightReserve =
+				compact ? dsk::stackedCanvasPreviewHeightReserve(normalSize.height(), usableSize.height()) : 0;
+			if (verticalDock)
+				verticalDock->setStackedDockPresentation(compact, previewHeightReserve, shortWorkArea);
+			if (horizontalDock)
+				horizontalDock->setStackedDockPresentation(compact, previewHeightReserve, shortWorkArea);
+			if (fullScreen)
+				return;
+			const QSize addedSize = normalSize.isEmpty() ? QSize(0, 0) : usableSize - normalSize;
+			layout_.apply(*window_, maximized, addedSize, {canvasDock(verticalDock), canvasDock(horizontalDock)});
+			if (maximized) {
+				if (shortWorkArea && shortStack_.screen == screen && shortStack_.workArea == workArea &&
+				    shortStack_.horizontal == horizontalWidget && shortStack_.vertical == verticalWidget &&
+				    shortStack_.area == window_->dockWidgetArea(horizontalWidget))
+					restorePending_ = true;
+			} else {
+				if (restorePending_) {
+					restorePending_ = false;
+					scheduleShortStackRestore(shortStack_);
+				}
+				if (shortWorkArea) {
+					fitNormalWindowToWorkArea(workArea);
+					if (!restoreScheduled_) {
+						shortStack_ = {window_->screen(), workArea, horizontalWidget, verticalWidget,
+							       window_->dockWidgetArea(horizontalWidget), window_->size(),
+							       horizontalWidget->width(), horizontalWidget->height(),
+							       verticalWidget->height()};
+					}
+				}
+			}
+		});
+	}
+
+protected:
+	bool eventFilter(QObject *watched, QEvent *event) override
+	{
+		if (event && event->type() == QEvent::Close)
+			cancelVerticalEditorLoad();
+		if (event && event->type() == QEvent::WindowStateChange && window_ &&
+		    (window_->isMaximized() || window_->isMinimized() || window_->isFullScreen())) {
+			++restoreGeneration_;
+			restoreScheduled_ = false;
+		}
+		// Dock moves and tab changes can relayout the main window without resizing it.
+		if (event && (event->type() == QEvent::WindowStateChange || event->type() == QEvent::LayoutRequest))
+			scheduleDockResize();
+		return QObject::eventFilter(watched, event);
+	}
+
+private:
+	struct ShortStackGeometry {
+		QPointer<QScreen> screen;
+		QRect workArea;
+		QPointer<QDockWidget> horizontal;
+		QPointer<QDockWidget> vertical;
+		Qt::DockWidgetArea area = Qt::NoDockWidgetArea;
+		QSize windowSize;
+		int width = 0;
+		int horizontalHeight = 0;
+		int verticalHeight = 0;
+	};
+
+	void scheduleShortStackRestore(const ShortStackGeometry &saved)
+	{
+		// Let the native restore and any resulting DPI change settle before
+		// applying the last normal rectangle and dock split.
+		restoreScheduled_ = true;
+		const auto generation = ++restoreGeneration_;
+		QTimer::singleShot(110, this, [this, saved, generation]() {
+			if (generation != restoreGeneration_)
+				return;
+			restoreScheduled_ = false;
+			if (!window_ || shutdownPrepared || frontendExiting || window_->isMaximized() ||
+			    window_->isMinimized() || window_->isFullScreen())
+				return;
+			scheduleDockResize();
+			if (!saved.screen || window_->screen() != saved.screen ||
+			    saved.screen->availableGeometry() != saved.workArea)
+				return;
+			auto *horizontal = saved.horizontal.data();
+			auto *vertical = saved.vertical.data();
+			if (!stackedSideDocks(horizontal, vertical) || window_->dockWidgetArea(horizontal) != saved.area)
+				return;
+			window_->resize(saved.windowSize);
+			window_->layout()->activate();
+			window_->resizeDocks({horizontal}, {saved.width}, Qt::Horizontal);
+			window_->resizeDocks({horizontal, vertical}, {saved.horizontalHeight, saved.verticalHeight},
+					    Qt::Vertical);
+			window_->layout()->activate();
+		});
+	}
+
+	void fitNormalWindowToWorkArea(const QRect &area)
+	{
+		const auto frame = window_->frameGeometry();
+		if (area.contains(frame))
+			return;
+		const auto chrome = frame.size() - window_->size();
+		const auto limit = (area.size() - chrome).expandedTo(QSize(1, 1));
+		const auto size = window_->size().boundedTo(limit).expandedTo(window_->minimumSize());
+		if (window_->size() != size)
+			window_->resize(size);
+		const auto adjustedFrame = window_->frameGeometry();
+		const int x = std::clamp(adjustedFrame.x(), area.left(),
+					 std::max(area.left(), area.right() - adjustedFrame.width() + 1));
+		const int y = std::clamp(adjustedFrame.y(), area.top(),
+					 std::max(area.top(), area.bottom() - adjustedFrame.height() + 1));
+		if (adjustedFrame.topLeft() != QPoint(x, y))
+			window_->move(x, y);
+	}
+
+	void watchWorkArea(QScreen *screen)
+	{
+		disconnect(workAreaChanged_);
+		if (screen) {
+			workAreaChanged_ = connect(screen, &QScreen::availableGeometryChanged, this,
+						   &MainWindowEventFilter::scheduleDockResize);
+		}
+		scheduleDockResize();
+	}
+
+	static QDockWidget *dockWidget(const VerticalLayoutDockHost *host)
+	{
+		return host ? host->dockWidget() : nullptr;
+	}
+
+	bool stackedSideDocks(QDockWidget *first, QDockWidget *second) const
+	{
+		if (!first || !second || first->isFloating() || second->isFloating() || !first->isVisible() ||
+		    !second->isVisible())
+			return false;
+		const auto area = window_->dockWidgetArea(first);
+		if ((area != Qt::LeftDockWidgetArea && area != Qt::RightDockWidgetArea) ||
+		    area != window_->dockWidgetArea(second) || window_->tabifiedDockWidgets(first).contains(second))
+			return false;
+		const auto firstBounds = first->geometry();
+		const auto secondBounds = second->geometry();
+		return window_->rect().intersects(firstBounds) && window_->rect().intersects(secondBounds) &&
+		       firstBounds.top() != secondBounds.top() && firstBounds.left() <= secondBounds.right() &&
+		       secondBounds.left() <= firstBounds.right();
+	}
+
+	static dsk::CanvasDockSize canvasDock(const VerticalLayoutDockHost *host)
+	{
+		return host ? dsk::CanvasDockSize{host->dockWidget(), host->extraPreviewSize()} : dsk::CanvasDockSize{};
+	}
+
+	QPointer<QMainWindow> window_;
+	dsk::CanvasDockMaximizeLayout layout_;
+	QSize normalWindowSize_;
+	int normalMinimumHeight_ = 0;
+	QMetaObject::Connection workAreaChanged_;
+	ShortStackGeometry shortStack_;
+	bool restorePending_ = false;
+	bool restoreScheduled_ = false;
+	quint64 restoreGeneration_ = 0;
+	bool resizePending_ = false;
+};
+
+void scheduleCanvasDockResize()
+{
+	if (auto *filter = static_cast<MainWindowEventFilter *>(mainWindowEventFilter.data()))
+		filter->scheduleDockResize();
 }
 
 bool shouldCreateDocks()
@@ -604,10 +841,10 @@ void initializeFrontendUi()
 		manager = std::make_unique<dsk::OutputManager>();
 	manager->refreshSceneIdentities();
 	prepareVerticalCanvas();
-	if (!mainWindowCloseFilter) {
+	if (!mainWindowEventFilter) {
 		if (auto *mainWindow = static_cast<QWidget *>(obs_frontend_get_main_window())) {
-			mainWindowCloseFilter = new MainWindowCloseFilter(mainWindow);
-			mainWindow->installEventFilter(mainWindowCloseFilter);
+			mainWindowEventFilter = new MainWindowEventFilter(mainWindow);
+			mainWindow->installEventFilter(mainWindowEventFilter);
 		}
 	}
 
@@ -710,11 +947,9 @@ void obs_module_unload()
 		obs_frontend_remove_event_callback(frontendEvent, nullptr);
 	frontendCallbackRegistered = false;
 	cancelVerticalEditorLoad();
-	if (mainWindowCloseFilter) {
-		if (auto *mainWindow = static_cast<QWidget *>(obs_frontend_get_main_window()))
-			mainWindow->removeEventFilter(mainWindowCloseFilter);
-		delete mainWindowCloseFilter.data();
-		mainWindowCloseFilter = nullptr;
+	if (mainWindowEventFilter) {
+		delete mainWindowEventFilter.data();
+		mainWindowEventFilter = nullptr;
 	}
 	prepareShutdown();
 	removeFrontendUi();
