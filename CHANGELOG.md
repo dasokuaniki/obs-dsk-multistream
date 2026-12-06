@@ -2,6 +2,12 @@
 
 All notable user-facing changes are documented in this file.
 
+## [0.5.3] - Public beta - 2026-12-06
+
+- Keep the DSK Streaming controls, including START ALL, visible when maximizing OBS with the horizontal and vertical docks stacked.
+- Resize both previews after reopening the docks and keep the OBS menu and dock layout stable on Windows.
+- Preserve manual dock sizing when restoring OBS from a maximized or full-screen window.
+
 ## [0.5.2] - Public beta - 2026-12-04
 
 The signed Windows installer and corresponding source are available from [DSK LABS](https://dsk.dasoku.org/releases).
