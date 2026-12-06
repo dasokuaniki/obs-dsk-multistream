@@ -365,12 +365,15 @@ protected:
 #ifdef _WIN32
 	bool nativeEventFilter(const QByteArray &eventType, void *message, qintptr *) override
 	{
-		// A title-bar drag or the system menu can enter the native move/resize
-		// loop without a corresponding Qt mouse event.
-		if (eventType != "windows_generic_MSG" || !message || !canCancelRestoreForInput())
+		if (eventType != "windows_generic_MSG" || !message || !window_)
 			return false;
 		const auto *msg = static_cast<const MSG *>(message);
-		if (msg->message == WM_ENTERSIZEMOVE && msg->hwnd == reinterpret_cast<HWND>(window_->internalWinId()))
+		if (msg->hwnd != reinterpret_cast<HWND>(window_->internalWinId()))
+			return false;
+		if (msg->message == WM_SYSCOMMAND && (msg->wParam & 0xfff0) == SC_MAXIMIZE && normalWindowState())
+			prepareStackForNativeMaximize();
+		// A title-bar drag or system menu can bypass Qt mouse events.
+		if (msg->message == WM_ENTERSIZEMOVE && canCancelRestoreForInput())
 			cancelRestoreForInput();
 		return false;
 	}
@@ -429,6 +432,25 @@ private:
 			horizontalDock->setStackedDockPresentation(compact, previewHeightReserve, shortWorkArea);
 	}
 
+#ifdef _WIN32
+	void prepareStackForNativeMaximize()
+	{
+		if (shutdownPrepared || frontendExiting || !window_->screen() ||
+		    !stackedSideDocks(dockWidget(verticalDock), dockWidget(horizontalDock)))
+			return;
+		const QRect workArea = window_->screen()->availableGeometry();
+		const bool shortWorkArea = workArea.height() < 850;
+		const int reserve = dsk::stackedCanvasPreviewHeightReserve(window_->height(), workArea.height());
+		applyCanvasDockPresentation(true, reserve, shortWorkArea);
+		if (!shortWorkArea && maximizedDockLayoutExceedsWorkArea(workArea)) {
+			compactHeightWorkArea_ = workArea;
+			applyCanvasDockPresentation(true, 0, true);
+		}
+		// Publish the new Qt minimum before Windows calculates the maximized size.
+		window_->layout()->activate();
+	}
+#endif
+
 	int maximizedClientHeight(const QRect &workArea) const
 	{
 		const int frameHeight = std::max(0, window_->frameGeometry().height() - window_->height());
@@ -443,16 +465,24 @@ private:
 	void fitMaximizedLayoutToWorkArea(const QRect &workArea)
 	{
 		auto *layout = window_->layout();
-		const int height = maximizedClientHeight(workArea);
 		auto contents = window_->contentsRect();
-		if (contents.height() <= height || layout->minimumSize().height() > height)
+		const int visibleBottom = window_->mapFromGlobal(workArea.bottomLeft()).y();
+		if (contents.bottom() <= visibleBottom)
 			return;
 
-		// Windows can leave Qt's maximized contents at the old, taller minimum
-		// after the docks shrink. Relayout the contents without restoring the window.
-		contents.setHeight(height);
-		if (layout->geometry() != contents)
+		// Use the actual client origin in the maximized state. The frame size
+		// includes invisible Windows resize borders. Qt also lays out its
+		// menu bar separately from the rest of the main-window layout.
+		contents.setBottom(visibleBottom);
+		const auto *menu = window_->menuWidget();
+		if (menu && menu->isVisible())
+			contents.setTop(std::max(contents.top(), menu->geometry().bottom() + 1));
+		if (layout->minimumSize().height() > contents.height())
+			return;
+		if (layout->geometry() != contents) {
 			layout->setGeometry(contents);
+			window_->update();
+		}
 	}
 
 	int normalPresentationHeight() const
