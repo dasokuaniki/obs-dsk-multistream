@@ -283,14 +283,25 @@ public:
 			const bool compact = stacked && (maximized || compactFullScreen);
 			const int previewHeightReserve =
 				compact ? dsk::stackedCanvasPreviewHeightReserve(normalSize.height(), usableSize.height()) : 0;
-			if (verticalDock)
-				verticalDock->setStackedDockPresentation(compact, previewHeightReserve, shortWorkArea);
-			if (horizontalDock)
-				horizontalDock->setStackedDockPresentation(compact, previewHeightReserve, shortWorkArea);
+			if (!maximized || !stacked || compactHeightWorkArea_ != workArea)
+				compactHeightWorkArea_ = {};
+			const bool heightConstrained = compactHeightWorkArea_.isValid();
+
+			applyCanvasDockPresentation(compact, heightConstrained ? 0 : previewHeightReserve,
+						    shortWorkArea || heightConstrained);
+			if (maximized && stacked && !shortWorkArea && !heightConstrained &&
+			    maximizedDockLayoutExceedsWorkArea(workArea)) {
+				// Keep this presentation until the window state, work area, or stack
+				// changes. Testing the smaller layout again would alternate modes.
+				compactHeightWorkArea_ = workArea;
+				applyCanvasDockPresentation(true, 0, true);
+			}
 			if (fullScreen)
 				return;
 			const QSize addedSize = normalSize.isEmpty() ? QSize(0, 0) : usableSize - normalSize;
 			layout_.apply(*window_, maximized, addedSize, {canvasDock(verticalDock), canvasDock(horizontalDock)});
+			if (maximized && compactHeightWorkArea_.isValid())
+				fitMaximizedLayoutToWorkArea(workArea);
 			if (maximized) {
 				if (shortWorkArea && shortStack_.screen == screen && shortStack_.workArea == workArea &&
 				    shortStack_.horizontal == horizontalWidget && shortStack_.vertical == verticalWidget &&
@@ -410,6 +421,40 @@ private:
 		return widget && widget->window() == window_.data();
 	}
 
+	static void applyCanvasDockPresentation(bool compact, int previewHeightReserve, bool shortWorkArea)
+	{
+		if (verticalDock)
+			verticalDock->setStackedDockPresentation(compact, previewHeightReserve, shortWorkArea);
+		if (horizontalDock)
+			horizontalDock->setStackedDockPresentation(compact, previewHeightReserve, shortWorkArea);
+	}
+
+	int maximizedClientHeight(const QRect &workArea) const
+	{
+		const int frameHeight = std::max(0, window_->frameGeometry().height() - window_->height());
+		return std::max(0, workArea.height() - frameHeight);
+	}
+
+	bool maximizedDockLayoutExceedsWorkArea(const QRect &workArea) const
+	{
+		return window_->layout()->minimumSize().height() > maximizedClientHeight(workArea);
+	}
+
+	void fitMaximizedLayoutToWorkArea(const QRect &workArea)
+	{
+		auto *layout = window_->layout();
+		const int height = maximizedClientHeight(workArea);
+		auto contents = window_->contentsRect();
+		if (contents.height() <= height || layout->minimumSize().height() > height)
+			return;
+
+		// Windows can leave Qt's maximized contents at the old, taller minimum
+		// after the docks shrink. Relayout the contents without restoring the window.
+		contents.setHeight(height);
+		if (layout->geometry() != contents)
+			layout->setGeometry(contents);
+	}
+
 	int normalPresentationHeight() const
 	{
 		// The lists can be opened while maximized, after the cached normal
@@ -523,6 +568,7 @@ private:
 	int normalMinimumHeight_ = 0;
 	QMetaObject::Connection workAreaChanged_;
 	QTimer fullScreenExitTimer_;
+	QRect compactHeightWorkArea_;
 	ShortStackGeometry shortStack_;
 	bool restorePending_ = false;
 	bool restoreScheduled_ = false;
