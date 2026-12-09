@@ -24,6 +24,23 @@ Distribution builds use the verified DSK publisher Google desktop OAuth applicat
 - `Use custom Google OAuth app` preserves the legacy path for advanced users and existing targets. Custom Client IDs and Client Secrets continue to be stored through the target's DSK credential references.
 - Before RTMP starts, DSK lists ready YouTube broadcasts. One ready broadcast is selected automatically; multiple broadcasts require an explicit choice. DSK retrieves the selected broadcast's bound stream key and sends video only after that choice is confirmed. If no ready broadcast exists, DSK can create a new broadcast from the most recent compatible reusable completed broadcast.
 
+### Two encoders on one YouTube event
+
+In a YouTube login destination, choose **Horizontal only**, **Vertical only**, or
+**Horizontal + vertical (separate scenes)** under output direction. The original
+**OBS Main** choice is still available. In dual mode select two distinct RTMPS
+streams from the same login. The existing DSK Horizontal and DSK Vertical docks
+supply their respective scenes and each output uses its own video encoding.
+
+Before sending, open the event in YouTube Studio, set its vertical preview to
+**Encoder**, and assign the same horizontal and vertical keys to that event. DSK
+cannot validate Studio's secondary key assignment through the public YouTube API.
+Use DSK to start and stop both outputs from the same card. Start the broadcast in
+Studio after verifying both previews. Switching a paired destination to **Vertical
+only** or **Horizontal only** sends only the corresponding saved stream and still
+uses Studio to start the broadcast. Archive splitting is unavailable when sending
+to these paired inputs.
+
 Before DSK starts YouTube OAuth, the editor displays the DSK privacy policy,
 YouTube Terms of Service, Google Privacy Policy, and Google permissions page.
 Google's own OAuth consent screen requests the actual account authorization. Disconnecting YouTube

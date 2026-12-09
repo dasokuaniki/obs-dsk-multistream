@@ -120,6 +120,43 @@ inline bool runtimeTransportIsRunning(const TargetRuntimeStatus &status)
 	       status.transport == TransportState::Active || status.transport == TransportState::Reconnecting;
 }
 
+inline TargetRuntimeStatus combinedYouTubeTransport(TargetRuntimeStatus horizontal,
+						    const TargetRuntimeStatus &vertical)
+{
+	const TransportState first = horizontal.transport;
+	const TransportState second = vertical.transport;
+	const auto has = [first, second](TransportState state) { return first == state || second == state; };
+	const auto sending = [](TransportState state) {
+		return state == TransportState::Connected || state == TransportState::Active;
+	};
+	const bool bothSending = sending(first) && sending(second);
+	if (has(TransportState::Stopping))
+		horizontal.transport = TransportState::Stopping;
+	else if (has(TransportState::Reconnecting))
+		horizontal.transport = TransportState::Reconnecting;
+	else if (has(TransportState::Starting))
+		horizontal.transport = TransportState::Starting;
+	else if (sending(first) || sending(second))
+		horizontal.transport = TransportState::Active;
+	else if (has(TransportState::Failed))
+		horizontal.transport = TransportState::Failed;
+	else
+		horizontal.transport = TransportState::Idle;
+
+	if (!horizontal.sessionSerial)
+		horizontal.sessionSerial = vertical.sessionSerial;
+	horizontal.totalBytes += vertical.totalBytes;
+	horizontal.totalFrames += vertical.totalFrames;
+	horizontal.droppedFrames += vertical.droppedFrames;
+	horizontal.congestion = qMax(horizontal.congestion, vertical.congestion);
+	horizontal.reconnectDelaySeconds = qMax(horizontal.reconnectDelaySeconds, vertical.reconnectDelaySeconds);
+	horizontal.transportMessage = QStringLiteral("16:9: %1 / 9:16: %2")
+					      .arg(transportStateToString(first), transportStateToString(second));
+	horizontal.platformMessage = horizontal.transportMessage;
+	horizontal.platform = bothSending ? PlatformLiveState::NeedsManualStart : PlatformLiveState::Unknown;
+	return horizontal;
+}
+
 inline bool runtimeTransportIsBusy(const TargetRuntimeStatus &status)
 {
 	return status.transport == TransportState::Starting || status.transport == TransportState::Stopping;
@@ -179,6 +216,8 @@ inline QString runtimeStatusLabel(const OutputTarget &target, const TargetRuntim
 		}
 		return transportStateToString(status.transport);
 	}
+	if (target.youtubeDualOutput && status.transport == TransportState::Failed)
+		return QStringLiteral("Failed");
 	if (!target.enabled)
 		return QStringLiteral("Auto start off");
 	if (targetHasExpiredYouTubeLoginWarning(target))
@@ -192,6 +231,9 @@ inline QString runtimeStatusLabel(const OutputTarget &target, const TargetRuntim
 
 inline QString runtimeStatusDetail(const OutputTarget &target, const TargetRuntimeStatus &status)
 {
+	if (target.youtubeDualOutput && status.transport != TransportState::Idle &&
+	    !status.transportMessage.trimmed().isEmpty())
+		return status.transportMessage;
 	if (status.transport == TransportState::Starting)
 		return status.transportMessage.trimmed().isEmpty() ? QStringLiteral("Connecting") : status.transportMessage.trimmed();
 	if (status.transport == TransportState::Stopping)

@@ -510,8 +510,11 @@ void MainDock::refresh()
 		platform->setToolTip(QString("Stream service: %1").arg(preset.displayName));
 		table_->setItem(row, PlatformColumn, platform);
 		const EncoderGroup displayGroup = target.encoderGroup;
-		auto *encoder = newIconTextItem(outputIcon(displayGroup), encoderGroupToString(displayGroup));
-		encoder->setToolTip(displayGroup == EncoderGroup::DskVertical ? "Vertical DSK output" : "Horizontal DSK output");
+		auto *encoder = newIconTextItem(outputIcon(displayGroup), target.youtubeDualOutput
+									     ? QStringLiteral("16:9 + 9:16")
+									     : encoderGroupToString(displayGroup));
+		encoder->setToolTip(target.youtubeDualOutput ? QStringLiteral("16:9 + 9:16") :
+			displayGroup == EncoderGroup::DskVertical ? QStringLiteral("Vertical DSK output") : QStringLiteral("Horizontal DSK output"));
 		table_->setItem(row, EncoderColumn, encoder);
 
 		auto *state = newTextItem(stateLabel(target, runtime));
@@ -697,7 +700,7 @@ void MainDock::checkRoutes()
 		const TargetRuntimeStatus runtime = manager_->runtimeStatusForTarget(target.id);
 		const auto preset = manager_->platforms().presetById(target.platformId);
 		const EncoderGroup displayGroup = target.encoderGroup;
-		const QString output = encoderGroupToString(displayGroup);
+		const QString output = target.youtubeDualOutput ? QStringLiteral("16:9 + 9:16") : encoderGroupToString(displayGroup);
 		const QString prefix = QString("%1 - %2 - %3").arg(target.name, preset.displayName, output);
 
 		if (!target.enabled) {

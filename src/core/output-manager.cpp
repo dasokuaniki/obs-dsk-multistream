@@ -195,6 +195,10 @@ static void copyTargetFields(OutputTarget &to, const OutputTarget &from, bool co
 	to.oauthRefreshTokenRef = from.oauthRefreshTokenRef;
 	to.serverUrl = from.serverUrl;
 	to.streamKey = from.streamKey;
+	to.youtubeDualOutput = from.youtubeDualOutput;
+	to.youtubeVerticalServer = from.youtubeVerticalServer;
+	to.youtubeVerticalKey = from.youtubeVerticalKey;
+	to.youtubeVerticalKeyRef = from.youtubeVerticalKeyRef;
 	to.encoderGroup = from.encoderGroup;
 	to.useSharedEncoder = from.useSharedEncoder;
 	to.autoStartWithObs = from.autoStartWithObs;
@@ -303,6 +307,8 @@ static void ensureCredentialRefs(OutputTarget &target)
 {
 	if (!target.streamKey.isEmpty() && target.authCredentialRef.isEmpty())
 		target.authCredentialRef = SecretStore::streamKeyCredentialRef(target.id);
+	if (!target.youtubeVerticalKey.isEmpty() && target.youtubeVerticalKeyRef.isEmpty())
+		target.youtubeVerticalKeyRef = SecretStore::streamKeyCredentialRef(target.id + QStringLiteral("-youtube-vertical"));
 	if (!target.oauthClientSecret.isEmpty() && target.oauthClientSecretRef.isEmpty())
 		target.oauthClientSecretRef = SecretStore::oauthClientSecretCredentialRef(target.id);
 	if (!target.oauthRefreshToken.isEmpty() && target.oauthRefreshTokenRef.isEmpty())
@@ -345,7 +351,7 @@ static bool stageCredentialForReassignedTarget(QString &secret, QString &credent
 static QSet<QString> credentialRefsForTarget(const OutputTarget &target)
 {
 	QSet<QString> refs;
-	for (const QString &ref : {target.authCredentialRef, target.oauthClientSecretRef, target.oauthRefreshTokenRef}) {
+	for (const QString &ref : {target.authCredentialRef, target.youtubeVerticalKeyRef, target.oauthClientSecretRef, target.oauthRefreshTokenRef}) {
 		if (!ref.trimmed().isEmpty())
 			refs.insert(ref.trimmed());
 	}
@@ -716,6 +722,12 @@ void OutputManager::loadSettingsFromCurrentProfile()
 							       &warning))
 				credentialMigrationWarnings.push_back(warning);
 			warning.clear();
+			if (!stageCredentialForReassignedTarget(target.youtubeVerticalKey,
+							       target.youtubeVerticalKeyRef,
+							       SecretStore::streamKeyCredentialRef(target.id + QStringLiteral("-youtube-vertical")),
+							       &warning))
+				credentialMigrationWarnings.push_back(warning);
+			warning.clear();
 			if (!stageCredentialForReassignedTarget(target.oauthClientSecret,
 							       target.oauthClientSecretRef,
 							       SecretStore::oauthClientSecretCredentialRef(target.id),
@@ -861,6 +873,7 @@ void OutputManager::loadSettingsFromCurrentProfile()
 			for (const auto &migration : duplicateCredentialMigrations) {
 				if (OutputTarget *target = findTarget(migration.newId)) {
 					target->authCredentialRef = migration.previous.authCredentialRef;
+				target->youtubeVerticalKeyRef = migration.previous.youtubeVerticalKeyRef;
 					target->oauthClientSecretRef = migration.previous.oauthClientSecretRef;
 					target->oauthRefreshTokenRef = migration.previous.oauthRefreshTokenRef;
 					target->streamKey = migration.previous.streamKey;
@@ -942,6 +955,7 @@ void OutputManager::reloadForCurrentProfile()
 	targets_.clear();
 	runtimeStatuses_.clear();
 	runtimeTargetIds_.clear();
+	youtubeVerticalOutputs_.clear();
 	pendingPersistentRemovalIds_.clear();
 	pendingRuntimeRemovalIds_.clear();
 	sceneLinks_.clear();
@@ -1204,7 +1218,8 @@ bool OutputManager::mutateTargetForUi(const QString &id, const std::function<voi
 		return false;
 	}
 	const TargetRuntimeStatus runtime = runtimeStatusForTarget(id);
-	if (sessionForTarget(id) || runtimeHasSession(runtime) || runtimeTransportIsBusy(runtime)) {
+	if (sessionForTarget(id) || sessionForTarget(youtubeVerticalOutputId(id)) ||
+	    runtimeHasSession(runtime) || runtimeTransportIsBusy(runtime)) {
 		emit statusMessage(QStringLiteral("Stop this target before editing its settings."));
 		emit targetsChanged();
 		return false;
@@ -1230,6 +1245,8 @@ bool OutputManager::mutateTargetForUi(const QString &id, const std::function<voi
 		emit statusMessage(QStringLiteral("Target was saved, but obsolete credentials need cleanup: %1")
 					   .arg(cleanupFailures.join(QStringLiteral(", "))));
 
+	runtimeStatuses_.remove(youtubeVerticalOutputId(id));
+	youtubeVerticalOutputs_.remove(id);
 	logInfo(QString("Target UI edit saved: %1").arg(id));
 	emit targetsChanged();
 	return true;
@@ -1244,7 +1261,7 @@ void OutputManager::removeTarget(const QString &id)
 		return;
 	}
 
-	if (sessionForTarget(id)) {
+	if (sessionForTarget(id) || sessionForTarget(youtubeVerticalOutputId(id))) {
 		pendingPersistentRemovalIds_.insert(id);
 		emit statusMessage(QStringLiteral("Stopping target before removal."));
 		stopTarget(id);
@@ -1310,7 +1327,7 @@ bool OutputManager::finalizePendingRemoval(const QString &id)
 
 bool OutputManager::finalizeTargetRemoval(const QString &id, bool runtimeTarget)
 {
-	if (sessionForTarget(id))
+	if (sessionForTarget(id) || sessionForTarget(youtubeVerticalOutputId(id)))
 		return false;
 
 	int index = -1;
@@ -1342,6 +1359,8 @@ bool OutputManager::finalizeTargetRemoval(const QString &id, bool runtimeTarget)
 	pendingRuntimeRemovalIds_.remove(id);
 	runtimeTargetIds_.remove(id);
 	runtimeStatuses_.remove(id);
+	runtimeStatuses_.remove(youtubeVerticalOutputId(id));
+	youtubeVerticalOutputs_.remove(id);
 	releaseTargetSceneCanvas(id);
 	if (!runtimeTarget) {
 		const QStringList cleanupFailures = deleteUnreferencedTargetSecrets(removed, targets_);
@@ -1353,12 +1372,88 @@ bool OutputManager::finalizeTargetRemoval(const QString &id, bool runtimeTarget)
 	return true;
 }
 
+QString OutputManager::youtubeVerticalOutputId(const QString &id) const
+{
+	const auto output = youtubeVerticalOutputs_.constFind(id);
+	return output == youtubeVerticalOutputs_.cend() ? QString() : output->id;
+}
+
+QString OutputManager::youtubeDualParentId(const QString &childId) const
+{
+	for (auto it = youtubeVerticalOutputs_.cbegin(); it != youtubeVerticalOutputs_.cend(); ++it)
+		if (it->id == childId)
+			return it.key();
+	return {};
+}
+
+static OutputTarget selectedYouTubeVerticalRoute(const OutputTarget &target)
+{
+	OutputTarget vertical = target;
+	vertical.encoderGroup = EncoderGroup::DskVertical;
+	vertical.authMode = TargetAuthMode::ManualRtmp;
+	vertical.authAccountName.clear();
+	vertical.oauthClientId.clear();
+	vertical.oauthClientSecret.clear();
+	vertical.oauthClientSecretRef.clear();
+	vertical.oauthRefreshToken.clear();
+	vertical.oauthRefreshTokenRef.clear();
+	vertical.youtubeDualOutput = false;
+	vertical.serverUrl = target.youtubeVerticalServer;
+	vertical.streamKey = target.youtubeVerticalKey;
+	vertical.authCredentialRef = target.youtubeVerticalKeyRef;
+	vertical.youtubeVerticalServer.clear();
+	vertical.youtubeVerticalKey.clear();
+	vertical.youtubeVerticalKeyRef.clear();
+	vertical.state = TargetState::Stopped;
+	vertical.lastError.clear();
+
+	return vertical;
+}
+
 bool OutputManager::startTarget(const QString &id)
+{
+	OutputTarget *target = findTarget(id);
+	if (!target || !target->youtubeDualOutput)
+		return startSingleTarget(id);
+
+	if (runtimeTransportIsRunning(runtimeStatusForTarget(id)))
+		return true;
+	const QString previousId = youtubeVerticalOutputId(id);
+	if (sessionForTarget(id) || sessionForTarget(previousId))
+		return false;
+	runtimeStatuses_.remove(previousId);
+	youtubeVerticalOutputs_.remove(id);
+
+	if (!hydrateTargetSecrets(*target) || !validateTarget(*target))
+		return false;
+
+	OutputTarget vertical = selectedYouTubeVerticalRoute(*target);
+	vertical.id = newTargetId();
+	vertical.name += QStringLiteral(" (9:16)");
+
+	if (!hydrateTargetSecrets(vertical) || !validateTarget(vertical) ||
+	    vertical.streamKey.trimmed() == target->streamKey.trimmed()) {
+		runtimeStatuses_.remove(vertical.id);
+		return setTargetError(*target, QStringLiteral("Could not load two different YouTube stream keys."));
+	}
+
+	const QString verticalId = vertical.id;
+	youtubeVerticalOutputs_.insert(id, std::move(vertical));
+	if (!startSingleTarget(id))
+		return false;
+	if (!startSingleTarget(verticalId)) {
+		stopSingleTarget(id);
+		return false;
+	}
+	return true;
+}
+
+bool OutputManager::startSingleTarget(const QString &id)
 {
 	OutputTarget *target = findTarget(id);
 	if (!target)
 		return false;
-	const TargetRuntimeStatus runtime = runtimeStatusForTarget(id);
+	const TargetRuntimeStatus runtime = singleRuntimeStatus(id);
 	if (runtimeTransportIsRunning(runtime) || target->state == TargetState::Live || target->state == TargetState::Starting)
 		return true;
 	if (shouldBlockIndependentTwitchStart(*target, twitchDualFormatActive(twitchDualFormatState()), false)) {
@@ -1371,7 +1466,7 @@ bool OutputManager::startTarget(const QString &id)
 	if (runtime.transport == TransportState::Stopping || sessionForTarget(id)) {
 		target->state = TargetState::Stopping;
 		target->lastError = QStringLiteral("Output is still stopping. Try again in a moment.");
-		setRuntimeTransport(id, runtimeStatusForTarget(id).sessionSerial, TransportState::Stopping, target->lastError);
+		setRuntimeTransport(id, runtime.sessionSerial, TransportState::Stopping, target->lastError);
 		logWarning(QString("%1: %2").arg(target->name, target->lastError));
 		if (!runtimeTargetIds_.contains(id))
 			emit targetsChanged();
@@ -1386,6 +1481,18 @@ bool OutputManager::startTarget(const QString &id)
 	if (!runtimeTargetIds_.contains(id))
 		emit targetsChanged();
 
+	const bool savedVertical = usesSavedYouTubeVerticalOutput(*target);
+	if (savedVertical || usesSavedYouTubeHorizontalOutput(*target)) {
+		if (!validateTarget(*target))
+			return false;
+		OutputTarget output = savedVertical ? selectedYouTubeVerticalRoute(*target) : *target;
+		output.authMode = TargetAuthMode::ManualRtmp;
+		if (!hydrateTargetSecrets(output) || !startIndependentTarget(output))
+			return setTargetError(*target, output.lastError);
+		emit targetsChanged();
+		return true;
+	}
+
 	if (!hydrateTargetSecrets(*target)) {
 		if (!runtimeTargetIds_.contains(id))
 			emit targetsChanged();
@@ -1397,7 +1504,7 @@ bool OutputManager::startTarget(const QString &id)
 		return false;
 	}
 
-	const bool ok = isYouTubeTarget(*target) && target->authMode == TargetAuthMode::YouTubeOAuth
+	const bool ok = isYouTubeTarget(*target) && target->authMode == TargetAuthMode::YouTubeOAuth && !target->youtubeDualOutput
 				? beginYouTubeStartPreflight(*target)
 				: startIndependentTarget(*target);
 
@@ -1409,20 +1516,31 @@ bool OutputManager::startTarget(const QString &id)
 uint32_t OutputManager::delayedStopSecondsForTarget(const QString &id) const
 {
 	const Session *session = sessionForTarget(id);
-	return session && session->output && session->pendingRelease && obs_output_active(session->output)
-		       ? obs_output_get_active_delay(session->output)
-		       : 0;
+	const auto delay = [](const Session *s) -> uint32_t {
+		return s && s->output && s->pendingRelease && obs_output_active(s->output)
+			       ? obs_output_get_active_delay(s->output)
+			       : 0;
+	};
+	return qMax(delay(session), delay(sessionForTarget(youtubeVerticalOutputId(id))));
 }
 
 void OutputManager::stopTarget(const QString &id)
 {
+	const QString verticalId = youtubeVerticalOutputId(id);
+	if (!verticalId.isEmpty())
+		stopSingleTarget(verticalId);
+	stopSingleTarget(id);
+}
+
+void OutputManager::stopSingleTarget(const QString &id)
+{
 	if (OutputTarget *target = findTarget(id)) {
-		const TargetRuntimeStatus runtime = runtimeStatusForTarget(id);
+		const TargetRuntimeStatus runtime = singleRuntimeStatus(id);
 		if (runtime.transport == TransportState::Idle && !sessionForTarget(id) && target->state == TargetState::Stopped) {
 			return;
 		}
 		target->state = TargetState::Stopping;
-		setRuntimeTransport(id, runtimeStatusForTarget(id).sessionSerial, TransportState::Stopping, QStringLiteral("Stopping"));
+		setRuntimeTransport(id, runtime.sessionSerial, TransportState::Stopping, QStringLiteral("Stopping"));
 		if (!runtimeTargetIds_.contains(id))
 			emit targetsChanged();
 		releaseSession(id, true);
@@ -1842,6 +1960,15 @@ OutputStats OutputManager::statsForTarget(const QString &id) const
 
 TargetRuntimeStatus OutputManager::runtimeStatusForTarget(const QString &id) const
 {
+	const TargetRuntimeStatus primary = singleRuntimeStatus(id);
+	const QString verticalId = youtubeVerticalOutputId(id);
+	if (verticalId.isEmpty())
+		return primary;
+	return combinedYouTubeTransport(primary, singleRuntimeStatus(verticalId));
+}
+
+TargetRuntimeStatus OutputManager::singleRuntimeStatus(const QString &id) const
+{
 	TargetRuntimeStatus status = runtimeStatuses_.value(id);
 	if (status.targetId.isEmpty())
 		status.targetId = id;
@@ -2007,6 +2134,7 @@ bool OutputManager::save()
 		if (!target)
 			continue;
 		target->authCredentialRef = saved.authCredentialRef;
+		target->youtubeVerticalKeyRef = saved.youtubeVerticalKeyRef;
 		target->oauthClientSecretRef = saved.oauthClientSecretRef;
 		target->oauthRefreshTokenRef = saved.oauthRefreshTokenRef;
 	}
@@ -2201,6 +2329,9 @@ OutputTarget *OutputManager::findTarget(const QString &id)
 		if (target.id == id)
 			return &target;
 	}
+	for (auto &target : youtubeVerticalOutputs_)
+		if (target.id == id)
+			return &target;
 	return nullptr;
 }
 
@@ -2210,6 +2341,9 @@ const OutputTarget *OutputManager::findTarget(const QString &id) const
 		if (target.id == id)
 			return &target;
 	}
+	for (const auto &target : youtubeVerticalOutputs_)
+		if (target.id == id)
+			return &target;
 	return nullptr;
 }
 
@@ -2227,7 +2361,7 @@ bool OutputManager::hydrateTargetSecrets(OutputTarget &target)
 	QString error;
 	const bool resolvesYouTubeStreamKeyAtStart =
 		isYouTubeTarget(target) && target.authMode == TargetAuthMode::YouTubeOAuth;
-	if (!resolvesYouTubeStreamKeyAtStart && target.streamKey.trimmed().isEmpty() &&
+	if ((!resolvesYouTubeStreamKeyAtStart || target.youtubeDualOutput) && target.streamKey.trimmed().isEmpty() &&
 	    !target.authCredentialRef.trimmed().isEmpty()) {
 		if (!SecretStore::isOwnedCredentialRef(target.authCredentialRef))
 			return setTargetError(target, QStringLiteral("Saved stream key reference is outside the DSK credential namespace."));
@@ -2236,7 +2370,7 @@ bool OutputManager::hydrateTargetSecrets(OutputTarget &target)
 			return setTargetError(target, QString("Failed to read saved stream key: %1").arg(error));
 		target.streamKey = secret;
 	}
-	if (target.authMode == TargetAuthMode::YouTubeOAuth && target.oauthClientSecret.trimmed().isEmpty() &&
+	if (target.authMode == TargetAuthMode::YouTubeOAuth && !target.youtubeDualOutput && target.oauthClientSecret.trimmed().isEmpty() &&
 	    !target.oauthClientSecretRef.trimmed().isEmpty()) {
 		if (!SecretStore::isOwnedCredentialRef(target.oauthClientSecretRef))
 			return setTargetError(target, QStringLiteral("Saved OAuth client secret reference is outside the DSK credential namespace."));
@@ -2245,7 +2379,7 @@ bool OutputManager::hydrateTargetSecrets(OutputTarget &target)
 			return setTargetError(target, QString("Failed to read saved OAuth client secret: %1").arg(error));
 		target.oauthClientSecret = secret;
 	}
-	if (target.authMode == TargetAuthMode::YouTubeOAuth && target.oauthRefreshToken.trimmed().isEmpty() &&
+	if (target.authMode == TargetAuthMode::YouTubeOAuth && !target.youtubeDualOutput && target.oauthRefreshToken.trimmed().isEmpty() &&
 	    !target.oauthRefreshTokenRef.trimmed().isEmpty()) {
 		if (!SecretStore::isOwnedCredentialRef(target.oauthRefreshTokenRef))
 			return setTargetError(target, QStringLiteral("Saved OAuth refresh token reference is outside the DSK credential namespace."));
@@ -2436,8 +2570,18 @@ bool OutputManager::startIndependentTarget(OutputTarget &target, Session *existi
 void OutputManager::maybeStartYouTubeBroadcast(const QString &targetId, quint64 sessionSerial, int attempt)
 {
 	OutputTarget *target = findTarget(targetId);
-	if (!target || !canContinuePlatformStart(*target, runtimeStatusForTarget(targetId)) ||
-	    !sessionMatches(targetId, sessionSerial))
+	if (!target || !sessionMatches(targetId, sessionSerial))
+		return;
+	const bool savedVertical = usesSavedYouTubeVerticalOutput(*target);
+	const bool savedHorizontal = usesSavedYouTubeHorizontalOutput(*target);
+	if (target->youtubeDualOutput || savedVertical || savedHorizontal || !youtubeDualParentId(targetId).isEmpty()) {
+		setRuntimePlatform(targetId, sessionSerial, PlatformLiveState::NeedsManualStart,
+				   savedVertical || savedHorizontal
+					   ? QStringLiteral("Check the preview and start in YouTube Studio.")
+					   : QStringLiteral("Check both previews and start in YouTube Studio."));
+		return;
+	}
+	if (!canContinuePlatformStart(*target, singleRuntimeStatus(targetId)))
 		return;
 	if (target->platformId.compare(QStringLiteral("youtube"), Qt::CaseInsensitive) != 0)
 		return;
@@ -4092,7 +4236,7 @@ void OutputManager::handleOutputSignal(obs_output_t *output, quint64 expectedSer
 		target->state = TargetState::Live;
 		matched->youtubeSignalActiveAtMs = QDateTime::currentMSecsSinceEpoch();
 		setRuntimeTransport(target->id, serial, TransportState::Connected, QStringLiteral("RTMP sending"));
-		const PlatformLiveState platform = runtimeStatusForTarget(target->id).platform;
+		const PlatformLiveState platform = singleRuntimeStatus(target->id).platform;
 		if (isYouTubeTarget(*target) &&
 		    (platform == PlatformLiveState::Unknown || platform == PlatformLiveState::RtmpSignalOnly))
 			setRuntimePlatform(target->id, serial, PlatformLiveState::RtmpSignalOnly,
@@ -4102,7 +4246,7 @@ void OutputManager::handleOutputSignal(obs_output_t *output, quint64 expectedSer
 	} else if (signalName == QStringLiteral("activate")) {
 		target->state = TargetState::Live;
 		setRuntimeTransport(target->id, serial, TransportState::Active, QStringLiteral("RTMP sending"));
-		const PlatformLiveState platform = runtimeStatusForTarget(target->id).platform;
+		const PlatformLiveState platform = singleRuntimeStatus(target->id).platform;
 		if (isYouTubeTarget(*target) &&
 		    (platform == PlatformLiveState::Unknown || platform == PlatformLiveState::RtmpSignalOnly))
 			setRuntimePlatform(target->id, serial, PlatformLiveState::RtmpSignalOnly,
@@ -4160,7 +4304,7 @@ void OutputManager::handleOutputStopped(obs_output_t *output, quint64 expectedSe
 
 	OutputTarget *target = findTarget(targetId);
 	if (target) {
-		const quint64 serial = stoppedSession ? stoppedSession->serial : runtimeStatusForTarget(targetId).sessionSerial;
+		const quint64 serial = stoppedSession ? stoppedSession->serial : singleRuntimeStatus(targetId).sessionSerial;
 		if (code == OBS_OUTPUT_SUCCESS) {
 			target->state = TargetState::Stopped;
 			target->lastError.clear();
@@ -4279,6 +4423,9 @@ void OutputManager::releaseSession(Session *session, bool requestStop)
 	sessions_.removeAt(i);
 	releaseTargetSceneCanvas(targetId);
 
+	const QString parentId = youtubeDualParentId(targetId);
+	if (!parentId.isEmpty() && finalizePendingRemoval(parentId))
+		return;
 	if (OutputTarget *target = findTarget(targetId)) {
 		if (finalizePendingRemoval(targetId))
 			return;

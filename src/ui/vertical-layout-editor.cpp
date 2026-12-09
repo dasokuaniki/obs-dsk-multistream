@@ -187,6 +187,17 @@ QSizeF sourceVideoSize(const QString &sourceName)
 	return size;
 }
 
+bool canFillPortraitScene(const VerticalLayout &layout, const VerticalLayoutItem &item)
+{
+	if (layout.width >= layout.height || item.crop != QRectF())
+		return false;
+	obs_source_t *source = obs_get_source_by_name(item.sourceName.toUtf8().constData());
+	const bool canFill = portraitSceneFillCrop(source).has_value();
+	if (source)
+		obs_source_release(source);
+	return canFill;
+}
+
 void drawSolidRect(float x, float y, float width, float height, const QColor &color)
 {
 	if (width <= 0.0f || height <= 0.0f)
@@ -2032,7 +2043,7 @@ void VerticalLayoutEditor::fillSelectedItemToCanvas()
 	QSizeF sourceSize = sourceVideoSize(layout.items[index].sourceName);
 	sourceSize = croppedSourceSize(layout.items[index], sourceSize);
 	QRectF rect(0, 0, layout.width, layout.height);
-	if (sourceSize.width() > 0.0 && sourceSize.height() > 0.0) {
+	if (!canFillPortraitScene(layout, layout.items[index]) && sourceSize.width() > 0.0 && sourceSize.height() > 0.0) {
 		const double scale = std::max(layout.width / sourceSize.width(), layout.height / sourceSize.height());
 		const QSizeF size(sourceSize.width() * scale, sourceSize.height() * scale);
 		rect = QRectF((layout.width - size.width()) / 2.0,
@@ -2058,8 +2069,13 @@ void VerticalLayoutEditor::addItem()
 	VerticalLayoutItem item;
 	item.id = newTargetId();
 	item.sourceName = sourceName;
-	item.fitMode = FitMode::Fit;
-	item.rect = centeredAspectFitRect(sourceVideoSize(sourceName), QSizeF(layout.width, layout.height));
+	if (canFillPortraitScene(layout, item)) {
+		item.fitMode = FitMode::Fill;
+		item.rect = QRectF(0, 0, layout.width, layout.height);
+	} else {
+		item.fitMode = FitMode::Fit;
+		item.rect = centeredAspectFitRect(sourceVideoSize(sourceName), QSizeF(layout.width, layout.height));
+	}
 	layout.items.push_back(item);
 	manager_->layouts(outputGroup_).setVerticalLayout(layout);
 	manager_->saveVerticalLayout(outputGroup_);

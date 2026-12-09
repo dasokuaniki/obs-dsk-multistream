@@ -138,6 +138,11 @@ private:
 	void releaseSharedEncoders(const QString &key);
 	bool validateTarget(OutputTarget &target);
 	bool hydrateTargetSecrets(OutputTarget &target);
+	bool startSingleTarget(const QString &id);
+	void stopSingleTarget(const QString &id);
+	QString youtubeVerticalOutputId(const QString &id) const;
+	QString youtubeDualParentId(const QString &childId) const;
+	TargetRuntimeStatus singleRuntimeStatus(const QString &id) const;
 	bool beginYouTubeStartPreflight(OutputTarget &target);
 	bool startIndependentTarget(OutputTarget &target, Session *existingSession = nullptr);
 	bool setTargetError(OutputTarget &target, const QString &message);
@@ -282,6 +287,7 @@ private:
 	QHash<QString, SharedEncoderSet *> sharedEncoders_;
 	HttpClient *http_ = nullptr;
 	QSet<QString> runtimeTargetIds_;
+	QHash<QString, OutputTarget> youtubeVerticalOutputs_;
 	QSet<QString> pendingPersistentRemovalIds_;
 	QSet<QString> pendingRuntimeRemovalIds_;
 	bool shuttingDown_ = false;

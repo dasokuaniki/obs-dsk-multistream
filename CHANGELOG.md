@@ -2,6 +2,12 @@
 
 All notable user-facing changes are documented in this file.
 
+## [0.5.4] - Public beta - 2026-12-10
+
+- Use one YouTube login destination for horizontal only, vertical only, or both. Dual output sends separate OBS scenes to two keys assigned to the same event in YouTube Studio.
+- Automatically crop inherited landscape padding when fitting a portrait composition from a separate OBS scene into the vertical canvas. The original scene keeps its OBS dimensions.
+- Keep paired YouTube destinations in preview until the broadcaster starts the event in YouTube Studio.
+
 ## [0.5.3] - Public beta - 2026-12-06
 
 - Keep the DSK Streaming controls, including START ALL, visible when maximizing OBS with the horizontal and vertical docks stacked.

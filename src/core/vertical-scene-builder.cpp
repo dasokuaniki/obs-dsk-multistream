@@ -1,8 +1,12 @@
 #include "core/vertical-scene-builder.hpp"
+#include "core/vertical-layout-geometry.hpp"
 
+#include <graphics/matrix4.h>
 #include <graphics/vec2.h>
+#include <graphics/vec3.h>
 #include <obs.h>
 
+#include <QPolygonF>
 #include <QSet>
 #include <QVector>
 
@@ -11,7 +15,38 @@
 namespace dsk {
 namespace {
 
-void applyItemTransform(obs_sceneitem_t *item, const VerticalLayoutItem &layoutItem)
+bool collectVideoBounds(obs_scene_t *, obs_sceneitem_t *item, void *data)
+{
+	obs_source_t *source = obs_sceneitem_get_source(item);
+	if (!obs_sceneitem_visible(item) || !(obs_source_get_output_flags(source) & OBS_SOURCE_VIDEO))
+		return true;
+
+	matrix4 transform{};
+	obs_sceneitem_get_box_transform(item, &transform);
+	QPolygonF corners;
+	for (const QPointF &corner : {QPointF(0, 0), QPointF(1, 0), QPointF(0, 1), QPointF(1, 1)}) {
+		vec3 point;
+		vec3_set(&point, float(corner.x()), float(corner.y()), 0.0f);
+		vec3_transform(&point, &point, &transform);
+		corners.append(QPointF(point.x, point.y));
+	}
+	const QRectF bounds = corners.boundingRect();
+	if (bounds.isValid()) {
+		auto &content = *static_cast<QRectF *>(data);
+		content = content.united(bounds);
+	}
+	return true;
+}
+
+QRectF effectiveCrop(obs_source_t *source, const VerticalLayout &layout, const VerticalLayoutItem &item)
+{
+	if (layout.width < layout.height && item.fitMode == FitMode::Fill && item.rect.width() < item.rect.height() &&
+	    item.crop == QRectF())
+		return portraitSceneFillCrop(source).value_or(item.crop);
+	return item.crop;
+}
+
+void applyItemTransform(obs_sceneitem_t *item, const VerticalLayoutItem &layoutItem, const QRectF &cropRect)
 {
 	vec2 pos;
 	pos.x = float(layoutItem.rect.x());
@@ -35,24 +70,24 @@ void applyItemTransform(obs_sceneitem_t *item, const VerticalLayoutItem &layoutI
 	obs_sceneitem_set_scale(item, &scale);
 
 	obs_sceneitem_crop crop;
-	crop.left = int(layoutItem.crop.x());
-	crop.top = int(layoutItem.crop.y());
-	crop.right = int(layoutItem.crop.width());
-	crop.bottom = int(layoutItem.crop.height());
+	crop.left = int(cropRect.x());
+	crop.top = int(cropRect.y());
+	crop.right = int(cropRect.width());
+	crop.bottom = int(cropRect.height());
 	obs_sceneitem_set_crop(item, &crop);
 }
 
 struct TransformUpdateData {
 	const VerticalLayout *layout = nullptr;
 	const QHash<QString, obs_sceneitem_t *> *itemsById = nullptr;
-	const QSet<QString> *expectedIds = nullptr;
+	const QHash<QString, QRectF> *cropsById = nullptr;
 	bool valid = false;
 };
 
 void updateTransformsAtomically(void *param, obs_scene_t *scene)
 {
 	auto *data = static_cast<TransformUpdateData *>(param);
-	if (!data || !data->layout || !data->itemsById || !data->expectedIds)
+	if (!data || !data->layout || !data->itemsById || !data->cropsById)
 		return;
 
 	QSet<obs_sceneitem_t *> liveItems;
@@ -64,24 +99,41 @@ void updateTransformsAtomically(void *param, obs_scene_t *scene)
 		},
 		&liveItems);
 
-	for (const QString &id : *data->expectedIds) {
-		obs_sceneitem_t *item = data->itemsById->value(id, nullptr);
+	for (auto crop = data->cropsById->cbegin(); crop != data->cropsById->cend(); ++crop) {
+		obs_sceneitem_t *item = data->itemsById->value(crop.key(), nullptr);
 		if (!item || !liveItems.contains(item))
 			return;
 	}
 
-	if (data->expectedIds->size() != data->itemsById->size() || liveItems.size() != data->expectedIds->size())
+	if (data->cropsById->size() != data->itemsById->size() || liveItems.size() != data->cropsById->size())
 		return;
 
 	for (const auto &layoutItem : data->layout->items) {
 		obs_sceneitem_t *item = data->itemsById->value(layoutItem.id, nullptr);
 		if (item)
-			applyItemTransform(item, layoutItem);
+			applyItemTransform(item, layoutItem, data->cropsById->value(layoutItem.id));
 	}
 	data->valid = true;
 }
 
 } // namespace
+
+std::optional<QRectF> portraitSceneFillCrop(obs_source_t *source)
+{
+	if (!source || obs_source_filter_count(source) != 0)
+		return std::nullopt;
+	obs_scene_t *scene = obs_scene_from_source(source);
+	if (!scene)
+		return std::nullopt;
+	const QSizeF sourceSize(obs_source_get_width(source), obs_source_get_height(source));
+	if (sourceSize.width() <= sourceSize.height())
+		return std::nullopt;
+
+	// The original scene keeps its OBS canvas. Crop the padding on the nested item only.
+	QRectF content;
+	obs_scene_enum_items(scene, collectVideoBounds, &content);
+	return portraitScenePaddingCrop(sourceSize, content);
+}
 
 VerticalSceneBuilder::VerticalSceneBuilder(QString sceneName)
 	: sceneName_(sceneName.trimmed().isEmpty() ? QStringLiteral("DSK Vertical Program") : std::move(sceneName))
@@ -151,7 +203,7 @@ obs_source_t *VerticalSceneBuilder::rebuild(const VerticalLayout &layout, obs_ca
 			continue;
 		}
 
-		applyItemTransform(item, layoutItem);
+		applyItemTransform(item, layoutItem, effectiveCrop(source, layout, layoutItem));
 		obs_sceneitem_addref(item);
 		if (obs_sceneitem_t *previous = sceneItems_.take(layoutItem.id))
 			obs_sceneitem_release(previous);
@@ -167,18 +219,18 @@ bool VerticalSceneBuilder::updateItemTransforms(const VerticalLayout &layout)
 	if (!scene_)
 		return false;
 
-	QSet<QString> expectedIds;
+	QHash<QString, QRectF> cropsById;
 	for (const auto &layoutItem : layout.items) {
 		if (!layoutItem.visible || layoutItem.sourceName.isEmpty())
 			continue;
 		obs_source_t *source = obs_get_source_by_name(layoutItem.sourceName.toUtf8().constData());
 		if (!source)
 			continue;
+		cropsById.insert(layoutItem.id, effectiveCrop(source, layout, layoutItem));
 		obs_source_release(source);
-		expectedIds.insert(layoutItem.id);
 	}
 
-	TransformUpdateData data{&layout, &sceneItems_, &expectedIds, false};
+	TransformUpdateData data{&layout, &sceneItems_, &cropsById, false};
 	obs_scene_atomic_update(scene_, updateTransformsAtomically, &data);
 	return data.valid;
 }

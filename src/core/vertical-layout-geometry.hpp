@@ -8,8 +8,25 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 
 namespace dsk {
+
+inline std::optional<QRectF> portraitScenePaddingCrop(const QSizeF &sceneSize, const QRectF &content)
+{
+	if (sceneSize.width() <= sceneSize.height() || sceneSize.height() <= 0 ||
+	    !content.isValid() || content.width() >= content.height())
+		return std::nullopt;
+
+	const QRectF visible = content.intersected(QRectF(QPointF(0, 0), sceneSize));
+	const double left = std::ceil(visible.left());
+	const double top = std::ceil(visible.top());
+	const double right = std::floor(visible.right());
+	const double bottom = std::floor(visible.bottom());
+	if (right - left < 2 || bottom - top < 2)
+		return std::nullopt;
+	return QRectF(left, top, sceneSize.width() - right, sceneSize.height() - bottom);
+}
 
 enum class VerticalLayoutChange {
 	None,

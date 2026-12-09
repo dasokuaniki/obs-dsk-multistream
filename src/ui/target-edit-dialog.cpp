@@ -298,6 +298,13 @@ TargetEditDialog::TargetEditDialog(const PlatformPresetRegistry &platforms, QWid
 	youtubeStream_->setToolTip(text(
 		"TargetEdit.YouTubeStreamTooltip",
 		"YouTube returns reusable saved RTMP streams here. Single-use streams can still be entered in the Stream key field."));
+	youtubeVerticalStream_ = new QComboBox(this);
+	youtubeVerticalStream_->setObjectName(QStringLiteral("dskYouTubeVerticalStream"));
+	youtubeDualHint_ = new QLabel(text("TargetEdit.YouTubeDualHint",
+		"Set the vertical preview to Encoder in YouTube Studio and assign these two keys to the same event. "
+		"Start here to send both feeds; start the broadcast in YouTube Studio after checking both previews."), this);
+	youtubeDualHint_->setWordWrap(true);
+	youtubeDualHint_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
 	authStatus_ = new QLabel(this);
 	authStatus_->setObjectName(QStringLiteral("dskTargetAuthStatus"));
 	authStatus_->setWordWrap(true);
@@ -367,6 +374,7 @@ TargetEditDialog::TargetEditDialog(const PlatformPresetRegistry &platforms, QWid
 	keyRow->addWidget(showStreamKey_);
 
 	encoderGroup_ = new QComboBox(this);
+	encoderGroup_->setObjectName(QStringLiteral("dskOutputDirection"));
 	encoderGroup_->addItem(text("TargetEdit.OutputMain", "OBS Main"),
 			      encoderGroupToString(EncoderGroup::DskHorizontal));
 	encoderGroup_->addItem(text("TargetEdit.OutputHorizontalCanvas", "DSK Horizontal (16:9)"),
@@ -463,6 +471,14 @@ TargetEditDialog::TargetEditDialog(const PlatformPresetRegistry &platforms, QWid
 			youtubeBroadcastMode_, youtubeBroadcastModeToString(YouTubeBroadcastMode::Normal));
 	});
 	connect(youtubeStream_, &QComboBox::currentIndexChanged, this, &TargetEditDialog::applySelectedYouTubeStream);
+	connect(youtubeVerticalStream_, &QComboBox::currentIndexChanged, this, [this](int index) {
+		const int streamIndex = index > 0 ? youtubeVerticalStream_->itemData(index).toInt() : -1;
+		if (streamIndex < 0 || streamIndex >= youtubeStreams_.size())
+			return;
+		const auto &stream = youtubeStreams_.at(streamIndex);
+		youtubeVerticalServer_ = stream.serverUrl;
+		youtubeVerticalKey_ = stream.streamKey;
+	});
 	connect(useCustomOAuthApp_, &QCheckBox::toggled, this, &TargetEditDialog::updatePlatformHint);
 	connect(useCustomOAuthApp_, &QCheckBox::toggled, this, [this](bool checked) {
 		if (checked && advancedSettingsToggle_)
@@ -501,6 +517,7 @@ TargetEditDialog::TargetEditDialog(const PlatformPresetRegistry &platforms, QWid
 	});
 	connect(encoderGroup_, &QComboBox::currentIndexChanged, this, [this]() {
 		encoderGroupValue_ = comboDataOr(encoderGroup_, encoderGroupToString(EncoderGroup::DskHorizontal));
+		updatePlatformHint();
 	});
 	connect(videoEncoder_, &QComboBox::currentIndexChanged, this, [this]() {
 		videoEncoderId_ = comboDataOr(videoEncoder_, QString());
@@ -536,6 +553,9 @@ TargetEditDialog::TargetEditDialog(const PlatformPresetRegistry &platforms, QWid
 	youtubeBroadcastModeLabel_ = basicForm->labelForField(youtubeBroadcastMode_);
 	basicForm->addRow(text("TargetEdit.YouTubeStream", "YouTube stream"), youtubeStream_);
 	youtubeStreamLabel_ = basicForm->labelForField(youtubeStream_);
+	basicForm->addRow(text("TargetEdit.YouTubeVerticalStream", "Vertical YouTube stream"), youtubeVerticalStream_);
+	youtubeVerticalStreamLabel_ = basicForm->labelForField(youtubeVerticalStream_);
+	basicForm->addRow(youtubeDualHint_);
 	basicForm->addRow(authStatus_);
 	basicForm->addRow(youtubeLegalLinks_);
 	basicForm->addRow(platformHint_);
@@ -622,6 +642,9 @@ TargetEditDialog::TargetEditDialog(const PlatformPresetRegistry &platforms, QWid
 void TargetEditDialog::setTarget(const OutputTarget &target)
 {
 	loading_ = true;
+	youtubeVerticalServer_ = target.youtubeVerticalServer;
+	youtubeVerticalKey_ = target.youtubeVerticalKey;
+	youtubeVerticalKeyRef_ = target.youtubeVerticalKeyRef;
 	resetYouTubeStreamOptions();
 	targetId_ = target.id;
 	authAccountName_ = target.authAccountName;
@@ -708,7 +731,9 @@ void TargetEditDialog::setTarget(const OutputTarget &target)
 	youtubeBroadcastModeValue_ = comboDataOr(
 		youtubeBroadcastMode_, youtubeBroadcastModeToString(YouTubeBroadcastMode::Normal));
 
-	const int encoderIndex = encoderGroup_->findData(encoderGroupToString(target.encoderGroup));
+	updatePlatformHint();
+	const int encoderIndex = encoderGroup_->findData(target.youtubeDualOutput ? QStringLiteral("youtube-dual")
+										   : encoderGroupToString(target.encoderGroup));
 	encoderGroup_->setCurrentIndex(encoderIndex >= 0 ? encoderIndex : 0);
 	encoderGroupValue_ = comboDataOr(encoderGroup_, encoderGroupToString(EncoderGroup::DskHorizontal));
 	updatePlatformHint();
@@ -718,6 +743,9 @@ void TargetEditDialog::setTarget(const OutputTarget &target)
 void TargetEditDialog::setNewTargetDefaults(const QString &targetId)
 {
 	loading_ = true;
+	youtubeVerticalServer_.clear();
+	youtubeVerticalKey_.clear();
+	youtubeVerticalKeyRef_.clear();
 	resetYouTubeStreamOptions();
 	targetId_ = targetId;
 	authAccountName_.clear();
@@ -862,7 +890,20 @@ void TargetEditDialog::fillTarget(OutputTarget &copy) const
 		copy.oauthRefreshToken.clear();
 		copy.oauthRefreshTokenRef.clear();
 	}
-	copy.encoderGroup = encoderGroupFromString(encoderGroupText.isEmpty() ? encoderGroupToString(EncoderGroup::DskHorizontal) : encoderGroupText);
+	copy.youtubeDualOutput = copy.authMode == TargetAuthMode::YouTubeOAuth &&
+				 encoderGroupText == QStringLiteral("youtube-dual");
+	if (copy.youtubeDualOutput) {
+		copy.encoderGroup = EncoderGroup::DskHorizontalCanvas;
+		copy.youtubeBroadcastMode = YouTubeBroadcastMode::Normal;
+	} else {
+		copy.encoderGroup = encoderGroupFromString(encoderGroupText);
+	}
+	const bool keepVertical = copy.authMode == TargetAuthMode::YouTubeOAuth;
+	copy.youtubeVerticalServer = keepVertical ? youtubeVerticalServer_ : QString();
+	copy.youtubeVerticalKey = keepVertical ? youtubeVerticalKey_ : QString();
+	copy.youtubeVerticalKeyRef = keepVertical ? youtubeVerticalKeyRef_ : QString();
+	if (usesSavedYouTubeVerticalOutput(copy) || usesSavedYouTubeHorizontalOutput(copy))
+		copy.youtubeBroadcastMode = YouTubeBroadcastMode::Normal;
 	copy.sceneMode = targetSceneModeFromString(sceneModeText);
 	copy.sceneName = sceneNameText;
 	copy.sceneUuid = detachedString(sceneUuidValue_);
@@ -993,14 +1034,45 @@ void TargetEditDialog::updatePlatformHint()
 	const TargetAuthMode authMode = targetAuthModeFromString(authMode_ ? authMode_->currentData().toString() : QString());
 	const bool showYouTubeBroadcastMode = preset.id == QStringLiteral("youtube") &&
 					  authMode == TargetAuthMode::YouTubeOAuth;
+	const QString dualMode = QStringLiteral("youtube-dual");
+	const int dualIndex = encoderGroup_->findData(dualMode);
+	if (showYouTubeBroadcastMode && dualIndex < 0) {
+		encoderGroup_->addItem(text("TargetEdit.YouTubeDualOutput", "Horizontal + vertical (separate scenes)"), dualMode);
+	} else if (!showYouTubeBroadcastMode && dualIndex >= 0) {
+		const QSignalBlocker blocker(encoderGroup_);
+		if (encoderGroup_->currentIndex() == dualIndex)
+			encoderGroup_->setCurrentIndex(encoderGroup_->findData(encoderGroupToString(EncoderGroup::DskHorizontalCanvas)));
+		encoderGroup_->removeItem(dualIndex);
+	}
+	const bool dual = showYouTubeBroadcastMode && encoderGroup_->currentData().toString() == dualMode;
+	const int horizontal = encoderGroup_->findData(encoderGroupToString(EncoderGroup::DskHorizontalCanvas));
+	const int vertical = encoderGroup_->findData(encoderGroupToString(EncoderGroup::DskVertical));
+	encoderGroup_->setItemText(horizontal, showYouTubeBroadcastMode
+		? text("TargetEdit.YouTubeHorizontalOnly", "Horizontal only (DSK Horizontal)")
+		: text("TargetEdit.OutputHorizontalCanvas", "DSK Horizontal (16:9)"));
+	encoderGroup_->setItemText(vertical, showYouTubeBroadcastMode
+		? text("TargetEdit.YouTubeVerticalOnly", "Vertical only (DSK Vertical)")
+		: text("TargetEdit.OutputVertical", "Vertical (9:16)"));
+	const bool hasSavedVertical = !youtubeVerticalKey_.isEmpty() || !youtubeVerticalKeyRef_.isEmpty();
+	const bool pairedVertical = showYouTubeBroadcastMode && encoderGroup_->currentIndex() == vertical && hasSavedVertical;
+	const bool pairedHorizontal = showYouTubeBroadcastMode && encoderGroup_->currentIndex() == horizontal && hasSavedVertical;
+	youtubeVerticalStream_->setVisible(dual || pairedVertical);
+	youtubeVerticalStreamLabel_->setVisible(dual || pairedVertical);
+	youtubeVerticalStream_->setToolTip(pairedVertical
+		? text("TargetEdit.YouTubeSavedVerticalOnlyHint", "Vertical only uses the saved vertical stream. Start the broadcast in YouTube Studio.")
+		: QString());
+	youtubeDualHint_->setVisible(dual);
+	if (auto *label = qobject_cast<QLabel *>(youtubeStreamLabel_))
+		label->setText(dual ? text("TargetEdit.YouTubeHorizontalStream", "Horizontal YouTube stream")
+				    : text("TargetEdit.YouTubeStream", "YouTube stream"));
 	if (youtubeBroadcastMode_)
-		youtubeBroadcastMode_->setVisible(showYouTubeBroadcastMode);
+		youtubeBroadcastMode_->setVisible(showYouTubeBroadcastMode && !dual && !pairedVertical && !pairedHorizontal);
 	if (youtubeBroadcastModeLabel_)
-		youtubeBroadcastModeLabel_->setVisible(showYouTubeBroadcastMode);
+		youtubeBroadcastModeLabel_->setVisible(showYouTubeBroadcastMode && !dual && !pairedVertical && !pairedHorizontal);
 	if (youtubeStream_)
-		youtubeStream_->setVisible(showYouTubeBroadcastMode);
+		youtubeStream_->setVisible(showYouTubeBroadcastMode && !pairedVertical);
 	if (youtubeStreamLabel_)
-		youtubeStreamLabel_->setVisible(showYouTubeBroadcastMode);
+		youtubeStreamLabel_->setVisible(showYouTubeBroadcastMode && !pairedVertical);
 	const bool manualServer = preset.defaultServer.trimmed().isEmpty();
 	QString hintText;
 	if (manualServer)
@@ -1020,7 +1092,7 @@ void TargetEditDialog::updatePlatformHint()
 		hintText += QStringLiteral(" ") + localizedNote;
 	platformHint_->setText(hintText);
 	if (presetServerButton_) {
-		presetServerButton_->setEnabled(!manualServer);
+		presetServerButton_->setEnabled(!manualServer && !pairedVertical);
 		presetServerButton_->setToolTip(
 			manualServer
 				? text("TargetEdit.NoPresetTooltip",
@@ -1028,6 +1100,8 @@ void TargetEditDialog::updatePlatformHint()
 				: text("TargetEdit.RestorePresetTooltip",
 				       "Restore the built-in server URL."));
 	}
+	server_->setEnabled(!pairedVertical);
+	streamKey_->setEnabled(!pairedVertical);
 	if (streamKey_) {
 		if (streamKey_->text().trimmed().isEmpty() && !authCredentialRef_.trimmed().isEmpty())
 			streamKey_->setPlaceholderText(text(
@@ -1231,6 +1305,9 @@ void TargetEditDialog::disconnectOAuthAccount()
 	authAccountName_.clear();
 	oauthRefreshToken_.clear();
 	oauthRefreshTokenRef_.clear();
+	youtubeVerticalServer_.clear();
+	youtubeVerticalKey_.clear();
+	youtubeVerticalKeyRef_.clear();
 	oauthConnectedThisEdit_ = false;
 	connectedAuthMode_ = TargetAuthMode::ManualRtmp;
 	if (authMode == TargetAuthMode::YouTubeOAuth)
@@ -1346,6 +1423,13 @@ void TargetEditDialog::handleOAuthFinished(const OAuthConnectionResult &result)
 void TargetEditDialog::resetYouTubeStreamOptions()
 {
 	youtubeStreams_.clear();
+	if (youtubeVerticalStream_) {
+		const QSignalBlocker blocker(youtubeVerticalStream_);
+		youtubeVerticalStream_->clear();
+		youtubeVerticalStream_->addItem(youtubeVerticalKey_.isEmpty() && youtubeVerticalKeyRef_.isEmpty()
+			? text("TargetEdit.YouTubeSelectVertical", "Select the vertical stream")
+			: text("TargetEdit.YouTubeSavedVertical", "Keep saved vertical stream"), -1);
+	}
 	if (!youtubeStream_)
 		return;
 	const QSignalBlocker blocker(youtubeStream_);
@@ -1364,9 +1448,13 @@ void TargetEditDialog::setYouTubeStreamOptions(QVector<YouTubeStreamOption> stre
 	int matchingIndex = -1;
 	{
 		const QSignalBlocker blocker(youtubeStream_);
+		const QSignalBlocker verticalBlocker(youtubeVerticalStream_);
 		for (int i = 0; i < youtubeStreams_.size(); ++i) {
 			const YouTubeStreamOption &stream = youtubeStreams_.at(i);
 			youtubeStream_->addItem(youtubeStreamOptionLabel(stream), i);
+			youtubeVerticalStream_->addItem(youtubeStreamOptionLabel(stream), i);
+			if (!youtubeVerticalKey_.isEmpty() && youtubeVerticalKey_ == stream.streamKey)
+				youtubeVerticalStream_->setCurrentIndex(i + 1);
 			if (!existingKey.isEmpty() && stream.streamKey == existingKey)
 				matchingIndex = i + 1;
 		}

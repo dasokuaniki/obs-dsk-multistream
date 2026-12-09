@@ -207,6 +207,38 @@ void testOutputTargetHelpers()
 	check(validateOutputTargetConfig(savedKey, &error), "saved stream key reference passes validation");
 	check(error.isEmpty(), "saved stream key reference has no validation error");
 
+	OutputTarget dual = youtubeOAuthWithoutSavedKey;
+	dual.encoderGroup = EncoderGroup::DskHorizontalCanvas;
+	dual.youtubeDualOutput = true;
+	dual.oauthRefreshToken = QStringLiteral("test-refresh");
+	dual.serverUrl = QStringLiteral("rtmps://a.rtmps.youtube.com:443/live2");
+	dual.youtubeVerticalServer = dual.serverUrl;
+	dual.streamKey = QStringLiteral("horizontal-fixture");
+	dual.youtubeVerticalKey = QStringLiteral("vertical-fixture");
+	check(validateOutputTargetConfig(dual, &error), "dual YouTube accepts distinct keys from one login");
+	dual.youtubeVerticalKey = dual.streamKey;
+	check(!validateOutputTargetConfig(dual, &error), "dual YouTube rejects matching keys");
+	dual.youtubeVerticalKey = QStringLiteral("vertical-fixture");
+	dual.youtubeVerticalServer = QStringLiteral("rtmps://example.com/live2");
+	check(!validateOutputTargetConfig(dual, &error), "dual YouTube rejects a non-YouTube ingest");
+	dual.youtubeVerticalServer = dual.serverUrl;
+	dual.youtubeBroadcastMode = YouTubeBroadcastMode::ArchiveRotation;
+	check(!validateOutputTargetConfig(dual, &error), "dual YouTube rejects archive rotation");
+
+	TargetRuntimeStatus horizontalStatus;
+	horizontalStatus.transport = TransportState::Active;
+	horizontalStatus.totalFrames = 50;
+	TargetRuntimeStatus verticalStatus;
+	verticalStatus.transport = TransportState::Active;
+	verticalStatus.totalFrames = 60;
+	const auto both = combinedYouTubeTransport(horizontalStatus, verticalStatus);
+	check(both.transport == TransportState::Active && both.totalFrames == 110 &&
+	      both.platform == PlatformLiveState::NeedsManualStart, "dual YouTube combines both sending outputs");
+	verticalStatus.transport = TransportState::Failed;
+	const auto partial = combinedYouTubeTransport(horizontalStatus, verticalStatus);
+	check(runtimeTransportIsRunning(partial) && partial.transportMessage.contains(QStringLiteral("9:16: Failed")),
+	      "dual YouTube keeps the remaining route stoppable and reports the failed side");
+
 	OutputTarget disabledTarget = valid;
 	disabledTarget.enabled = false;
 	check(!disabledTarget.enabled, "disabled target flag can be set");

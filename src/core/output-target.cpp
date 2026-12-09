@@ -191,6 +191,39 @@ QString newTargetId()
 	return QUuid::createUuid().toString(QUuid::WithoutBraces);
 }
 
+bool validYouTubeDualServer(const QString &server)
+{
+	const QUrl url(server, QUrl::StrictMode);
+	const QString host = url.host().toLower();
+#ifdef DSK_INCLUDE_E2E_HOOKS
+	if (url.isValid() && host == QStringLiteral("127.0.0.1") && url.scheme() == QStringLiteral("rtmp") &&
+	    url.userInfo().isEmpty() && url.path() == QStringLiteral("/live") && url.port() > 0 &&
+	    !url.hasQuery() && !url.hasFragment())
+		return true;
+#endif
+	return url.isValid() && url.scheme().compare(QStringLiteral("rtmps"), Qt::CaseInsensitive) == 0 &&
+	       host.endsWith(QStringLiteral(".youtube.com")) && url.userInfo().isEmpty() &&
+	       url.path() == QStringLiteral("/live2") && url.port(443) == 443 &&
+	       !url.hasQuery() && !url.hasFragment();
+}
+
+static bool hasPairedYouTubeKey(const OutputTarget &target)
+{
+	return !target.youtubeDualOutput && target.platformId == QStringLiteral("youtube") &&
+	       target.authMode == TargetAuthMode::YouTubeOAuth &&
+	       (!target.youtubeVerticalKey.trimmed().isEmpty() || !target.youtubeVerticalKeyRef.trimmed().isEmpty());
+}
+
+bool usesSavedYouTubeVerticalOutput(const OutputTarget &target)
+{
+	return hasPairedYouTubeKey(target) && target.encoderGroup == EncoderGroup::DskVertical;
+}
+
+bool usesSavedYouTubeHorizontalOutput(const OutputTarget &target)
+{
+	return hasPairedYouTubeKey(target) && target.encoderGroup == EncoderGroup::DskHorizontalCanvas;
+}
+
 bool validateOutputTargetConfig(const OutputTarget &target, QString *errorMessage, bool requireEnabled)
 {
 	if (requireEnabled && !target.enabled) {
@@ -210,6 +243,51 @@ bool validateOutputTargetConfig(const OutputTarget &target, QString *errorMessag
 		if (errorMessage)
 			*errorMessage = "YouTube archive splitting requires Login with YouTube.";
 		return false;
+	}
+
+	const bool savedVertical = usesSavedYouTubeVerticalOutput(target);
+	const bool savedHorizontal = usesSavedYouTubeHorizontalOutput(target);
+	if (savedVertical || savedHorizontal) {
+		const QString &selectedServer = savedVertical ? target.youtubeVerticalServer : target.serverUrl;
+		const bool missingHorizontalKey = savedHorizontal &&
+			target.streamKey.trimmed().isEmpty() && target.authCredentialRef.trimmed().isEmpty();
+		if ((target.oauthRefreshToken.isEmpty() && target.oauthRefreshTokenRef.isEmpty()) ||
+		    target.youtubeBroadcastMode != YouTubeBroadcastMode::Normal ||
+		    !validYouTubeDualServer(selectedServer) || missingHorizontalKey) {
+			if (errorMessage)
+				*errorMessage = QStringLiteral("Connect YouTube and select a valid RTMPS stream for this output.");
+			return false;
+		}
+	}
+
+	if (target.youtubeDualOutput) {
+		if (target.platformId != QStringLiteral("youtube") || target.authMode != TargetAuthMode::YouTubeOAuth ||
+		    target.youtubeBroadcastMode != YouTubeBroadcastMode::Normal ||
+		    target.encoderGroup != EncoderGroup::DskHorizontalCanvas) {
+			if (errorMessage)
+				*errorMessage = QStringLiteral("Horizontal + vertical requires Login with YouTube and normal broadcast mode.");
+			return false;
+		}
+		if (target.oauthRefreshToken.isEmpty() && target.oauthRefreshTokenRef.isEmpty()) {
+			if (errorMessage)
+				*errorMessage = QStringLiteral("Connect YouTube before selecting horizontal + vertical.");
+			return false;
+		}
+		const QString horizontal = target.streamKey.trimmed();
+		const QString vertical = target.youtubeVerticalKey.trimmed();
+		const bool sameKey = !horizontal.isEmpty() && horizontal == vertical;
+		const bool sameRef = !target.authCredentialRef.isEmpty() && target.authCredentialRef == target.youtubeVerticalKeyRef;
+		if ((horizontal.isEmpty() && target.authCredentialRef.isEmpty()) ||
+		    (vertical.isEmpty() && target.youtubeVerticalKeyRef.isEmpty()) || sameKey || sameRef) {
+			if (errorMessage)
+				*errorMessage = QStringLiteral("Select two different YouTube stream keys for horizontal and vertical.");
+			return false;
+		}
+		if (!validYouTubeDualServer(target.serverUrl) || !validYouTubeDualServer(target.youtubeVerticalServer)) {
+			if (errorMessage)
+				*errorMessage = QStringLiteral("Horizontal + vertical requires YouTube RTMPS servers for both outputs.");
+			return false;
+		}
 	}
 
 	const QString serverUrl = target.serverUrl.trimmed();

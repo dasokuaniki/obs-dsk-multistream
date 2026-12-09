@@ -59,6 +59,10 @@ struct OutputTarget {
 	QString oauthRefreshTokenRef;
 	QString serverUrl;
 	QString streamKey;
+	bool youtubeDualOutput = false;
+	QString youtubeVerticalServer;
+	QString youtubeVerticalKey;
+	QString youtubeVerticalKeyRef;
 	EncoderGroup encoderGroup = EncoderGroup::DskHorizontal;
 	bool useSharedEncoder = true;
 	bool autoStartWithObs = false;
@@ -97,6 +101,9 @@ bool platformSupportsAuthMode(const QString &platformId, TargetAuthMode mode);
 bool migratePublisherManagedOAuthCredentials(OutputTarget &target);
 QString maskedKey(const QString &streamKey);
 QString newTargetId();
+bool validYouTubeDualServer(const QString &server);
+bool usesSavedYouTubeVerticalOutput(const OutputTarget &target);
+bool usesSavedYouTubeHorizontalOutput(const OutputTarget &target);
 bool validateOutputTargetConfig(const OutputTarget &target, QString *errorMessage = nullptr, bool requireEnabled = true);
 QVector<QString> startAllTargetIds(const QVector<OutputTarget> &targets);
 

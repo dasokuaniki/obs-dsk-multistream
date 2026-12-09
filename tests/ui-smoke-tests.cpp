@@ -1024,6 +1024,68 @@ void testYouTubeOAuthExplainsDataUseWithoutExtraConsentGate()
 	      "YouTube-specific policy links stay out of Manual RTMP mode");
 }
 
+void testYouTubeDualOutput()
+{
+	dsk::PlatformPresetRegistry platforms;
+	dsk::TargetEditDialog dialog(platforms);
+	dsk::OutputTarget input;
+	input.id = QStringLiteral("youtube-dual-fixture");
+	input.name = QStringLiteral("YouTube fixture");
+	input.platformId = QStringLiteral("youtube");
+	input.authMode = dsk::TargetAuthMode::YouTubeOAuth;
+	dialog.setTarget(input);
+
+	auto *direction = dialog.findChild<QComboBox *>(QStringLiteral("dskOutputDirection"));
+	auto *primary = dialog.findChild<QComboBox *>(QStringLiteral("dskYouTubeStream"));
+	auto *vertical = dialog.findChild<QComboBox *>(QStringLiteral("dskYouTubeVerticalStream"));
+	check(direction && primary && vertical, "YouTube editor exposes direction and both stream selectors");
+	if (!direction || !primary || !vertical)
+		return;
+	dsk::OAuthConnectionResult result;
+	result.authMode = dsk::TargetAuthMode::YouTubeOAuth;
+	result.accountName = QStringLiteral("Fixture channel");
+	result.refreshToken = QStringLiteral("fixture-token");
+	result.youtubeStreams = {
+		{QStringLiteral("first"), QStringLiteral("QA Horizontal"), QStringLiteral("rtmps://a.rtmps.youtube.com/live2"),
+		 QStringLiteral("fixture-h"), QString()},
+		{QStringLiteral("second"), QStringLiteral("QA Vertical"), QStringLiteral("rtmps://a.rtmps.youtube.com/live2"),
+		 QStringLiteral("fixture-v"), QString()}
+	};
+	check(QMetaObject::invokeMethod(&dialog, "handleOAuthFinished", Qt::DirectConnection,
+					Q_ARG(dsk::OAuthConnectionResult, result)), "simulates one completed YouTube login");
+	check(direction->findData(QStringLiteral("dsk-horizontal-canvas")) >= 0 &&
+	      direction->findData(QStringLiteral("dsk-vertical")) >= 0 &&
+	      direction->findData(QStringLiteral("youtube-dual")) >= 0, "YouTube exposes all three output modes");
+	direction->setCurrentIndex(direction->findData(QStringLiteral("youtube-dual")));
+	check(primary->count() == 3 && vertical->count() == 3, "one login populates both key selectors");
+	primary->setCurrentIndex(1);
+	vertical->setCurrentIndex(1);
+	QString error;
+	check(!dialog.validateForSave(&error), "dialog rejects using the same key twice");
+	vertical->setCurrentIndex(2);
+	dsk::OutputTarget dual;
+	dialog.fillTarget(dual);
+	check(dialog.validateForSave(&error) && dual.youtubeDualOutput &&
+	      dual.encoderGroup == dsk::EncoderGroup::DskHorizontalCanvas &&
+	      dual.streamKey == QStringLiteral("fixture-h") && dual.youtubeVerticalKey == QStringLiteral("fixture-v"),
+	      "one YouTube destination saves two chosen keys and the horizontal and vertical mode");
+	dialog.setTarget(dual);
+	check(direction->currentData().toString() == QStringLiteral("youtube-dual") && dialog.validateForSave(&error),
+	      "editing a previously saved dual destination keeps its setup");
+	direction->setCurrentIndex(direction->findData(QStringLiteral("dsk-vertical")));
+	dsk::OutputTarget single;
+	dialog.fillTarget(single);
+	check(!single.youtubeDualOutput && single.encoderGroup == dsk::EncoderGroup::DskVertical &&
+	      single.youtubeVerticalKey == QStringLiteral("fixture-v") && dsk::usesSavedYouTubeVerticalOutput(single),
+	      "switching to vertical-only selects the stored vertical stream");
+	direction->setCurrentIndex(direction->findData(QStringLiteral("dsk-horizontal-canvas")));
+	dsk::OutputTarget horizontalOnly;
+	dialog.fillTarget(horizontalOnly);
+	check(dsk::usesSavedYouTubeHorizontalOutput(horizontalOnly) &&
+	      horizontalOnly.streamKey == QStringLiteral("fixture-h"),
+	      "switching a paired target to horizontal-only keeps the saved horizontal stream for Studio preview");
+}
+
 void testYouTubeStreamSelectionAfterLogin()
 {
 	dsk::PlatformPresetRegistry platforms;
@@ -1204,6 +1266,7 @@ int main(int argc, char **argv)
 	run("YouTube bundled OAuth UI", testYouTubeBundledOAuthUi);
 	run("YouTube OAuth data-use disclosure", testYouTubeOAuthExplainsDataUseWithoutExtraConsentGate);
 	run("YouTube stream selection", testYouTubeStreamSelectionAfterLogin);
+	run("YouTube dual output selection", testYouTubeDualOutput);
 
 	if (failures > 0) {
 		std::cerr << failures << " UI smoke test checks failed.\n";

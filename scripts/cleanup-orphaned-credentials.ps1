@@ -87,7 +87,7 @@ function Add-TargetCredentialRefs {
         [System.Collections.Generic.HashSet[string]]$Refs
     )
 
-    foreach ($property in @("authCredentialRef", "oauthClientSecretRef", "oauthRefreshTokenRef")) {
+    foreach ($property in @("authCredentialRef", "youtubeVerticalKeyRef", "oauthClientSecretRef", "oauthRefreshTokenRef")) {
         $value = [string]$Target.$property
         if (-not [string]::IsNullOrWhiteSpace($value)) {
             [void]$Refs.Add($value.Trim())

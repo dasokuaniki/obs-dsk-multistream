@@ -27,7 +27,7 @@ namespace {
 
 // Schema 2 adds an independent landscape canvas. Older readers must fail closed
 // rather than interpret its unknown output ID as the OBS main output.
-constexpr double SupportedSchemaVersion = 2.0;
+constexpr int SupportedSchemaVersion = 3;
 
 struct PendingSecretWrite {
 	QString credentialRef;
@@ -277,11 +277,11 @@ PluginSettings SettingsStore::load()
 				  "youtubeBroadcastMode",
 				  "authCredentialRef", "oauthClientId", "oauthClientSecret",
 				  "oauthClientSecretRef", "oauthRefreshToken", "oauthRefreshTokenRef",
-				  "serverUrl", "streamKey", "encoderGroup", "videoEncoderId",
+				  "serverUrl", "streamKey", "youtubeVerticalServer", "youtubeVerticalKeyRef", "encoderGroup", "videoEncoderId",
 				  "audioEncoderId", "sceneMode", "sceneName", "sceneUuid"}) ||
 		    hasWrongType(target,
 				 QJsonValue::Bool,
-				 {"useSharedEncoder", "autoStartWithObs", "autoStopWithObs",
+				 {"youtubeDualOutput", "useSharedEncoder", "autoStartWithObs", "autoStopWithObs",
 				  "reconnectEnabled", "enabled", "startWithAll"}) ||
 		    hasNonIntegerNumber(target,
 					{"reconnectMaxRetries", "reconnectDelaySeconds", "videoBitrateKbps",
@@ -387,13 +387,23 @@ bool SettingsStore::save(const PluginSettings &settings, QString *errorMessage) 
 	}
 
 	QJsonObject root;
-	root.insert("schemaVersion", int(SupportedSchemaVersion));
+	bool hasDualOutput = false;
+	for (const auto &target : sourceTargets)
+		hasDualOutput |= target.youtubeDualOutput || !target.youtubeVerticalKey.isEmpty() ||
+				 !target.youtubeVerticalKeyRef.isEmpty();
+	root.insert("schemaVersion", hasDualOutput ? SupportedSchemaVersion : 2);
 
 	QJsonArray targets;
 	QVector<PendingSecretWrite> pendingSecrets;
 	for (const auto &target : sourceTargets) {
 		QString credentialRef = target.authCredentialRef;
 		QString streamKey = target.streamKey;
+		QString verticalKeyRef = target.youtubeVerticalKeyRef;
+		if (!target.youtubeVerticalKey.isEmpty()) {
+			if (verticalKeyRef.isEmpty())
+				verticalKeyRef = SecretStore::streamKeyCredentialRef(target.id + QStringLiteral("-youtube-vertical"));
+			pendingSecrets.push_back({verticalKeyRef, target.youtubeVerticalKey});
+		}
 		QString oauthClientSecretRef = target.oauthClientSecretRef;
 		QString oauthClientSecret = target.oauthClientSecret;
 		QString oauthRefreshTokenRef = target.oauthRefreshTokenRef;
@@ -440,6 +450,12 @@ bool SettingsStore::save(const PluginSettings &settings, QString *errorMessage) 
 		object.insert("oauthRefreshToken", oauthRefreshToken);
 		object.insert("serverUrl", target.serverUrl);
 		object.insert("streamKey", streamKey);
+		if (target.youtubeDualOutput)
+			object.insert("youtubeDualOutput", true);
+		if (!verticalKeyRef.isEmpty()) {
+			object.insert("youtubeVerticalServer", target.youtubeVerticalServer);
+			object.insert("youtubeVerticalKeyRef", verticalKeyRef);
+		}
 		object.insert("encoderGroup", encoderGroupToString(target.encoderGroup));
 		object.insert("useSharedEncoder", target.useSharedEncoder);
 		object.insert("autoStartWithObs", target.autoStartWithObs);

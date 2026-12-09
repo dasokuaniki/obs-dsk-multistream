@@ -2,6 +2,7 @@
 #include "core/encoder-profile-manager.hpp"
 #include "core/output-target.hpp"
 #include "core/settings-codec.hpp"
+#include "core/vertical-layout-geometry.hpp"
 
 #include <QCoreApplication>
 #include <QJsonObject>
@@ -19,6 +20,16 @@ int main(int argc, char **argv)
 		}
 	};
 	using namespace dsk;
+	check(portraitScenePaddingCrop(QSizeF(1920, 1080), QRectF(0, 0, 1080, 1920)) == QRectF(0, 0, 840, 0),
+	      "left-aligned portrait content ignores the inherited landscape scene padding");
+	check(portraitScenePaddingCrop(QSizeF(1920, 1080), QRectF(840, 0, 1080, 1920)) == QRectF(840, 0, 0, 0),
+	      "right-aligned portrait content crops padding on the left");
+	check(!portraitScenePaddingCrop(QSizeF(1920, 1080), QRectF(0, 0, 1920, 1080)),
+	      "landscape content keeps the original fill behavior");
+	check(!portraitScenePaddingCrop(QSizeF(1080, 1920), QRectF(0, 0, 800, 1920)),
+	      "native portrait scenes retain their authored padding");
+	check(!portraitScenePaddingCrop(QSizeF(1920, 1080), QRectF(2000, 0, 500, 1920)),
+	      "off-canvas content cannot produce an invalid OBS crop");
 	EncoderProfileManager profiles;
 	auto horizontalProfile = profiles.profileFor(EncoderGroup::DskHorizontalCanvas);
 	check(horizontalProfile.group == EncoderGroup::DskHorizontalCanvas && horizontalProfile.width == 1920 &&

@@ -30,6 +30,9 @@ void outputTargetFromJsonInto(const QJsonObject &object, OutputTarget &target)
 	target.oauthRefreshTokenRef = object.value("oauthRefreshTokenRef").toString();
 	target.serverUrl = object.value("serverUrl").toString();
 	target.streamKey = object.value("streamKey").toString();
+	target.youtubeDualOutput = object.value("youtubeDualOutput").toBool();
+	target.youtubeVerticalServer = object.value("youtubeVerticalServer").toString();
+	target.youtubeVerticalKeyRef = object.value("youtubeVerticalKeyRef").toString();
 	target.encoderGroup = encoderGroupFromString(object.value("encoderGroup").toString("dsk-horizontal"));
 	target.useSharedEncoder = object.value("useSharedEncoder").toBool(true);
 	target.autoStartWithObs = object.value("autoStartWithObs").toBool(false);
@@ -80,6 +83,12 @@ QJsonObject outputTargetToJson(const OutputTarget &target)
 	object.insert("oauthRefreshTokenRef", target.oauthRefreshTokenRef);
 	object.insert("serverUrl", target.serverUrl);
 	object.insert("streamKey", target.streamKey);
+	if (target.youtubeDualOutput)
+		object.insert("youtubeDualOutput", true);
+	if (!target.youtubeVerticalServer.isEmpty() || !target.youtubeVerticalKeyRef.isEmpty()) {
+		object.insert("youtubeVerticalServer", target.youtubeVerticalServer);
+		object.insert("youtubeVerticalKeyRef", target.youtubeVerticalKeyRef);
+	}
 	object.insert("encoderGroup", encoderGroupToString(target.encoderGroup));
 	object.insert("useSharedEncoder", target.useSharedEncoder);
 	object.insert("autoStartWithObs", target.autoStartWithObs);

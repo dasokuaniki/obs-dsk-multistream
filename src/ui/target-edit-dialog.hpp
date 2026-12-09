@@ -96,6 +96,12 @@ private:
 	QWidget *youtubeBroadcastModeLabel_ = nullptr;
 	QComboBox *youtubeStream_ = nullptr;
 	QWidget *youtubeStreamLabel_ = nullptr;
+	QComboBox *youtubeVerticalStream_ = nullptr;
+	QWidget *youtubeVerticalStreamLabel_ = nullptr;
+	QLabel *youtubeDualHint_ = nullptr;
+	QString youtubeVerticalServer_;
+	QString youtubeVerticalKey_;
+	QString youtubeVerticalKeyRef_;
 	QLabel *authStatus_ = nullptr;
 	QLabel *youtubeLegalLinks_ = nullptr;
 	QCheckBox *useCustomOAuthApp_ = nullptr;

@@ -4,6 +4,7 @@
 
 #include <QHash>
 #include <QString>
+#include <optional>
 
 struct obs_scene;
 typedef struct obs_scene obs_scene_t;
@@ -15,6 +16,8 @@ struct obs_canvas;
 typedef struct obs_canvas obs_canvas_t;
 
 namespace dsk {
+
+std::optional<QRectF> portraitSceneFillCrop(obs_source_t *source);
 
 class VerticalSceneBuilder {
 public:
