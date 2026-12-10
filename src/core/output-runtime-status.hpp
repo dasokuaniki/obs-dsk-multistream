@@ -153,7 +153,8 @@ inline TargetRuntimeStatus combinedYouTubeTransport(TargetRuntimeStatus horizont
 	horizontal.transportMessage = QStringLiteral("16:9: %1 / 9:16: %2")
 					      .arg(transportStateToString(first), transportStateToString(second));
 	horizontal.platformMessage = horizontal.transportMessage;
-	horizontal.platform = bothSending ? PlatformLiveState::NeedsManualStart : PlatformLiveState::Unknown;
+	// The two transport sessions do not determine whether YouTube has gone live.
+	horizontal.platform = bothSending ? PlatformLiveState::RtmpSignalOnly : PlatformLiveState::Unknown;
 	return horizontal;
 }
 

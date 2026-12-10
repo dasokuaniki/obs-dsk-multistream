@@ -4,13 +4,21 @@
 #include "core/output-target.hpp"
 #include "core/youtube-stream-options.hpp"
 
+#include <QDateTime>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QObject>
+#include <QLockFile>
+#include <memory>
+#include <optional>
 #include <QString>
+#include <QStringList>
 
 class QTcpServer;
 class QTcpSocket;
 class QTimer;
 class QUrl;
+class QUrlQuery;
 
 namespace dsk {
 
@@ -28,20 +36,54 @@ struct OAuthConnectionResult {
 	QVector<YouTubeStreamOption> youtubeStreams;
 	QString youtubeStreamLookupWarning;
 	QString errorMessage;
+	bool youtubeStreamRefresh = false;
+	bool youtubeLoginRequired = false;
 };
+
+
+struct YouTubeTemplatePreview {
+	QString title;
+	QString horizontalStream;
+	QString privacy;
+	bool autoStart = false;
+	bool autoStop = false;
+};
+
+enum class YouTubeTemplateOutcome {
+	Created, NoSource, StreamUnavailable, LoginRequired, LookupFailed, CreateFailed,
+	CreateUnconfirmed, BindingUnconfirmed, AutoStartUnconfirmed,
+	KeyConflict, ExistingReservation, RecoveredReservation, PendingAmbiguous, PendingNotFound,
+	PendingCleared, ReservationCheckFailed,
+	InvalidSchedule, PermissionDenied, ReservationLimit, RateLimited, StorageUnavailable, ReservationBusy,
+};
+
+enum class YouTubeReservationReview { Unreviewed, Missing, Ambiguous };
 
 class OAuthConnector : public QObject {
 	Q_OBJECT
 
 public:
-	explicit OAuthConnector(QObject *parent = nullptr);
+	using RequestSender = std::function<void(HttpRequest, HttpClient::Completion)>;
+
+	explicit OAuthConnector(QObject *parent = nullptr, RequestSender youtubeRequestSender = {},
+				QString youtubeReservationDirectory = {});
 	~OAuthConnector() override;
 
 	bool begin(TargetAuthMode authMode, const QString &clientId, const QString &clientSecret);
+	bool refreshYouTubeStreams(const OutputTarget &target);
+	bool isRefreshingYouTubeStreams() const;
+	bool prepareYouTubeTemplate(const OutputTarget &target, YouTubeReservationReview review = YouTubeReservationReview::Unreviewed);
+	bool isCreatingYouTubeTemplate() const;
+	bool isPreparingYouTubeTemplate() const;
+	void createYouTubeTemplate(const QDateTime &scheduledStart);
+	void cancelYouTubeTemplate();
+	void acknowledgeYouTubeReservation(const QString &id, bool notify = true);
 	bool isRunning() const;
 
 signals:
 	void finished(const dsk::OAuthConnectionResult &result);
+	void youtubeTemplateReady(const dsk::YouTubeTemplatePreview &preview);
+	void youtubeTemplateFinished(dsk::YouTubeTemplateOutcome outcome, const QString &broadcastId);
 
 private slots:
 	void acceptCallbackConnection();
@@ -62,9 +104,48 @@ private:
 	void fetchYouTubeStreams(const QString &accessToken, const QString &pageToken = {});
 	void handleYouTubeStreamsReply(HttpResponse response, const QString &accessToken);
 	void completeYouTubeLogin(const QString &streamLookupWarning = {});
+	using SavedYouTubeToken = std::function<void(const QString &accessToken, bool loginRequired)>;
+	bool requestSavedYouTubeToken(const OutputTarget &target, SavedYouTubeToken completion);
+	void finishYouTubeStreamLookup(const QString &warning = {});
+	void listCompletedYouTubeTemplates(const QString &pageToken = {});
+	void checkYouTubeTemplateStreamIdle(std::function<void(bool)> completion);
+	bool lockYouTubeReservation();
+	bool writeYouTubeReservation(const QString &id = {});
+	void findKnownYouTubeReservation();
+	void finishYouTubeReservationSearch();
+	void checkUpcomingYouTubeReservations(bool recovering, const QString &pageToken = {}, int page = 1);
+	void insertYouTubeTemplate(QJsonObject body);
+	void bindYouTubeTemplate();
+	void enableYouTubeTemplateAutoStart();
+	void finishYouTubeTemplate(YouTubeTemplateOutcome outcome);
+	HttpRequest youtubeTemplateRequest(const QString &resource, const QUrlQuery &query,
+					   const QByteArray &method = QByteArrayLiteral("GET")) const;
 	void reset();
 	QUrl redirectUri() const;
 
+	struct YouTubeTemplate {
+		QString accessToken;
+		QString streamKey;
+		QString streamId;
+		QString streamLabel;
+		QString broadcastId;
+		QString reservationPath;
+		QDateTime pendingSchedule;
+		QByteArray pendingTitleHash;
+		QByteArray pendingRecord;
+		QByteArray pendingOperationId;
+		QString pendingId;
+		QStringList boundCandidates;
+		QStringList unboundCandidates;
+		std::unique_ptr<QLockFile> reservationLock;
+		QJsonArray completed;
+		QJsonObject source;
+		QJsonObject body;
+		int pageCount = 0;
+		bool creating = false;
+		YouTubeReservationReview review = YouTubeReservationReview::Unreviewed;
+	};
+	std::optional<YouTubeTemplate> youtubeTemplate_;
 	TargetAuthMode authMode_ = TargetAuthMode::ManualRtmp;
 	QString clientId_;
 	QString clientSecret_;
@@ -76,7 +157,14 @@ private:
 	QTcpServer *server_ = nullptr;
 	HttpClient *http_ = nullptr;
 	QTimer *timeout_ = nullptr;
+	RequestSender sendYouTubeRequest_;
+	QString youtubeReservationDirectory_;
+	QString reservationReviewPath_;
+	QByteArray reservationReviewRecord_;
+	QString reservationReviewId_;
+	YouTubeReservationReview reservationReview_ = YouTubeReservationReview::Unreviewed;
 	bool running_ = false;
+	bool refreshingYouTubeStreams_ = false;
 	bool callbackHandled_ = false;
 };
 

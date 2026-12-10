@@ -6,6 +6,8 @@
 #include "ui/localized-text.hpp"
 
 #include <QCheckBox>
+#include <QDateTimeEdit>
+#include <QDesktopServices>
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -20,10 +22,12 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
+#include <QShowEvent>
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QSpinBox>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QVariant>
 
@@ -302,7 +306,9 @@ TargetEditDialog::TargetEditDialog(const PlatformPresetRegistry &platforms, QWid
 	youtubeVerticalStream_->setObjectName(QStringLiteral("dskYouTubeVerticalStream"));
 	youtubeDualHint_ = new QLabel(text("TargetEdit.YouTubeDualHint",
 		"Set the vertical preview to Encoder in YouTube Studio and assign these two keys to the same event. "
-		"Start here to send both feeds; start the broadcast in YouTube Studio after checking both previews."), this);
+		"Enable Auto-start in YouTube Studio before sending to go live automatically. "
+		"If Auto-start is off, check both previews and start the broadcast in Studio. "
+		"Archive splitting is unavailable in this mode."), this);
 	youtubeDualHint_->setWordWrap(true);
 	youtubeDualHint_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
 	authStatus_ = new QLabel(this);
@@ -342,8 +348,17 @@ TargetEditDialog::TargetEditDialog(const PlatformPresetRegistry &platforms, QWid
 	connectOAuthButton_ = new QPushButton(text("TargetEdit.Connect", "Connect"), this);
 	connectOAuthButton_->setObjectName(QStringLiteral("dskConnectOAuth"));
 	connect(connectOAuthButton_, &QPushButton::clicked, this, &TargetEditDialog::toggleOAuthConnection);
+	refreshYouTubeStreamsButton_ =
+		new QPushButton(text("TargetEdit.YouTubeRefreshStreams", "Refresh YouTube streams"), this);
+	refreshYouTubeStreamsButton_->setObjectName(QStringLiteral("dskRefreshYouTubeStreams"));
+	connect(refreshYouTubeStreamsButton_, &QPushButton::clicked, this, &TargetEditDialog::refreshSavedYouTubeStreams);
+	reuseYouTubeTemplateButton_ = new QPushButton(text("TargetEdit.YouTubeReuse", "Create from previous stream settings"), this);
+	reuseYouTubeTemplateButton_->setObjectName(QStringLiteral("dskYouTubeReuseTemplate"));
+	connect(reuseYouTubeTemplateButton_, &QPushButton::clicked, this, &TargetEditDialog::prepareYouTubeTemplate);
 	oauthConnector_ = new OAuthConnector(this);
 	connect(oauthConnector_, &OAuthConnector::finished, this, &TargetEditDialog::handleOAuthFinished);
+	connect(oauthConnector_, &OAuthConnector::youtubeTemplateReady, this, &TargetEditDialog::confirmYouTubeTemplate);
+	connect(oauthConnector_, &OAuthConnector::youtubeTemplateFinished, this, &TargetEditDialog::showYouTubeTemplateResult);
 	platformHint_ = new QLabel(this);
 	platformHint_->setObjectName(QStringLiteral("dskPlatformHint"));
 	platformHint_->setWordWrap(true);
@@ -555,6 +570,8 @@ TargetEditDialog::TargetEditDialog(const PlatformPresetRegistry &platforms, QWid
 	youtubeStreamLabel_ = basicForm->labelForField(youtubeStream_);
 	basicForm->addRow(text("TargetEdit.YouTubeVerticalStream", "Vertical YouTube stream"), youtubeVerticalStream_);
 	youtubeVerticalStreamLabel_ = basicForm->labelForField(youtubeVerticalStream_);
+	basicForm->addRow(refreshYouTubeStreamsButton_);
+	basicForm->addRow(reuseYouTubeTemplateButton_);
 	basicForm->addRow(youtubeDualHint_);
 	basicForm->addRow(authStatus_);
 	basicForm->addRow(youtubeLegalLinks_);
@@ -738,10 +755,21 @@ void TargetEditDialog::setTarget(const OutputTarget &target)
 	encoderGroupValue_ = comboDataOr(encoderGroup_, encoderGroupToString(EncoderGroup::DskHorizontal));
 	updatePlatformHint();
 	loading_ = false;
+	refreshStreamsOnShow_ = target.authMode == TargetAuthMode::YouTubeOAuth;
+}
+
+void TargetEditDialog::showEvent(QShowEvent *event)
+{
+	QDialog::showEvent(event);
+	if (refreshStreamsOnShow_) {
+		refreshStreamsOnShow_ = false;
+		refreshSavedYouTubeStreams();
+	}
 }
 
 void TargetEditDialog::setNewTargetDefaults(const QString &targetId)
 {
+	refreshStreamsOnShow_ = false;
 	loading_ = true;
 	youtubeVerticalServer_.clear();
 	youtubeVerticalKey_.clear();
@@ -946,6 +974,8 @@ bool TargetEditDialog::validateForSave(QString *errorMessage) const
 
 void TargetEditDialog::accept()
 {
+	if (oauthConnector_->isCreatingYouTubeTemplate())
+		return;
 	logInfo("Target edit accept begin");
 	QString errorMessage;
 	if (!validateForSave(&errorMessage)) {
@@ -964,6 +994,12 @@ void TargetEditDialog::accept()
 	}
 	QDialog::accept();
 	logInfo("Target edit accept end");
+}
+
+void TargetEditDialog::reject()
+{
+	if (!oauthConnector_->isCreatingYouTubeTemplate())
+		QDialog::reject();
 }
 
 void TargetEditDialog::applyPlatformDefaults(int index)
@@ -1120,7 +1156,13 @@ void TargetEditDialog::updatePlatformHint()
 	const bool hasBundledYouTubeOAuth = oauthHasBundledClientCredentials(TargetAuthMode::YouTubeOAuth);
 	const bool useCustomYouTubeOAuth = authMode == TargetAuthMode::YouTubeOAuth &&
 		(!hasBundledYouTubeOAuth || checkedOr(useCustomOAuthApp_, false));
-	if (loginRunning && authMode == TargetAuthMode::TwitchOAuth) {
+	if (oauthConnector_->isCreatingYouTubeTemplate()) {
+		authStatus_->setText(text("TargetEdit.YouTubeReuseCreating", "Creating the YouTube broadcast. Please wait..."));
+	} else if (oauthConnector_->isPreparingYouTubeTemplate()) {
+		authStatus_->setText(text("TargetEdit.YouTubeReuseSearching", "Looking for the last broadcast that used this horizontal key..."));
+	} else if (oauthConnector_->isRefreshingYouTubeStreams()) {
+		authStatus_->setText(text("TargetEdit.YouTubeRefreshingStreams", "Loading streams using the saved YouTube login..."));
+	} else if (loginRunning && authMode == TargetAuthMode::TwitchOAuth) {
 		authStatus_->setText(text(
 			"TargetEdit.AuthWaitingTwitch",
 			"Waiting for Twitch login. The saved connection remains unchanged until this login succeeds and you press Save."));
@@ -1199,6 +1241,11 @@ void TargetEditDialog::updatePlatformHint()
 	}
 	if (oauthClientSecretLabel_)
 		oauthClientSecretLabel_->setVisible(showDeveloperCredentials);
+	refreshYouTubeStreamsButton_->setVisible(showYouTubeDisclosure && connected);
+	refreshYouTubeStreamsButton_->setEnabled(!loginRunning);
+	const bool verticalOnly = comboDataOr(encoderGroup_, encoderGroupValue_) == encoderGroupToString(EncoderGroup::DskVertical);
+	reuseYouTubeTemplateButton_->setVisible(showYouTubeDisclosure && connected && !verticalOnly);
+	reuseYouTubeTemplateButton_->setEnabled(!loginRunning);
 	if (connectOAuthButton_) {
 		connectOAuthButton_->setEnabled(oauthMode && !loginRunning);
 		if (loginRunning)
@@ -1343,6 +1390,225 @@ void TargetEditDialog::disconnectOAuthAccount()
 			"YouTube was disconnected in this editor. Press Save to remove the saved authorization, or Cancel to keep it."));
 }
 
+void TargetEditDialog::refreshSavedYouTubeStreams()
+{
+	if (oauthConnector_->isRunning() || authModeValue_ != targetAuthModeToString(TargetAuthMode::YouTubeOAuth) ||
+	    (oauthRefreshToken_.isEmpty() && oauthRefreshTokenRef_.isEmpty()))
+		return;
+
+	const OutputTarget target = acceptedTarget();
+	if (oauthConnector_->refreshYouTubeStreams(target))
+		updatePlatformHint();
+}
+
+
+void TargetEditDialog::prepareYouTubeTemplate()
+{
+	if (oauthConnector_->prepareYouTubeTemplate(acceptedTarget()))
+		updatePlatformHint();
+}
+
+void TargetEditDialog::confirmYouTubeTemplate(const YouTubeTemplatePreview &preview)
+{
+	QDialog confirmation(this);
+	confirmation.setWindowTitle(text("TargetEdit.YouTubeReuse", "Create from previous stream settings"));
+	auto *layout = new QVBoxLayout(&confirmation);
+	auto *form = new QFormLayout();
+	layout->addLayout(form);
+
+	auto *title = new QLabel(preview.title, &confirmation);
+	title->setTextFormat(Qt::PlainText);
+	title->setWordWrap(true);
+	form->addRow(text("TargetEdit.YouTubeReuseSource", "Previous broadcast"), title);
+	auto *stream = new QLabel(preview.horizontalStream, &confirmation);
+	stream->setTextFormat(Qt::PlainText);
+	stream->setWordWrap(true);
+	form->addRow(text("TargetEdit.YouTubeHorizontalStream", "Horizontal YouTube stream"), stream);
+
+	QString visibility = text("TargetEdit.YouTubeReusePrivate", "Private");
+	if (preview.privacy == QStringLiteral("public"))
+		visibility = text("TargetEdit.YouTubeReusePublic", "Public");
+	else if (preview.privacy == QStringLiteral("unlisted"))
+		visibility = text("TargetEdit.YouTubeReuseUnlisted", "Unlisted");
+	form->addRow(text("TargetEdit.YouTubeReuseVisibility", "Visibility"), new QLabel(visibility, &confirmation));
+
+	const QString on = text("TargetEdit.YouTubeReuseOn", "On");
+	const QString off = text("TargetEdit.YouTubeReuseOff", "Off");
+	form->addRow(text("TargetEdit.YouTubeReuseAutoStart", "Auto-start"), new QLabel(preview.autoStart ? on : off, &confirmation));
+	form->addRow(text("TargetEdit.YouTubeReuseAutoStop", "Auto-stop"), new QLabel(preview.autoStop ? on : off, &confirmation));
+
+	const QDateTime now = QDateTime::currentDateTime();
+	auto *schedule = new QDateTimeEdit(now.addSecs(15 * 60), &confirmation);
+	schedule->setDisplayFormat(QStringLiteral("yyyy/MM/dd HH:mm"));
+	schedule->setMinimumDateTime(now.addSecs(60));
+	schedule->setCalendarPopup(true);
+	form->addRow(text("TargetEdit.YouTubeReuseScheduled", "Scheduled start (local time)"), schedule);
+
+	auto *note = new QLabel(text("TargetEdit.YouTubeReuseConfirmHelp",
+				     "Creates a scheduled broadcast with the same title, description and horizontal key. "
+				     "If you stream both ways, assign the vertical key in YouTube Studio before sending."),
+				&confirmation);
+	note->setWordWrap(true);
+	layout->addWidget(note);
+	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &confirmation);
+	buttons->button(QDialogButtonBox::Ok)->setText(text("TargetEdit.YouTubeReuseCreate", "Create broadcast"));
+	buttons->button(QDialogButtonBox::Cancel)->setText(text("TargetEdit.Cancel", "Cancel"));
+	connect(buttons, &QDialogButtonBox::accepted, &confirmation, &QDialog::accept);
+	connect(buttons, &QDialogButtonBox::rejected, &confirmation, &QDialog::reject);
+	layout->addWidget(buttons);
+	confirmation.resize(490, confirmation.sizeHint().height());
+	if (confirmation.exec() != QDialog::Accepted) {
+		oauthConnector_->cancelYouTubeTemplate();
+		updatePlatformHint();
+		return;
+	}
+	oauthConnector_->createYouTubeTemplate(schedule->dateTime());
+	if (oauthConnector_->isCreatingYouTubeTemplate())
+		updatePlatformHint();
+}
+
+void TargetEditDialog::showYouTubeTemplateResult(YouTubeTemplateOutcome outcome, const QString &broadcastId)
+{
+	updatePlatformHint();
+
+	QString message;
+	switch (outcome) {
+	case YouTubeTemplateOutcome::Created:
+		message = text("TargetEdit.YouTubeReuseCreated", "Broadcast created.");
+		break;
+	case YouTubeTemplateOutcome::NoSource:
+		message = text("TargetEdit.YouTubeReuseNoSource", "No completed broadcast was found for this horizontal key.");
+		break;
+	case YouTubeTemplateOutcome::StreamUnavailable:
+		message = text("TargetEdit.YouTubeReuseStreamUnavailable",
+			       "Select a reusable horizontal key that is not currently receiving video, then try again.");
+		break;
+	case YouTubeTemplateOutcome::LoginRequired:
+		message = text("TargetEdit.YouTubeRefreshLoginRequired",
+			       "YouTube authorization has expired or been revoked. Reconnect your YouTube account to load streams.");
+		break;
+	case YouTubeTemplateOutcome::LookupFailed:
+		message = text("TargetEdit.YouTubeReuseLookupFailed", "Could not read your previous broadcasts from YouTube. Try again.");
+		break;
+	case YouTubeTemplateOutcome::CreateFailed:
+		message = text("TargetEdit.YouTubeReuseCreateFailed", "YouTube rejected the reservation. Check the source settings in YouTube Studio.");
+		break;
+	case YouTubeTemplateOutcome::CreateUnconfirmed:
+		message = text("TargetEdit.YouTubeReuseCreateUnconfirmed",
+			       "YouTube did not confirm creation. Select Create from previous stream settings again to check upcoming broadcasts before retrying.");
+		break;
+	case YouTubeTemplateOutcome::BindingUnconfirmed:
+		message = text("TargetEdit.YouTubeReuseBindingUnconfirmed",
+			       "The broadcast was created. Check the horizontal key and Auto-start in Studio.");
+		break;
+	case YouTubeTemplateOutcome::AutoStartUnconfirmed:
+		message = text("TargetEdit.YouTubeReuseAutoStartUnconfirmed",
+			       "The broadcast was created with the horizontal key. Check Auto-start in Studio.");
+		break;
+	case YouTubeTemplateOutcome::KeyConflict:
+		message = text("TargetEdit.YouTubeReuseKeyConflict",
+			       "An upcoming broadcast on this horizontal key already has Auto-start on. Open that broadcast in Studio to review it.");
+		break;
+	case YouTubeTemplateOutcome::ExistingReservation:
+		message = text("TargetEdit.YouTubeReuseExisting", "A matching reservation already exists. Open it in Studio and check the stream keys and Auto-start.");
+		break;
+	case YouTubeTemplateOutcome::RecoveredReservation:
+		message = text("TargetEdit.YouTubeReuseRecovered",
+			       "The reservation was found. Open it in Studio and check the stream keys and Auto-start. Then confirm that you checked it here.");
+		break;
+	case YouTubeTemplateOutcome::PendingAmbiguous:
+		message = text("TargetEdit.YouTubeReuseAmbiguous",
+			       "Multiple reservations match the last attempt. Identify the correct broadcast in Studio before clearing this check.");
+		break;
+	case YouTubeTemplateOutcome::PendingNotFound:
+		message = text("TargetEdit.YouTubeReusePendingNotFound",
+			       "The last reservation could not be confirmed. Check YouTube Studio before clearing it and trying again.");
+		break;
+	case YouTubeTemplateOutcome::PendingCleared:
+		message = text("TargetEdit.YouTubeReusePendingCleared",
+			       "Previous creation check cleared. Select Create from previous stream settings to start again.");
+		break;
+	case YouTubeTemplateOutcome::ReservationCheckFailed:
+		message = text("TargetEdit.YouTubeReuseCheckFailed", "Could not verify your upcoming broadcasts. Try checking again before creating the reservation.");
+		break;
+	case YouTubeTemplateOutcome::InvalidSchedule:
+		message = text("TargetEdit.YouTubeReuseScheduleInvalid", "Choose a future scheduled start time and try again.");
+		break;
+	case YouTubeTemplateOutcome::PermissionDenied:
+		message = text("TargetEdit.YouTubeReusePermissionDenied",
+			       "YouTube did not allow this reservation. Check live streaming permissions for this channel in Studio and reconnect if needed.");
+		break;
+	case YouTubeTemplateOutcome::ReservationLimit:
+		message = text("TargetEdit.YouTubeReuseLimit", "YouTube's reservation limit was reached. Review upcoming broadcasts in Studio.");
+		break;
+	case YouTubeTemplateOutcome::RateLimited:
+		message = text("TargetEdit.YouTubeReuseRateLimited", "YouTube's request limit was reached. Wait and try again.");
+		break;
+	case YouTubeTemplateOutcome::ReservationBusy:
+		message = text("TargetEdit.YouTubeReuseBusy", "Another window is checking or creating a reservation for this key. Finish there and try again.");
+		break;
+	case YouTubeTemplateOutcome::StorageUnavailable:
+		message = text("TargetEdit.YouTubeReuseStorageUnavailable",
+			       "Could not read or save the reservation check. Make sure OBS can write to its settings folder and try again.");
+		break;
+	}
+	const bool created = outcome == YouTubeTemplateOutcome::Created;
+	const bool recovered = outcome == YouTubeTemplateOutcome::RecoveredReservation;
+	const bool configurationAvailable = created || recovered || outcome == YouTubeTemplateOutcome::ExistingReservation ||
+		outcome == YouTubeTemplateOutcome::BindingUnconfirmed || outcome == YouTubeTemplateOutcome::AutoStartUnconfirmed;
+	QStringList nextSteps;
+	if (configurationAvailable && comboDataOr(encoderGroup_, encoderGroupValue_) == QStringLiteral("youtube-dual"))
+		nextSteps.append(text("TargetEdit.YouTubeReuseVerticalNext",
+				      "Check the vertical key before sending. If needed, set the vertical preview to Encoder in Studio and select the vertical key. Sending early may start horizontal only."));
+	if (configurationAvailable)
+		nextSteps.append(text("TargetEdit.YouTubeReuseSaveNext",
+				      "If you changed a key in this destination editor, save the destination before sending."));
+
+	authStatus_->setText(nextSteps.isEmpty() ? message : message + QLatin1Char('\n') + nextSteps.join(QLatin1Char('\n')));
+	const bool reviewPending = outcome == YouTubeTemplateOutcome::PendingNotFound;
+	const bool ambiguous = outcome == YouTubeTemplateOutcome::PendingAmbiguous;
+	const bool openManage = reviewPending || ambiguous ||
+		outcome == YouTubeTemplateOutcome::CreateUnconfirmed ||
+		outcome == YouTubeTemplateOutcome::ReservationLimit || outcome == YouTubeTemplateOutcome::PermissionDenied;
+	if (broadcastId.isEmpty() && !openManage)
+		return;
+	QMessageBox result(this);
+	result.setWindowTitle(text("TargetEdit.YouTubeReuse", "Create from previous stream settings"));
+	result.setTextFormat(Qt::PlainText);
+	result.setText(message);
+	if (!nextSteps.isEmpty())
+		result.setInformativeText(nextSteps.join(QStringLiteral("\n\n")));
+	auto *open = result.addButton(text("TargetEdit.YouTubeReuseOpenStudio", "Open in YouTube Studio"), QMessageBox::AcceptRole);
+	QPushButton *clear = nullptr;
+	if (reviewPending)
+		clear = result.addButton(text("TargetEdit.YouTubeReusePendingClear", "I checked Studio: no reservation"), QMessageBox::ActionRole);
+	if (ambiguous)
+		clear = result.addButton(text("TargetEdit.YouTubeReuseAmbiguousClear", "I checked the matches in Studio"), QMessageBox::ActionRole);
+	auto *acknowledge = recovered ? result.addButton(text("TargetEdit.YouTubeReuseAcknowledge", "I checked this reservation in Studio"),
+							 QMessageBox::ActionRole) : nullptr;
+	auto *close = result.addButton(QMessageBox::Close);
+	if (created)
+		close->setText(text("TargetEdit.YouTubeReuseDone", "Done"));
+	result.setDefaultButton(close);
+	result.exec();
+	if (acknowledge && result.clickedButton() == acknowledge) {
+		oauthConnector_->acknowledgeYouTubeReservation(broadcastId);
+	} else if (clear && result.clickedButton() == clear) {
+		const auto review = ambiguous ? YouTubeReservationReview::Ambiguous : YouTubeReservationReview::Missing;
+		if (oauthConnector_->prepareYouTubeTemplate(acceptedTarget(), review))
+			updatePlatformHint();
+	} else if (result.clickedButton() == open) {
+		const QUrl url(broadcastId.isEmpty() ? QStringLiteral("https://studio.youtube.com/")
+						     : QStringLiteral("https://studio.youtube.com/video/") + broadcastId + QStringLiteral("/livestreaming"));
+		if (!QDesktopServices::openUrl(url))
+			authStatus_->setText(text("TargetEdit.YouTubeReuseBrowserFailed", "Could not open Studio. Find the broadcast under Manage."));
+		else if (created)
+			oauthConnector_->acknowledgeYouTubeReservation(broadcastId, false);
+	} else if (created && result.clickedButton() == close) {
+		oauthConnector_->acknowledgeYouTubeReservation(broadcastId, false);
+	}
+}
+
 void TargetEditDialog::handleOAuthFinished(const OAuthConnectionResult &result)
 {
 	const TargetAuthMode currentAuthMode = targetAuthModeFromString(authMode_->currentData().toString());
@@ -1352,6 +1618,25 @@ void TargetEditDialog::handleOAuthFinished(const OAuthConnectionResult &result)
 		authStatus_->setText(text(
 			"TargetEdit.AuthIgnoredResult",
 			"An OAuth result was ignored because the selected platform or login mode changed."));
+		return;
+	}
+	if (result.youtubeStreamRefresh) {
+		updatePlatformHint();
+		if (result.errorMessage.isEmpty() && !result.youtubeStreams.isEmpty())
+			setYouTubeStreamOptions(result.youtubeStreams, true, false);
+		if (result.youtubeLoginRequired) {
+			authStatus_->setText(text("TargetEdit.YouTubeRefreshLoginRequired",
+				"YouTube authorization has expired or been revoked. Reconnect your YouTube account to load streams."));
+		} else if (!result.errorMessage.isEmpty() || !result.youtubeStreamLookupWarning.isEmpty()) {
+			authStatus_->setText(text("TargetEdit.YouTubeRefreshIncomplete",
+				"The YouTube stream list could not be fully loaded. Use Refresh YouTube streams to retry."));
+		} else if (result.youtubeStreams.isEmpty()) {
+			setYouTubeStreamOptions({}, true, false);
+			authStatus_->setText(text("TargetEdit.YouTubeRefreshEmpty", "No reusable YouTube RTMP streams were found."));
+		} else {
+			authStatus_->setText(text("TargetEdit.YouTubeRefreshLoaded", "Loaded %1 YouTube stream(s) using the saved login.")
+				.arg(result.youtubeStreams.size()));
+		}
 		return;
 	}
 	if (!result.errorMessage.isEmpty()) {
@@ -1440,7 +1725,8 @@ void TargetEditDialog::resetYouTubeStreamOptions()
 	youtubeStream_->setCurrentIndex(0);
 }
 
-void TargetEditDialog::setYouTubeStreamOptions(QVector<YouTubeStreamOption> streams, bool preserveExistingKey)
+void TargetEditDialog::setYouTubeStreamOptions(QVector<YouTubeStreamOption> streams, bool preserveExistingKey,
+					      bool applySelection)
 {
 	const QString existingKey = lineTextOrEmpty(streamKey_);
 	resetYouTubeStreamOptions();
@@ -1465,7 +1751,7 @@ void TargetEditDialog::setYouTubeStreamOptions(QVector<YouTubeStreamOption> stre
 		else
 			youtubeStream_->setCurrentIndex(0);
 	}
-	if (youtubeStream_->currentIndex() > 0)
+	if (applySelection && youtubeStream_->currentIndex() > 0)
 		applySelectedYouTubeStream(youtubeStream_->currentIndex());
 }
 

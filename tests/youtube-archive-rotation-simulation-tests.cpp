@@ -132,6 +132,39 @@ void simulateFailureSafety()
 	       "a confirmed-complete current archive never enters an infinite retry loop");
 }
 
+void verifyUserRequestedTemplateSettings()
+{
+	using namespace dsk;
+	auto source = virtualBroadcast(QStringLiteral("archive00001"), QStringLiteral("Same title"));
+	const QString scheduled = QStringLiteral("2026-12-11T04:30:00Z");
+	auto settings = source.value(QStringLiteral("contentDetails")).toObject();
+	settings.insert(QStringLiteral("enableAutoStart"), true);
+	settings.insert(QStringLiteral("enableAutoStop"), false);
+	source.insert(QStringLiteral("contentDetails"), settings);
+
+	const auto body = youtubeBroadcastTemplateInsertBody(source, scheduled);
+	const auto snippet = body.value(QStringLiteral("snippet")).toObject();
+	const auto status = body.value(QStringLiteral("status")).toObject();
+	const auto details = body.value(QStringLiteral("contentDetails")).toObject();
+	verify(snippet.value(QStringLiteral("title")) == QStringLiteral("Same title") &&
+	       snippet.value(QStringLiteral("description")) == QStringLiteral("Virtual archive simulation") &&
+	       snippet.value(QStringLiteral("scheduledStartTime")) == scheduled,
+	       "user-requested reuse copies editable settings and uses the requested schedule");
+	verify(status.value(QStringLiteral("privacyStatus")) == QStringLiteral("unlisted") &&
+	       details.value(QStringLiteral("enableAutoStart")).toBool() &&
+	       !details.value(QStringLiteral("enableAutoStop")).toBool(true) &&
+	       !details.contains(QStringLiteral("boundStreamId")),
+	       "user-requested reuse preserves visibility and both automatic controls without writing a binding");
+	const auto rotation = youtubeArchiveBroadcastInsertBody(source, 2, scheduled).value(QStringLiteral("contentDetails")).toObject();
+	verify(!rotation.value(QStringLiteral("enableAutoStart")).toBool(true) &&
+	       rotation.value(QStringLiteral("enableAutoStop")).toBool(),
+	       "user-requested template defaults do not change archive rotation");
+	source.insert(QStringLiteral("status"), QJsonObject{{QStringLiteral("privacyStatus"), QStringLiteral("unknown")}});
+	const auto unknown = youtubeBroadcastTemplateInsertBody(source, scheduled).value(QStringLiteral("status")).toObject();
+	verify(unknown.value(QStringLiteral("privacyStatus")) == QStringLiteral("private"),
+	       "unknown source visibility cannot create a public broadcast");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -145,6 +178,7 @@ int main(int argc, char **argv)
 	simulateConsecutiveArchiveRotation();
 	simulateRestartRecovery();
 	simulateFailureSafety();
+	verifyUserRequestedTemplateSettings();
 
 	if (failures > 0) {
 		std::cerr << failures << " of " << scenarios

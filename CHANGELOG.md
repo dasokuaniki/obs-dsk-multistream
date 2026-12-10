@@ -2,6 +2,12 @@
 
 All notable user-facing changes are documented in this file.
 
+## [0.5.5] - Public beta - 2026-12-10
+
+- Schedule a YouTube broadcast from the last completed broadcast that used the selected horizontal key. Review the copied settings and schedule before creating it. For dual output, check the vertical key in YouTube Studio before sending.
+- Detect conflicting Auto-start reservations and recover a partly configured reservation after an interruption without submitting another creation request.
+- Reload saved YouTube stream choices when editing a connected destination and clarify how Studio Auto-start works for horizontal and vertical output.
+
 ## [0.5.4] - Public beta - 2026-12-10
 
 - Use one YouTube login destination for horizontal only, vertical only, or both. Dual output sends separate OBS scenes to two keys assigned to the same event in YouTube Studio.

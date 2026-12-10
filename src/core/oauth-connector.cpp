@@ -1,6 +1,12 @@
+#ifndef DSK_DIAGNOSTICS_QT_FALLBACK
+#include <obs-module.h>
+#include <util/bmem.h>
+#endif
+
 #include "core/oauth-connector.hpp"
 #include "core/diagnostics.hpp"
 #include "core/oauth-provider.hpp"
+#include "core/secret-store.hpp"
 
 #include <QCryptographicHash>
 #include <QDesktopServices>
@@ -41,6 +47,12 @@ QString randomToken(int bytes)
 	return base64Url(data);
 }
 
+bool loadSavedSecret(const QString &reference, QString &value)
+{
+	return !value.trimmed().isEmpty() || reference.isEmpty() ||
+	       (SecretStore::isOwnedCredentialRef(reference) && SecretStore().readSecret(reference, &value));
+}
+
 QByteArray formBody(const QUrlQuery &query)
 {
 	return query.toString(QUrl::FullyEncoded).toUtf8();
@@ -72,11 +84,27 @@ QJsonObject responseObject(const HttpResponse &response, QString *errorMessage)
 
 } // namespace
 
-OAuthConnector::OAuthConnector(QObject *parent)
+OAuthConnector::OAuthConnector(QObject *parent, RequestSender youtubeRequestSender,
+			       QString youtubeReservationDirectory)
 	: QObject(parent),
 	  http_(new HttpClient(this)),
-	  timeout_(new QTimer(this))
+	  timeout_(new QTimer(this)),
+	  sendYouTubeRequest_(std::move(youtubeRequestSender)),
+	  youtubeReservationDirectory_(std::move(youtubeReservationDirectory))
 {
+#ifndef DSK_DIAGNOSTICS_QT_FALLBACK
+	if (youtubeReservationDirectory_.isEmpty()) {
+		char *path = obs_module_config_path("youtube-reservations");
+		if (path) {
+			youtubeReservationDirectory_ = QString::fromUtf8(path);
+			bfree(path);
+		}
+	}
+#endif
+	if (!sendYouTubeRequest_)
+		sendYouTubeRequest_ = [this](HttpRequest request, HttpClient::Completion completion) {
+			http_->send(std::move(request), std::move(completion));
+		};
 	timeout_->setSingleShot(true);
 	connect(timeout_, &QTimer::timeout, this, [this]() {
 		if (running_)
@@ -143,6 +171,73 @@ bool OAuthConnector::begin(TargetAuthMode authMode, const QString &clientId, con
 	}
 
 	return true;
+}
+
+bool OAuthConnector::refreshYouTubeStreams(const OutputTarget &target)
+{
+	if (running_ || target.authMode != TargetAuthMode::YouTubeOAuth)
+		return false;
+
+	authMode_ = TargetAuthMode::YouTubeOAuth;
+	refreshingYouTubeStreams_ = true;
+	return requestSavedYouTubeToken(target, [this](const QString &accessToken, bool loginRequired) {
+		if (!accessToken.isEmpty()) {
+			fetchYouTubeStreams(accessToken);
+			return;
+		}
+		OAuthConnectionResult result;
+		result.authMode = TargetAuthMode::YouTubeOAuth;
+		result.youtubeStreamRefresh = true;
+		result.youtubeLoginRequired = loginRequired;
+		result.errorMessage = QStringLiteral("Saved YouTube authorization could not be refreshed.");
+		reset();
+		emit finished(result);
+	});
+}
+
+bool OAuthConnector::requestSavedYouTubeToken(const OutputTarget &target, SavedYouTubeToken completion)
+{
+	QString refreshToken = target.oauthRefreshToken;
+	QString clientSecret = target.oauthClientSecret;
+	if (!loadSavedSecret(target.oauthRefreshTokenRef, refreshToken) || refreshToken.trimmed().isEmpty() ||
+	    !loadSavedSecret(target.oauthClientSecretRef, clientSecret)) {
+		completion({}, false);
+		return false;
+	}
+	const auto credentials = oauthEffectiveClientCredentials(TargetAuthMode::YouTubeOAuth, target.oauthClientId, clientSecret);
+	if (!credentials.isComplete()) {
+		completion({}, false);
+		return false;
+	}
+
+	QUrlQuery body;
+	body.addQueryItem(QStringLiteral("grant_type"), QStringLiteral("refresh_token"));
+	body.addQueryItem(QStringLiteral("client_id"), credentials.clientId);
+	body.addQueryItem(QStringLiteral("client_secret"), credentials.clientSecret);
+	body.addQueryItem(QStringLiteral("refresh_token"), refreshToken);
+	HttpRequest request;
+	request.url = oauthProviderForAuthMode(authMode_).tokenUrl;
+	request.method = QByteArrayLiteral("POST");
+	request.timeoutMs = NetworkTimeoutMs;
+	request.headers.push_back({QByteArrayLiteral("Content-Type"),
+				   QByteArrayLiteral("application/x-www-form-urlencoded")});
+	request.body = formBody(body);
+	running_ = true;
+	sendYouTubeRequest_(std::move(request), [completion = std::move(completion)](HttpResponse response) {
+		QString error;
+		const auto object = responseObject(response, &error);
+		const bool loginRequired = response.statusCode == 400 &&
+			QJsonDocument::fromJson(response.body).object().value(QStringLiteral("error")).toString() ==
+				QStringLiteral("invalid_grant");
+		completion(error.isEmpty() ? object.value(QStringLiteral("access_token")).toString() : QString(),
+			   loginRequired);
+	});
+	return true;
+}
+
+bool OAuthConnector::isRefreshingYouTubeStreams() const
+{
+	return refreshingYouTubeStreams_;
 }
 
 bool OAuthConnector::isRunning() const
@@ -484,7 +579,7 @@ void OAuthConnector::fetchYouTubeStreams(const QString &accessToken, const QStri
 	request.timeoutMs = NetworkTimeoutMs;
 	request.headers.push_back({QByteArrayLiteral("Authorization"), QByteArrayLiteral("Bearer ") + accessToken.toUtf8()});
 	request.headers.push_back({QByteArrayLiteral("Accept"), QByteArrayLiteral("application/json")});
-	http_->send(std::move(request), [this, accessToken](HttpResponse response) {
+	sendYouTubeRequest_(std::move(request), [this, accessToken](HttpResponse response) {
 		handleYouTubeStreamsReply(std::move(response), accessToken);
 	});
 }
@@ -494,7 +589,7 @@ void OAuthConnector::handleYouTubeStreamsReply(HttpResponse response, const QStr
 	QString error;
 	const QJsonObject object = responseObject(response, &error);
 	if (!error.isEmpty()) {
-		completeYouTubeLogin(QStringLiteral("YouTube stream list could not be loaded. %1 You can still enter a stream key manually.")
+		finishYouTubeStreamLookup(QStringLiteral("YouTube stream list could not be loaded. %1 You can still enter a stream key manually.")
 					     .arg(error));
 		return;
 	}
@@ -518,11 +613,11 @@ void OAuthConnector::handleYouTubeStreamsReply(HttpResponse response, const QStr
 		return;
 	}
 	if (!page.nextPageToken.isEmpty()) {
-		completeYouTubeLogin(QStringLiteral("Only the first %1 pages of YouTube streams were loaded. You can still select a loaded stream or enter a key manually.")
+		finishYouTubeStreamLookup(QStringLiteral("Only the first %1 pages of YouTube streams were loaded. You can still select a loaded stream or enter a key manually.")
 					     .arg(MaxYouTubeStreamPages));
 		return;
 	}
-	completeYouTubeLogin();
+	finishYouTubeStreamLookup();
 }
 
 void OAuthConnector::completeYouTubeLogin(const QString &streamLookupWarning)
@@ -534,6 +629,7 @@ void OAuthConnector::completeYouTubeLogin(const QString &streamLookupWarning)
 	result.refreshToken = refreshToken_;
 	result.youtubeStreams = youtubeStreams_;
 	result.youtubeStreamLookupWarning = streamLookupWarning;
+	result.youtubeStreamRefresh = refreshingYouTubeStreams_;
 	logInfo(QStringLiteral("OAuth YouTube login completed: reusableStreams=%1 lookupWarning=%2")
 			.arg(result.youtubeStreams.size())
 			.arg(streamLookupWarning.isEmpty() ? QStringLiteral("absent") : QStringLiteral("present")));
@@ -547,6 +643,7 @@ void OAuthConnector::fail(const QString &message)
 	OAuthConnectionResult result;
 	result.authMode = authMode_;
 	result.errorMessage = message;
+	result.youtubeStreamRefresh = refreshingYouTubeStreams_;
 	reset();
 	emit finished(result);
 }
@@ -554,6 +651,8 @@ void OAuthConnector::fail(const QString &message)
 void OAuthConnector::reset()
 {
 	running_ = false;
+	refreshingYouTubeStreams_ = false;
+	youtubeTemplate_.reset();
 	if (timeout_)
 		timeout_->stop();
 	if (http_)

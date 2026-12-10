@@ -30,6 +30,10 @@ public:
 
 public slots:
 	void accept() override;
+	void reject() override;
+
+protected:
+	void showEvent(QShowEvent *event) override;
 
 private slots:
 	void applyPlatformDefaults(int index);
@@ -40,13 +44,18 @@ private slots:
 	void toggleOAuthConnection();
 	void connectOAuthAccount();
 	void disconnectOAuthAccount();
+	void refreshSavedYouTubeStreams();
+	void prepareYouTubeTemplate();
+	void confirmYouTubeTemplate(const dsk::YouTubeTemplatePreview &preview);
+	void showYouTubeTemplateResult(dsk::YouTubeTemplateOutcome outcome, const QString &broadcastId);
 	void handleOAuthFinished(const dsk::OAuthConnectionResult &result);
 	void applySelectedYouTubeStream(int index);
 
 private:
 	bool hasConnectedOAuthAccount(TargetAuthMode authMode) const;
 	void resetYouTubeStreamOptions();
-	void setYouTubeStreamOptions(QVector<YouTubeStreamOption> streams, bool preserveExistingKey);
+	void setYouTubeStreamOptions(QVector<YouTubeStreamOption> streams, bool preserveExistingKey,
+				    bool applySelection = true);
 
 	const PlatformPresetRegistry &platforms_;
 	QString targetId_;
@@ -89,6 +98,7 @@ private:
 	bool startWithAllValue_ = true;
 	bool serverFollowsPlatform_ = false;
 	bool loading_ = false;
+	bool refreshStreamsOnShow_ = false;
 	QLineEdit *name_ = nullptr;
 	QComboBox *platform_ = nullptr;
 	QComboBox *authMode_ = nullptr;
@@ -110,6 +120,8 @@ private:
 	QLineEdit *oauthClientSecret_ = nullptr;
 	QWidget *oauthClientSecretLabel_ = nullptr;
 	QPushButton *connectOAuthButton_ = nullptr;
+	QPushButton *refreshYouTubeStreamsButton_ = nullptr;
+	QPushButton *reuseYouTubeTemplateButton_ = nullptr;
 	QLabel *platformHint_ = nullptr;
 	QLineEdit *server_ = nullptr;
 	QPushButton *presetServerButton_ = nullptr;

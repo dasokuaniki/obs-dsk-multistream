@@ -233,10 +233,11 @@ void testOutputTargetHelpers()
 	verticalStatus.totalFrames = 60;
 	const auto both = combinedYouTubeTransport(horizontalStatus, verticalStatus);
 	check(both.transport == TransportState::Active && both.totalFrames == 110 &&
-	      both.platform == PlatformLiveState::NeedsManualStart, "dual YouTube combines both sending outputs");
+	      both.platform == PlatformLiveState::RtmpSignalOnly, "dual YouTube reports both feeds without assuming manual start");
 	verticalStatus.transport = TransportState::Failed;
 	const auto partial = combinedYouTubeTransport(horizontalStatus, verticalStatus);
-	check(runtimeTransportIsRunning(partial) && partial.transportMessage.contains(QStringLiteral("9:16: Failed")),
+	check(runtimeTransportIsRunning(partial) && partial.platform == PlatformLiveState::Unknown &&
+	      partial.transportMessage.contains(QStringLiteral("9:16: Failed")),
 	      "dual YouTube keeps the remaining route stoppable and reports the failed side");
 
 	OutputTarget disabledTarget = valid;

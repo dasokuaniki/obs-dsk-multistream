@@ -2574,11 +2574,14 @@ void OutputManager::maybeStartYouTubeBroadcast(const QString &targetId, quint64 
 		return;
 	const bool savedVertical = usesSavedYouTubeVerticalOutput(*target);
 	const bool savedHorizontal = usesSavedYouTubeHorizontalOutput(*target);
-	if (target->youtubeDualOutput || savedVertical || savedHorizontal || !youtubeDualParentId(targetId).isEmpty()) {
+	if (target->youtubeDualOutput || !youtubeDualParentId(targetId).isEmpty()) {
+		setRuntimePlatform(targetId, sessionSerial, PlatformLiveState::RtmpSignalOnly,
+				   QStringLiteral("Check both previews and the broadcast status in YouTube Studio."));
+		return;
+	}
+	if (savedVertical || savedHorizontal) {
 		setRuntimePlatform(targetId, sessionSerial, PlatformLiveState::NeedsManualStart,
-				   savedVertical || savedHorizontal
-					   ? QStringLiteral("Check the preview and start in YouTube Studio.")
-					   : QStringLiteral("Check both previews and start in YouTube Studio."));
+				   QStringLiteral("Check the preview and start in YouTube Studio."));
 		return;
 	}
 	if (!canContinuePlatformStart(*target, singleRuntimeStatus(targetId)))

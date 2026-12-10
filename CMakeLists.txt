@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28...3.30)
 
-project(obs-dsk-multistream VERSION 0.5.4 LANGUAGES CXX)
+project(obs-dsk-multistream VERSION 0.5.5 LANGUAGES CXX)
 
 # CMake 4.2 can mojibake the UTF-8 /showIncludes prefix from Japanese MSVC,
 # leaving Ninja with no header dependencies and stale incremental objects.
@@ -103,6 +103,7 @@ target_sources(
     src/core/output-signal-policy.hpp
     src/core/oauth-connector.cpp
     src/core/oauth-connector.hpp
+    src/core/oauth-youtube-template.cpp
     src/core/oauth-provider.cpp
     src/core/oauth-provider.hpp
     src/core/comment-viewer-contract.hpp
@@ -560,6 +561,11 @@ if(DSK_BUILD_TESTS)
     src/core/http-client.hpp
     src/core/oauth-connector.cpp
     src/core/oauth-connector.hpp
+    src/core/oauth-youtube-template.cpp
+    src/core/youtube-archive-rotation.cpp
+    src/core/youtube-archive-rotation.hpp
+    src/core/secret-store.cpp
+    src/core/secret-store.hpp
     src/core/youtube-stream-options.cpp
     src/core/youtube-stream-options.hpp
     src/ui/target-edit-dialog.cpp
@@ -574,6 +580,7 @@ if(DSK_BUILD_TESTS)
   endif()
   if(WIN32)
     target_compile_definitions(dsk-ui-smoke-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(dsk-ui-smoke-tests PRIVATE Advapi32)
   endif()
   set_target_properties(
     dsk-ui-smoke-tests

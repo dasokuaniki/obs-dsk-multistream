@@ -72,6 +72,10 @@ QString rowDetailText(const OutputTarget &target, const TargetRuntimeStatus &run
 	if (shouldSuppressIndependentTwitchTarget(target, suppressIndependentTwitch) && !isRunning(target, runtime))
 		return QStringLiteral("Handled by OBS Twitch Dual Format");
 	if (runtimeHasSession(runtime) || runtimeTransportIsRunning(runtime)) {
+		if (target.youtubeDualOutput && runtime.platform == PlatformLiveState::RtmpSignalOnly)
+			return localizedText("Stream.YouTubeDualSending", "Sending both feeds · Check YouTube Studio");
+		if (target.youtubeDualOutput)
+			return runtimeStatusDetail(target, runtime);
 		if (isYouTubeTarget(target) && runtimeTransportIsRunning(runtime) &&
 		    runtimePlatformIsWarning(runtime.platform)) {
 			switch (runtime.platform) {

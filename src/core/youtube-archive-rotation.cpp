@@ -215,4 +215,23 @@ QJsonObject youtubeReusedBroadcastInsertBody(const QJsonObject &completedBroadca
 	return youtubeBroadcastInsertBody(completedBroadcast, title, scheduledStartTimeUtc);
 }
 
+QJsonObject youtubeBroadcastTemplateInsertBody(const QJsonObject &completedBroadcast,
+					       const QString &scheduledStartTimeUtc)
+{
+	QJsonObject body = youtubeReusedBroadcastInsertBody(completedBroadcast, scheduledStartTimeUtc);
+	const QJsonObject sourceStatus = completedBroadcast.value(QStringLiteral("status")).toObject();
+	QJsonObject status = body.value(QStringLiteral("status")).toObject();
+	const QString privacy = sourceStatus.value(QStringLiteral("privacyStatus")).toString();
+	if (privacy != QStringLiteral("public") && privacy != QStringLiteral("unlisted"))
+		status.insert(QStringLiteral("privacyStatus"), QStringLiteral("private"));
+	body.insert(QStringLiteral("status"), status);
+
+	const QJsonObject previous = completedBroadcast.value(QStringLiteral("contentDetails")).toObject();
+	QJsonObject details = body.value(QStringLiteral("contentDetails")).toObject();
+	for (const QString &flag : {QStringLiteral("enableAutoStart"), QStringLiteral("enableAutoStop")})
+		details.insert(flag, previous.value(flag).toBool());
+	body.insert(QStringLiteral("contentDetails"), details);
+	return body;
+}
+
 } // namespace dsk

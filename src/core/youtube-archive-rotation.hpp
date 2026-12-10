@@ -34,4 +34,7 @@ QJsonObject youtubeMostRecentReusableCompletedBroadcast(
 QJsonObject youtubeReusedBroadcastInsertBody(const QJsonObject &completedBroadcast,
 					     const QString &scheduledStartTimeUtc);
 
+QJsonObject youtubeBroadcastTemplateInsertBody(const QJsonObject &completedBroadcast,
+					       const QString &scheduledStartTimeUtc);
+
 } // namespace dsk
