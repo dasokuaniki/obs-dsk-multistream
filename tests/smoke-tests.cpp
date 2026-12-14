@@ -1537,6 +1537,59 @@ void testYouTubeBroadcastSelection()
 		auto selected = youtubeTestBroadcast(id, QStringLiteral("stream-a"));
 		selected["status"] = QJsonObject{{"lifeCycleStatus", "ready"}, {"privacyStatus", "private"}};
 		selected["contentDetails"] = QJsonObject{{"boundStreamId", "stream-a"}, {"enableAutoStart", false}};
+		// Regression: a previous Multistream reservation used to prevent even
+		// looking up the event created by Comment Viewer.
+		auto other = selected;
+		other["id"] = "other";
+		other["contentDetails"] = QJsonObject{{"boundStreamId", "stream-b"}, {"enableAutoStart", false}};
+		const auto initial = [&](const QJsonArray &events, const QString &pin, const QString &viewer,
+					 bool force = false) {
+			return selectYouTubeStartCandidate(events, streams, "key-a", pin, viewer, force);
+		};
+		const auto replacementChoice = initial({selected}, "previous", id);
+		check(replacementChoice.state == YouTubeBroadcastSelectionState::Selected &&
+		      replacementChoice.broadcast.value("id") == id && replacementChoice.streamKey == "key-a",
+		      "a stale pin cannot hide a single usable private Viewer event on the saved key");
+		check(initial({selected}, id, {}).state == YouTubeBroadcastSelectionState::Selected &&
+		      initial({selected}, {}, {}).state == YouTubeBroadcastSelectionState::Selected,
+		      "a single matching reservation can start without the Viewer");
+		for (const auto &events : {QJsonArray{selected, other}, QJsonArray{other, selected}}) {
+			const auto choices = initial(events, "other", id);
+			check(choices.state == YouTubeBroadcastSelectionState::MultipleActiveBroadcasts &&
+			      choices.candidates.size() == 2 && choices.streamKey.isEmpty(),
+			      "neither a prepared nor a Viewer ID overrides multiple usable broadcasts");
+			YouTubeBroadcastReview dialog;
+			check(dialog.offer(choices.candidates, streams, "key-a").size() == 2 && dialog.approve(id) &&
+			      dialog.matches(selectYouTubeBroadcast(events, streams, "key-a", id,
+								     YouTubeBroadcastSelectionMode::Preflight)) &&
+			      !dialog.matches(selectYouTubeBroadcast(events, streams, "key-a", "other",
+								      YouTubeBroadcastSelectionMode::Preflight)),
+			      "a reviewed alternative is bound to its exact ID on recheck");
+		}
+		auto foreign = selected;
+		foreign["status"] = QJsonObject{{"lifeCycleStatus", "ready"}, {"privacyStatus", "public"}};
+		for (const auto &choice : {initial({foreign}, "previous", id), initial({other}, id, "other"),
+					   initial({selected}, {}, "not-listed"), initial({selected}, {}, id, true),
+					   initial({selected}, "previous", {})}) {
+			check(choice.state == YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable &&
+			      choice.candidates.size() == 1 && choice.streamKey.isEmpty(),
+			      "public, switched-key, missing or explicitly retired preferences require review");
+		}
+		check(initial({foreign}, id, {}).state == YouTubeBroadcastSelectionState::Selected,
+		      "an exact prepared reservation proceeds to the saved visibility and binding check");
+		auto unready = other;
+		unready["contentDetails"] = QJsonObject{};
+		check(initial({selected, unready, selected}, {}, id).state == YouTubeBroadcastSelectionState::Selected &&
+		      initial({selected, foreign}, {}, id).candidates.isEmpty(),
+		      "unbound events and duplicate pages do not add choices, contradictory copies block");
+		auto blocked = other;
+		blocked["id"] = "blocked";
+		blocked["status"] = QJsonObject{{"lifeCycleStatus", "live"}, {"privacyStatus", "private"}};
+		auto secondLive = blocked;
+		secondLive["id"] = "also-live";
+		check(initial({selected, blocked, secondLive}, {}, id).state == YouTubeBroadcastSelectionState::Selected &&
+		      initial({blocked, secondLive}, {}, {}).candidates.isEmpty(),
+		      "conflicting live bindings never appear as usable choices");
 		YouTubeBroadcastReview automatic;
 		const auto chosen = selectYouTubeBroadcast({selected}, streams, "key-a", {}, YouTubeBroadcastSelectionMode::Preflight);
 		check(automatic.rememberPrivate(chosen) && automatic.matches(chosen) && !automatic.confirmed(),

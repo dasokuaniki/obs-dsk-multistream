@@ -7,6 +7,7 @@ All notable user-facing changes are documented in this file.
 - Reuse the active OBS streaming video encoder for compatible OBS Main destinations. Start OBS first or use Start All with stream delay off. Separate scenes and vertical video keep their own encoders.
 - Choose OBS Main or a dedicated horizontal canvas for the horizontal leg of a paired YouTube destination. Keep the selected horizontal stream when switching a pair to horizontal only.
 - Enable the preview for new manual-start YouTube reservations. Recheck the intended event before starting and preserve recovery information across OBS restarts.
+- Check usable YouTube events before starting, including reservations created in DSK Comment Viewer. When several are available, choose the event before sending video.
 - Improve stream controls, destination names and access to OBS streaming settings.
 
 ## [0.5.5] - Public beta - 2026-12-10

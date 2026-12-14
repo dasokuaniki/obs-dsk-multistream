@@ -14,6 +14,7 @@
 #include "compat/obs-canvas-reconfigure.hpp"
 #endif
 
+#include <algorithm>
 #include <obs-frontend-api.h>
 #include <obs-module.h>
 #include <media-io/video-io.h>
@@ -2112,7 +2113,8 @@ void OutputManager::setRuntimePlatform(const QString &targetId, quint64 sessionS
 		auto *session = sessionForTarget(targetId);
 		if (session && session->youtubeReservation) {
 			if (session->youtubeReservation->exists() &&
-			    !session->youtubeReservation->consume(status.broadcastId, session->youtubeReview.confirmed()))
+			    !session->youtubeReservation->consume(status.broadcastId, session->youtubeReview.confirmed() ||
+								       session->youtubeReview.automaticallySelected()))
 				logWarning(QStringLiteral("Could not clear the confirmed YouTube reservation. Recheck before the next start."));
 			session->youtubeReservation.reset();
 		}
@@ -2534,7 +2536,7 @@ bool OutputManager::beginYouTubeStartPreflight(OutputTarget &target)
 			session->serial);
 		return false;
 	}
-	runtime.broadcastId = prepared.broadcastId();
+	runtime.broadcastId.clear();
 	setRuntimeTransport(target.id,
 			    session->serial,
 			    TransportState::Starting,
@@ -2558,8 +2560,7 @@ void OutputManager::resolveCommentViewerYouTubeBroadcastSelection(const QString 
 	Session *session = sessionForTarget(targetId);
 	if (!session || session->serial != sessionSerial || !session->youtubePreflight)
 		return;
-	TargetRuntimeStatus &runtime = ensureRuntimeStatus(targetId);
-	if (session->youtubeCommentViewerSelectionChecked || !runtime.broadcastId.trimmed().isEmpty() ||
+	if (session->youtubeCommentViewerSelectionChecked ||
 	    (session->youtubeReservation && session->youtubeReservation->selectionRequired())) {
 		maybeStartYouTubeBroadcast(targetId, sessionSerial);
 		return;
@@ -2576,11 +2577,9 @@ void OutputManager::resolveCommentViewerYouTubeBroadcastSelection(const QString 
 			return;
 		if (response.isSuccess()) {
 			const auto selection = parseCommentViewerYouTubeBroadcastSelection(response.body);
-			TargetRuntimeStatus &currentRuntime = ensureRuntimeStatus(targetId);
-			if (selection && currentRuntime.broadcastId.trimmed().isEmpty()) {
+			if (selection) {
 				currentSession->youtubeViewerBroadcastId = selection->broadcastId;
-				currentRuntime.broadcastId = selection->broadcastId;
-				logInfo(QStringLiteral("Using the YouTube broadcast prepared by DSK Comment Viewer for session %1.")
+				logInfo(QStringLiteral("Found a YouTube broadcast prepared by DSK Comment Viewer for session %1.")
 						.arg(sessionSerial));
 			}
 		}
@@ -2913,7 +2912,6 @@ void OutputManager::applyYouTubeBroadcastSelection(const QString &targetId, quin
 	Session *session = sessionForTarget(targetId);
 	if (!session || session->serial != sessionSerial || session->youtubeOperationInFlight ||
 	    session->youtubeOperationGeneration != selectionGeneration || !session->youtubeAwaitingSelection ||
-	    (session->youtubeReservation && !session->youtubeReservation->broadcastId().isEmpty()) ||
 	    !session->youtubeReview.approve(cleanBroadcastId))
 		return;
 
@@ -3580,31 +3578,36 @@ void OutputManager::processYouTubeBroadcastSelection(const QString &targetId, qu
 	const QString selectionStreamKey = session->youtubeResolvedStreamKey.isEmpty()
 					       ? target->streamKey
 					       : session->youtubeResolvedStreamKey;
-	const auto *prepared = session->youtubeReservation.get();
-	const bool pinned = prepared && !prepared->broadcastId().isEmpty();
-	const bool reviewing = prepared && prepared->selectionRequired();
+	auto *prepared = session->youtubeReservation.get();
+	const auto preparedId = prepared ? prepared->broadcastId() : QString();
+	const bool pinned = !preparedId.isEmpty();
 	const bool manual = session->youtubeReview.confirmed();
-	const bool viewer = session->youtubePreflight && !pinned && !reviewing && !manual &&
-			    !session->youtubeViewerBroadcastId.isEmpty();
-	QString preferredBroadcastId = runtimeStatusForTarget(targetId).broadcastId;
-	if (pinned)
-		preferredBroadcastId = prepared->broadcastId();
-	else if (session->youtubePreflight && !manual)
-		preferredBroadcastId = viewer ? session->youtubeViewerBroadcastId : QString();
-
-	const auto selection = selectYouTubeBroadcast(
-		broadcasts, streamsById, selectionStreamKey, preferredBroadcastId,
-		session->youtubePreflight ? YouTubeBroadcastSelectionMode::Preflight : YouTubeBroadcastSelectionMode::ActiveSignal,
-		reviewing && !manual);
+	const bool initial = session->youtubePreflight && !manual;
+	const auto &viewerId = session->youtubeViewerBroadcastId;
+	const QString preferredBroadcastId = initial ? (pinned ? preparedId : viewerId)
+						    : runtimeStatusForTarget(targetId).broadcastId;
+	auto selection = initial
+		? selectYouTubeStartCandidate(broadcasts, streamsById, selectionStreamKey, preparedId, viewerId,
+					      prepared && prepared->selectionRequired())
+		: selectYouTubeBroadcast(broadcasts, streamsById, selectionStreamKey, preferredBroadcastId,
+					 session->youtubePreflight ? YouTubeBroadcastSelectionMode::Preflight
+								   : YouTubeBroadcastSelectionMode::ActiveSignal);
+	const bool usingPrepared = pinned && preparedId == selection.broadcast.value(QStringLiteral("id")).toString();
+	if (initial && usingPrepared && !prepared->matches(selection.broadcast)) {
+		// A changed reservation must be reviewed again, even when it is the sole result.
+		selection.state = YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable;
+		selection.broadcast = {};
+		selection.streamKey.clear();
+	}
 	const auto state = selection.state;
 	const bool unavailable = state == YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable;
 	const bool retryPreferred = unavailable && shouldRetryYouTubePreferredBroadcastAfterRtmp(
 		session->youtubePreflight, session->youtubeSignalActiveAtMs > 0, attempt);
 	const bool sameKey = !selection.streamKey.isEmpty() && selection.streamKey == selectionStreamKey.trimmed();
 	const bool reviewed = manual || session->youtubeReview.automaticallySelected();
-	const bool changed = (pinned && (state != YouTubeBroadcastSelectionState::Selected ||
-					!prepared->matches(selection.broadcast) || !sameKey)) ||
-			     (reviewed && !session->youtubeReview.matches(selection));
+	const bool pinChanged = !session->youtubePreflight && pinned &&
+				(!usingPrepared || !prepared->matches(selection.broadcast) || !sameKey);
+	const bool changed = pinChanged || (reviewed && !session->youtubeReview.matches(selection));
 	// A different event can go live on this key between preflight and the
 	// first signal check, or while the selected event is testing.
 	const bool newConflict = !session->youtubePreflight && (pinned || reviewed) && !changed &&
@@ -3622,7 +3625,10 @@ void OutputManager::processYouTubeBroadcastSelection(const QString &targetId, qu
 
 	// A freshly bound Viewer event can lag behind the upcoming list. Never
 	// silently substitute another event or create a new one while it propagates.
-	if (viewer && unavailable && attempt < 2) {
+	if (initial && !viewerId.isEmpty() && attempt < 2 &&
+	    std::none_of(selection.candidates.cbegin(), selection.candidates.cend(), [&](const QJsonObject &event) {
+		    return event.value(QStringLiteral("id")).toString() == viewerId;
+	    })) {
 		completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
 		scheduleYouTubePoll(targetId, sessionSerial, operationGeneration, attempt + 1, 1000);
 		return;
@@ -3636,11 +3642,9 @@ void OutputManager::processYouTubeBroadcastSelection(const QString &targetId, qu
 		scheduleYouTubePoll(targetId, sessionSerial, operationGeneration, attempt + 1, 2000);
 		return;
 	}
-	const bool needsConfirmation = viewer && state == YouTubeBroadcastSelectionState::Selected &&
-				       (!sameKey || !youtubeBroadcastIsPrivate(selection.broadcast));
 	const bool multiple = state == YouTubeBroadcastSelectionState::MultipleActiveBroadcasts ||
 			      state == YouTubeBroadcastSelectionState::MultipleStreamKeyMatches;
-	if (multiple || unavailable || needsConfirmation) {
+	if (multiple || unavailable) {
 		resetTransientRetries();
 		completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
 		const auto choices = session->youtubeReview.offer(selection.candidates, streamsById, selectionStreamKey);
@@ -3708,8 +3712,15 @@ void OutputManager::processYouTubeBroadcastSelection(const QString &targetId, qu
 
 				resetTransientRetries();
 				completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
-				if (!pinned && !manual && !session->youtubeReview.rememberPrivate(selection)) {
+				if (!usingPrepared && !manual && !session->youtubeReview.rememberPrivate(selection)) {
 					setTargetApiWarning(targetId, QStringLiteral("YouTube broadcast start blocked: selected broadcast settings changed."), sessionSerial);
+					return;
+				}
+				// Retire the old pin only after a replacement passes the full preflight.
+				// Cancellation or a failed recheck leaves the saved reservation untouched.
+				if (pinned && (!usingPrepared || !prepared->matches(selection.broadcast) || !sameKey) &&
+				    !prepared->requireSelection()) {
+					setTargetApiWarning(targetId, QStringLiteral("YouTube broadcast start blocked: prepared reservation is busy or unconfirmed."), sessionSerial);
 					return;
 				}
 				session->youtubeResolvedStreamKey = selection.streamKey;

@@ -237,6 +237,42 @@ YouTubeBroadcastSelection selectYouTubeBroadcast(const QJsonArray &broadcasts,
 	return {};
 }
 
+YouTubeBroadcastSelection selectYouTubeStartCandidate(
+	const QJsonArray &broadcasts, const QHash<QString, QJsonObject> &streamsById,
+	const QString &targetStreamKey, const QString &preparedId, const QString &viewerId, bool requireSelection)
+{
+	// Force enumeration before considering either application's preferred ID.
+	const auto listing = selectYouTubeBroadcast(broadcasts, streamsById, targetStreamKey, {},
+						    YouTubeBroadcastSelectionMode::Preflight, true);
+	QVector<QJsonObject> usable;
+	for (const auto &event : listing.candidates) {
+		const auto key = streamKeyForBroadcast(event, streamsById);
+		if (approvalDigest(event, key).isEmpty())
+			continue;
+		const YouTubeBroadcastSelection candidate{YouTubeBroadcastSelectionState::Selected, event, {}, key};
+		if (youtubeStreamConflict(broadcasts, streamsById, candidate) == YouTubeStreamConflict::None)
+			usable.push_back(event);
+	}
+	if (usable.isEmpty())
+		return {listing.candidates.isEmpty() ? listing.state : YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable,
+			{}, {}, {}};
+	if (usable.size() > 1)
+		return {YouTubeBroadcastSelectionState::MultipleActiveBroadcasts, {}, usable, {}};
+
+	const auto &event = usable.first();
+	const auto id = event.value(QStringLiteral("id")).toString();
+	const bool prepared = id == preparedId;
+	const bool viewer = id == viewerId;
+	// Never silently follow an unrelated event during API propagation, or
+	// switch credentials or audience based on the local Viewer hint alone.
+	const bool missingViewer = !viewerId.isEmpty() && !viewer;
+	const bool unrelated = !preparedId.isEmpty() && !prepared && !viewer;
+	const bool changedKey = streamKeyForBroadcast(event, streamsById) != targetStreamKey.trimmed();
+	if (requireSelection || missingViewer || unrelated || changedKey || (!prepared && !youtubeBroadcastIsPrivate(event)))
+		return {YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable, {}, usable, {}};
+	return selectedBroadcastResult(event, usable, streamsById);
+}
+
 YouTubeStreamConflict youtubeStreamConflict(const QJsonArray &broadcasts,
 					    const QHash<QString, QJsonObject> &streamsById,
 					    const YouTubeBroadcastSelection &selection)

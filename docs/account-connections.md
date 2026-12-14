@@ -80,14 +80,26 @@ Opening Studio or closing the confirmation keeps the start check in place
 across restarts. A newly confirmed reservation replaces the previous start
 choice for that destination.
 
-Without a prepared event or an outstanding review, DSK can automatically
-select a single private broadcast on the saved stream. A valid selection
-from [DSK Comment Viewer](comment-viewer-integration.md) identifies a
-specific event and is subject to the same key and visibility checks. Other
-eligible events require explicit selection. If no upcoming or active event
+If several broadcasts are usable, DSK asks you to choose even when you
+prepared one of them in Multistream or [DSK Comment Viewer](comment-viewer-integration.md).
+A single matching Multistream reservation can proceed directly. A single
+private Viewer event on the saved stream can also proceed if an older
+reservation is unavailable. A different key, an unconfirmed audience or
+an outstanding review requires your confirmation. Canceling the picker
+leaves the earlier reservation intact.
+
+If no upcoming or active event
 exists and there is no pending selection, DSK can reuse a completed broadcast
 only when it was private and used the same saved stream. To create an event with
 different settings, use **Prepare a reservation**.
+
+### 作成済みのYouTube配信枠を使う（0.5.6以降）
+
+アーカイブ切替など、MultistreamがYouTube APIで開始する場合は、作成済みの枠を使うために「予約枠を準備」を押し直す必要はありません。配信先の編集画面にはキー名が表示され、配信枠は開始時に確認します。
+
+- 使用できる枠が複数あれば「YouTube配信枠を選択」でタイトル、開始予定日時、公開範囲を確認して選びます。
+- 準備した条件に一致する枠が1件ならそのまま進みます。以前の枠が使えなくても、コメントビューアーの枠が1件だけで、非公開かつ保存済みのキーと一致すればそのまま進みます。
+- キーの切り替えや未確認の公開範囲などは1件でも確認します。選択をキャンセルしても元の予約は残ります。横＋縦の配信は引き続きStudioで両方の映像を確認してください。
 
 <a id="obs-main-ja"></a>
 

@@ -59,6 +59,11 @@ YouTubeBroadcastSelection selectYouTubeBroadcast(const QJsonArray &broadcasts,
 							  YouTubeBroadcastSelectionMode::ActiveSignal,
 						  bool requireSelection = false);
 
+// Initial preflight only. A reviewed choice and an active signal stay bound to their exact ID.
+YouTubeBroadcastSelection selectYouTubeStartCandidate(
+	const QJsonArray &broadcasts, const QHash<QString, QJsonObject> &streamsById,
+	const QString &targetStreamKey, const QString &preparedId, const QString &viewerId, bool requireSelection);
+
 bool youtubeBroadcastIsPrivate(const QJsonObject &broadcast);
 
 enum class YouTubeStreamConflict { None, AutoStart, Live, Unverified };
