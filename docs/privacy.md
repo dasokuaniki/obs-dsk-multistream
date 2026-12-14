@@ -21,6 +21,14 @@ The plugin processes data only for features the user configures or invokes:
   reads their status and binding, binds or transitions the broadcast selected by
   the user, and, when the optional 11 h 30 min archive rotation is enabled,
   creates and starts the next broadcast using the current broadcast settings.
+- When you prepare a YouTube reservation, DSK keeps local recovery and start
+  records under `youtube-reservations` in the plugin configuration directory.
+  These can include the scheduled time, a title hash, hashed stream identifiers,
+  the broadcast ID, visibility, the Auto-start choice and an operation identifier.
+  They can also indicate that the user must select an event again. They exclude
+  stream keys and OAuth credentials. A start record can outlive the confirmation
+  dialog to verify the intended broadcast after an OBS restart. A temporary
+  digest used to recheck a manual selection stays in memory for that session.
 - Optional DSK Comment Viewer integration communicates only with
   `127.0.0.1:17321` on the same computer. The integration does not transfer chat
   messages, OAuth tokens, or stream keys.

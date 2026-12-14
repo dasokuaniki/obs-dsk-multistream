@@ -5,6 +5,7 @@
 #include "ui/layout-widget-utils.hpp"
 #include "ui/neutral-platform-badge.hpp"
 #include "ui/target-edit-dialog.hpp"
+#include "ui/stream-display-text.hpp"
 #include "ui/vertical-toolbar-widget.hpp"
 
 #include <QApplication>
@@ -12,10 +13,15 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTimeEdit>
+#include <QDesktopServices>
+#include <QDialogButtonBox>
+#include <QDir>
 #include <QEvent>
+#include <QFile>
 #include <QFormLayout>
 #include <QLabel>
 #include <QImage>
+#include <QInputDialog>
 #include <QJsonDocument>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -27,6 +33,7 @@
 #include <QScrollArea>
 #include <QStyle>
 #include <QString>
+#include <QTextBrowser>
 #include <QToolButton>
 #include <QUrlQuery>
 #include <QTimer>
@@ -35,6 +42,8 @@
 
 #include <algorithm>
 #include <iostream>
+#include <optional>
+#include <utility>
 
 namespace {
 
@@ -106,7 +115,7 @@ void testTargetEditDialogAddDefaults()
 		if (streamKey)
 			check(streamKey->placeholderText() == "Enter stream key", "custom target asks for a stream key");
 		if (platformHint)
-			check(platformHint->text().contains("supplied by the platform"),
+			check(!platformHint->isHidden() && platformHint->text().contains("supplied by the platform"),
 			      "custom target explains where to get its RTMP URL");
 	}
 }
@@ -167,11 +176,7 @@ void testIndependentCanvasOutputSelection()
 		qputenv("DSK_UI_TEST_LOCALE", locale);
 		dsk::TargetEditDialog dialog(platforms);
 		dialog.setNewTargetDefaults(QStringLiteral("canvas-choice"));
-		QComboBox *outputs = nullptr;
-		for (auto *combo : dialog.findChildren<QComboBox *>()) {
-			if (combo->findData(QStringLiteral("dsk-horizontal-canvas")) >= 0)
-				outputs = combo;
-		}
+		auto *outputs = dialog.findChild<QComboBox *>(QStringLiteral("dskOutputDirection"));
 		check(outputs != nullptr, "destination editor offers the independent horizontal canvas");
 		if (!outputs)
 			continue;
@@ -209,6 +214,7 @@ void testTargetEditDialogLocalizationAndAdvancedSettings()
 
 	qputenv("DSK_UI_TEST_LOCALE", QByteArrayLiteral("ja-JP"));
 	dsk::TargetEditDialog japaneseDialog(platforms);
+	japaneseDialog.setNewTargetDefaults(QStringLiteral("japanese-setup"));
 	auto *japaneseIntro = japaneseDialog.findChild<QLabel *>(QStringLiteral("dskTargetIntro"));
 	auto *japaneseAdvanced =
 		japaneseDialog.findChild<QToolButton *>(QStringLiteral("dskAdvancedSettingsToggle"));
@@ -229,6 +235,32 @@ void testTargetEditDialogLocalizationAndAdvancedSettings()
 	auto *japanesePlatformHint =
 		japaneseDialog.findChild<QLabel *>(QStringLiteral("dskPlatformHint"));
 
+	check(dsk::validationMessageForDisplay(QStringLiteral("Select two different YouTube stream keys for horizontal and vertical.")) ==
+		      QStringLiteral("横用と縦用に、別々のYouTube配信キーを選んでください。"),
+	      "Japanese horizontal and vertical validation gives the corrective action");
+	check(dsk::streamDetailForDisplay(QStringLiteral("16:9: RTMP sending / 9:16: Reconnecting")) ==
+		      QStringLiteral("横：映像を送信中／縦：再接続中"),
+	      "Japanese runtime detail localizes each horizontal and vertical output");
+	check(dsk::streamDetailForDisplay(QStringLiteral("16:9: Idle / 9:16: Failed: Failed to create video encoder.")) ==
+		      QStringLiteral("横：停止済み／縦：映像エンコーダーを起動できませんでした。出力設定を確認してください。"),
+	      "Japanese dual output identifies the failed side and gives the actionable error");
+	check(dsk::streamDetailForDisplay(QStringLiteral("9:16: Stream key is empty.")) ==
+		      QStringLiteral("縦：配信キーを入力してください。"),
+	      "Japanese dual output localizes vertical preflight errors before either output starts");
+	check(dsk::oauthErrorForDisplay(QStringLiteral("Could not listen on http://localhost:17371/callback: Address in use")).contains(
+		      QStringLiteral("ログインに使うポートを開けませんでした")),
+	      "Japanese login errors distinguish an unavailable callback port");
+	check(dsk::streamDetailForDisplay(QStringLiteral("Reconnecting in 4 sec")) ==
+		      QStringLiteral("4秒後に再接続します"),
+	      "Japanese reconnect countdown retains the actual delay");
+	check(dsk::streamErrorForDisplay(QStringLiteral("Connection failed. test detail")) ==
+		      QStringLiteral("配信サーバーに接続できませんでした。詳細：test detail"),
+	      "Japanese connection errors keep the technical detail after the translated summary");
+	check(dsk::oauthErrorForDisplay(QStringLiteral("OAuth login timed out. Start the login again.")) ==
+		      QStringLiteral("ログインの制限時間を過ぎました。もう一度ログインしてください。"),
+	      "Japanese OAuth timeout tells the user to sign in again");
+	check(japanesePlatformHint && japanesePlatformHint->isHidden(),
+	      "destinations with a server preset do not repeat the server guidance");
 	check(japaneseDialog.windowTitle() == QStringLiteral("配信先を編集"),
 	      "Japanese environment localizes the target editor title");
 	check(japaneseIntro && japaneseIntro->text().contains(QStringLiteral("配信先を1つ設定")),
@@ -282,7 +314,8 @@ void testTargetEditDialogLocalizationAndAdvancedSettings()
 		      japaneseVideoEncoder->itemText(0) == QStringLiteral("自動（推奨・H.264）"),
 	      "Japanese environment uses an unambiguous automatic encoder label");
 	check(japaneseVideoEncoder &&
-		      japaneseVideoEncoder->toolTip().contains(QStringLiteral("DSK専用の別エンコーダー")),
+		      japaneseVideoEncoder->toolTip().contains(QStringLiteral("DSK専用の別エンコーダー")) &&
+		      japaneseVideoEncoder->toolTip().contains(QStringLiteral("OBS標準配信")),
 	      "Japanese encoder help explains that DSK creates a separate encoder");
 	if (japaneseAdvanced)
 		japaneseAdvanced->setChecked(true);
@@ -309,7 +342,8 @@ void testTargetEditDialogLocalizationAndAdvancedSettings()
 		      !englishVideoEncoder->itemText(0).contains(QStringLiteral("OBS"), Qt::CaseInsensitive),
 	      "automatic encoder label removes the misleading OBS wording");
 	check(englishVideoEncoder &&
-		      englishVideoEncoder->toolTip().contains(QStringLiteral("separate DSK encoder")),
+		      englishVideoEncoder->toolTip().contains(QStringLiteral("separate DSK encoder")) &&
+		      englishVideoEncoder->toolTip().contains(QStringLiteral("reuses compatible live OBS video")),
 	      "English encoder help explains that DSK creates a separate encoder");
 }
 
@@ -1072,13 +1106,38 @@ void testYouTubeDualOutput()
 	dsk::OutputTarget dual;
 	dialog.fillTarget(dual);
 	check(dialog.validateForSave(&error) && dual.youtubeDualOutput &&
-	      dual.encoderGroup == dsk::EncoderGroup::DskHorizontalCanvas &&
+	      dual.encoderGroup == dsk::EncoderGroup::DskHorizontal && dual.useSharedEncoder &&
 	      dual.streamKey == QStringLiteral("fixture-h") && dual.youtubeVerticalKey == QStringLiteral("fixture-v"),
-	      "one YouTube destination saves two chosen keys and the horizontal and vertical mode");
+	      "new dual output defaults to the shared OBS Main route with both selected keys");
 	dialog.setTarget(dual);
 	check(direction->currentData().toString() == QStringLiteral("youtube-dual") && dialog.validateForSave(&error),
 	      "editing a previously saved dual destination keeps its setup");
+	auto *horizontalSource = dialog.findChild<QComboBox *>(QStringLiteral("dskYouTubeDualHorizontalSource"));
+	check(horizontalSource && !horizontalSource->isHidden(), "dual output exposes the horizontal video source");
+	if (horizontalSource) {
+		auto *form = dialog.findChild<QFormLayout *>(QStringLiteral("dskTargetBasicForm"));
+		int directionRow = -1, sourceRow = -1, primaryRow = -1, verticalRow = -1;
+		QFormLayout::ItemRole role;
+		if (form) {
+			form->getWidgetPosition(direction, &directionRow, &role);
+			form->getWidgetPosition(horizontalSource, &sourceRow, &role);
+			form->getWidgetPosition(primary, &primaryRow, &role);
+			form->getWidgetPosition(vertical, &verticalRow, &role);
+		}
+		check(directionRow >= 0 && directionRow + 1 == sourceRow && sourceRow < primaryRow && primaryRow < verticalRow,
+		      "dual output shows its direction and source before the stream keys");
+		check(horizontalSource->currentData().toString() == QStringLiteral("dsk-horizontal"),
+		      "saved OBS Main route is retained when reopening the dual destination");
+		horizontalSource->setCurrentIndex(horizontalSource->findData(QStringLiteral("dsk-horizontal-canvas")));
+		const auto separate = dialog.acceptedTarget();
+		check(separate.youtubeDualOutput && separate.encoderGroup == dsk::EncoderGroup::DskHorizontalCanvas &&
+		      dialog.validateForSave(&error), "dedicated DSK Horizontal remains selectable");
+		dialog.setTarget(separate);
+		check(horizontalSource->currentData().toString() == QStringLiteral("dsk-horizontal-canvas") &&
+		      dialog.validateForSave(&error), "a saved dedicated canvas continues to use the chosen layout");
+	}
 	direction->setCurrentIndex(direction->findData(QStringLiteral("dsk-vertical")));
+	check(!horizontalSource || horizontalSource->isHidden(), "single-output modes hide the dual horizontal source");
 	dsk::OutputTarget single;
 	dialog.fillTarget(single);
 	check(!single.youtubeDualOutput && single.encoderGroup == dsk::EncoderGroup::DskVertical &&
@@ -1143,6 +1202,7 @@ void testSavedYouTubeStreamRefresh()
 	check(dialog.acceptedTarget().youtubeVerticalKey == QStringLiteral("next-vertical"),
 	      "an explicit selection can replace the saved vertical key");
 
+	const auto successfulRefresh = result;
 	result.youtubeStreams.clear();
 	result.errorMessage = QStringLiteral("Saved authorization rejected");
 	result.youtubeLoginRequired = true;
@@ -1153,6 +1213,64 @@ void testSavedYouTubeStreamRefresh()
 	      dialog.acceptedTarget().youtubeVerticalKey == QStringLiteral("next-vertical"),
 	      "failed list refresh preserves the options, connection and unsaved changes");
 
+	auto partial = successfulRefresh;
+	partial.youtubeStreams.removeLast();
+	partial.youtubeStreamLookupWarning = QStringLiteral("Page two failed");
+	QMetaObject::invokeMethod(&dialog, "handleOAuthFinished", Qt::DirectConnection,
+				  Q_ARG(dsk::OAuthConnectionResult, partial));
+	check(vertical->count() == 4 && vertical->currentIndex() == 3 &&
+	      dialog.acceptedTarget().youtubeVerticalKey == QStringLiteral("next-vertical"),
+	      "a partial page cannot replace an unsaved vertical choice with the original key");
+	auto refreshed = successfulRefresh;
+	refreshed.youtubeStreams.swapItemsAt(1, 2);
+	const auto refreshList = [&]() {
+		QMetaObject::invokeMethod(&dialog, "handleOAuthFinished", Qt::DirectConnection,
+					  Q_ARG(dsk::OAuthConnectionResult, refreshed));
+	};
+	refreshList();
+	check(vertical->currentIndex() == 2 && dialog.acceptedTarget().youtubeVerticalKey == QStringLiteral("next-vertical"),
+	      "a reordered list retains the unsaved selection by key");
+	for (int state = 0; state < 3; ++state) {
+		auto saved = input;
+		if (state == 1) {
+			saved.youtubeVerticalKey.clear();
+			saved.youtubeVerticalKeyRef = QStringLiteral("unowned-vertical-fixture");
+		} else if (state == 2) {
+			saved.youtubeVerticalServer.clear();
+			saved.youtubeVerticalKey.clear();
+		}
+		dialog.setTarget(saved);
+		refreshList();
+		vertical->setCurrentIndex(2);
+		const auto replacement = dialog.acceptedTarget();
+		check(replacement.youtubeVerticalServer == refreshed.youtubeStreams[1].serverUrl &&
+		      replacement.youtubeVerticalKey == QStringLiteral("next-vertical") && replacement.youtubeVerticalKeyRef.isEmpty(),
+		      "a replacement never carries a previous key reference");
+		refreshList();
+		const auto first = vertical->itemText(0);
+		vertical->setCurrentIndex(0);
+		const auto restored = dialog.acceptedTarget();
+		check(restored.youtubeVerticalKey == saved.youtubeVerticalKey &&
+		      restored.youtubeVerticalKeyRef == saved.youtubeVerticalKeyRef &&
+		      restored.youtubeVerticalServer == saved.youtubeVerticalServer && dialog.validateForSave() == (state != 2) &&
+		      first.contains(state == 2 ? QStringLiteral("Select the vertical") : QStringLiteral("Keep saved")),
+		      "returning to the first entry restores exactly the saved stream or the empty prompt");
+		vertical->setCurrentIndex(2);
+		refreshed.youtubeStreams.removeAt(1);
+		refreshList();
+		const auto missing = dialog.acceptedTarget();
+		check(vertical->currentIndex() == 0 && missing.youtubeVerticalKey == saved.youtubeVerticalKey &&
+		      missing.youtubeVerticalKeyRef == saved.youtubeVerticalKeyRef && missing.youtubeVerticalServer == saved.youtubeVerticalServer,
+		      "a missing selection after refresh cannot stay active behind the saved entry");
+		check(!dialog.validateForSave(), "a disappeared unsaved choice needs explicit reselection, even when a saved vertical exists");
+		refreshList();
+		check(!dialog.validateForSave(), "a repeated refresh cannot silently confirm the saved vertical stream");
+		vertical->setCurrentIndex(1);
+		vertical->setCurrentIndex(0);
+		check(dialog.validateForSave() == (state != 2), "explicitly choosing the saved vertical entry releases the selection hold");
+		refreshed.youtubeStreams.insert(1, successfulRefresh.youtubeStreams[2]);
+	}
+
 	input.oauthRefreshToken.clear();
 	input.oauthRefreshTokenRef = QStringLiteral("unowned-fixture-reference");
 	dialog.setTarget(input);
@@ -1162,13 +1280,11 @@ void testSavedYouTubeStreamRefresh()
 	      "opening the editor attempts a silent refresh and rejects an unowned reference without contacting Google");
 }
 
-void testYouTubeTemplateRequestFlow()
-{
-	using namespace dsk;
+struct YouTubeReservationFixture {
 	const QString eventId = QStringLiteral("newTest0001");
 	const QString streamId = QStringLiteral("reusable-horizontal");
 	const QString fixtureKey = QStringLiteral("fixture-stream-key");
-	const QString schedule = QDateTime::currentDateTimeUtc().addSecs(1800).toString(Qt::ISODate);
+	const QString schedule = QDateTime::currentDateTimeUtc().addSecs(1800).toString(QStringLiteral("yyyy-MM-dd'T'HH:mm':00Z'"));
 	const QJsonObject previous{
 		{QStringLiteral("id"), QStringLiteral("oldTest0001")},
 		{QStringLiteral("snippet"), QJsonObject{
@@ -1191,18 +1307,48 @@ void testYouTubeTemplateRequestFlow()
 				{QStringLiteral("rtmpsIngestionAddress"), QStringLiteral("rtmps://a.rtmps.youtube.com/live2")}}}}},
 		{QStringLiteral("contentDetails"), QJsonObject{{QStringLiteral("isReusable"), true}}},
 	};
-	const auto list = [](const QJsonObject &item) {
-		return QJsonObject{{QStringLiteral("items"), QJsonArray{item}}};
-	};
 	const QJsonObject savedStatus{{QStringLiteral("privacyStatus"), QStringLiteral("private")}};
-	const auto targetResponse = [&](bool autoStart, bool bind) {
+
+	static QJsonObject list(const QJsonObject &item)
+	{
+		return QJsonObject{{QStringLiteral("items"), QJsonArray{item}}};
+	}
+
+	QJsonObject targetResponse(bool autoStart, bool bind) const
+	{
 		QJsonObject details{{QStringLiteral("enableAutoStart"), autoStart}};
 		if (bind)
 			details.insert(QStringLiteral("boundStreamId"), streamId);
 		return QJsonObject{{QStringLiteral("id"), eventId},
 				   {QStringLiteral("status"), savedStatus},
 				   {QStringLiteral("contentDetails"), details}};
-	};
+	}
+
+	dsk::OutputTarget destination() const
+	{
+		dsk::OutputTarget target;
+		target.platformId = QStringLiteral("youtube");
+		target.authMode = dsk::TargetAuthMode::YouTubeOAuth;
+		target.oauthClientId = QStringLiteral("fixture-client");
+		target.oauthClientSecret = QStringLiteral("fixture-secret");
+		target.oauthRefreshToken = QStringLiteral("fixture-refresh");
+		target.id = QStringLiteral("reservation-fixture");
+		target.streamKey = fixtureKey;
+		target.serverUrl = QStringLiteral("rtmps://a.rtmps.youtube.com/live2");
+		target.youtubeVerticalServer = target.serverUrl;
+		return target;
+	}
+
+	void testRequestFlow() const;
+	void testManualStart() const;
+	void testStartChecks() const;
+	void testRecoveryOwnership() const;
+	void testEditorLock() const;
+};
+
+void YouTubeReservationFixture::testRequestFlow() const
+{
+	using namespace dsk;
 	for (const auto expected : {YouTubeTemplateOutcome::Created, YouTubeTemplateOutcome::StreamUnavailable,
 				    YouTubeTemplateOutcome::CreateUnconfirmed, YouTubeTemplateOutcome::BindingUnconfirmed,
 				    YouTubeTemplateOutcome::KeyConflict, YouTubeTemplateOutcome::AutoStartUnconfirmed,
@@ -1219,7 +1365,8 @@ void testYouTubeTemplateRequestFlow()
 		bool finished = false;
 		int idleChecks = 0;
 		int upcomingChecks = 0;
-		int recoveryCandidates = 0;
+		enum class Matches { None, OtherKey, TwoUnbound, Rebound, Mixed, WrongTitle, WrongTitleAndUnbound, Drift, Public, Unique };
+		auto recoveryCandidates = Matches::None;
 		int exactReservationLookups = 0;
 		QString expectedKnownId = eventId;
 		bool duplicateReply = false;
@@ -1244,11 +1391,25 @@ void testYouTubeTemplateRequestFlow()
 				result = list(current);
 			} else if (request.method == "GET" && path.endsWith(QStringLiteral("/liveBroadcasts"))) {
 				const auto filter = query.queryItemValue(QStringLiteral("broadcastStatus"));
-				if (query.hasQueryItem(QStringLiteral("id"))) {
+				if (query.hasQueryItem(QStringLiteral("id")) &&
+				    query.queryItemValue(QStringLiteral("part")).contains(QStringLiteral("contentDetails")) &&
+				    !query.queryItemValue(QStringLiteral("part")).contains(QStringLiteral("snippet"))) {
+					check(query.queryItemValue(QStringLiteral("id")) == eventId && idleChecks == 2 &&
+					      writes == QStringList{QStringLiteral("create"), QStringLiteral("bind")},
+					      "the bound event is checked directly before enabling auto-start");
+					result = list(targetResponse(false, true));
+				} else if (query.hasQueryItem(QStringLiteral("id"))) {
 					++exactReservationLookups;
 					check(query.queryItemValue(QStringLiteral("id")) == expectedKnownId,
 					      "reopening checks only the recovered video ID, independent of its lifecycle status");
-					result = list(QJsonObject{{QStringLiteral("id"), expectedKnownId}});
+					check(query.queryItemValue(QStringLiteral("part")).contains(QStringLiteral("status")) &&
+					      query.queryItemValue(QStringLiteral("part")).contains(QStringLiteral("contentDetails")),
+					      "known-ID recovery rechecks visibility, stream and Auto-start");
+					auto known = targetResponse(expected == YouTubeTemplateOutcome::Created, !abandonBind);
+					known.insert(QStringLiteral("id"), expectedKnownId);
+					result = list(known);
+				} else if (filter == QStringLiteral("active")) {
+					result["items"] = QJsonArray{};
 				} else if (filter == QStringLiteral("completed")) {
 					result = list(previous);
 				} else {
@@ -1267,21 +1428,30 @@ void testYouTubeTemplateRequestFlow()
 							{QStringLiteral("scheduledStartTime"), conflict ? QDateTime::currentDateTimeUtc().addDays(1).toString(Qt::ISODate) : schedule},
 							{QStringLiteral("title"), QStringLiteral("Previous fixture")}});
 						result = list(reservation);
-					} else if (recoveryCandidates > 0) {
-						const auto candidate = [&](const QString &id, const QString &key) {
+					} else if (recoveryCandidates != Matches::None) {
+						const auto candidate = [&](const QString &id, const QString &key, bool wrongTitle = false) {
 							return QJsonObject{{QStringLiteral("id"), id},
 								{QStringLiteral("snippet"), QJsonObject{
-									{QStringLiteral("scheduledStartTime"), schedule},
-									{QStringLiteral("title"), QStringLiteral("Previous fixture")}}},
-								{QStringLiteral("contentDetails"), QJsonObject{{QStringLiteral("boundStreamId"), key}}}};
+									{QStringLiteral("scheduledStartTime"), QDateTime::fromString(schedule, Qt::ISODate).addSecs(recoveryCandidates == Matches::Drift ? 7 : 0).toString(Qt::ISODate)},
+									{QStringLiteral("title"), wrongTitle ? QStringLiteral("Another show") : QStringLiteral("Previous fixture")}}},
+								{QStringLiteral("status"), recoveryCandidates == Matches::Public
+									? QJsonObject{{QStringLiteral("privacyStatus"), QStringLiteral("public")}} : savedStatus},
+								{QStringLiteral("contentDetails"), QJsonObject{{QStringLiteral("boundStreamId"), key},
+													    {QStringLiteral("enableAutoStart"), false}}}};
 						};
 						QJsonArray candidates{candidate(QStringLiteral("oldTest0002"), QStringLiteral("another-key"))};
-						if (recoveryCandidates >= 2)
+						if (recoveryCandidates == Matches::TwoUnbound || recoveryCandidates == Matches::Mixed ||
+						    recoveryCandidates == Matches::WrongTitleAndUnbound || recoveryCandidates == Matches::Drift)
 							candidates.append(candidate(QStringLiteral("oldTest0003"), {}));
-						if (recoveryCandidates == 2)
+						if (recoveryCandidates == Matches::Rebound)
+							candidates.append(candidate(QStringLiteral("oldTest0003"), streamId));
+						if (recoveryCandidates == Matches::TwoUnbound || recoveryCandidates == Matches::Rebound)
 							candidates.append(candidate(QStringLiteral("oldTest0004"), {}));
-						if (recoveryCandidates == 3)
+						if (recoveryCandidates == Matches::Mixed || recoveryCandidates == Matches::Public ||
+						    recoveryCandidates == Matches::Unique)
 							candidates.append(candidate(QStringLiteral("oldTest0005"), streamId));
+						if (recoveryCandidates == Matches::WrongTitle || recoveryCandidates == Matches::WrongTitleAndUnbound)
+							candidates.append(candidate(QStringLiteral("oldTest0006"), streamId, true));
 						result.insert(QStringLiteral("items"), candidates);
 					}
 				}
@@ -1351,13 +1521,7 @@ void testYouTubeTemplateRequestFlow()
 			outcomeId = id;
 			finished = true;
 		});
-		OutputTarget target;
-		target.platformId = QStringLiteral("youtube");
-		target.authMode = TargetAuthMode::YouTubeOAuth;
-		target.oauthClientId = QStringLiteral("fixture-client");
-		target.oauthClientSecret = QStringLiteral("fixture-secret");
-		target.oauthRefreshToken = QStringLiteral("fixture-refresh");
-		target.streamKey = fixtureKey;
+		const auto target = destination();
 		check(connector->prepareYouTubeTemplate(target) && inspected && !finished && writes.isEmpty(),
 		      "loading the reusable settings does not create or bind a reservation");
 		if (expected == YouTubeTemplateOutcome::Created) {
@@ -1369,7 +1533,7 @@ void testYouTubeTemplateRequestFlow()
 			check(blocked == YouTubeTemplateOutcome::ReservationBusy && writes.isEmpty(),
 			      "a concurrent window cannot bypass the reservation lock before the user confirms");
 		}
-		connector->createYouTubeTemplate(QDateTime::fromString(schedule, Qt::ISODate));
+		connector->createYouTubeTemplate(QDateTime::fromString(schedule, Qt::ISODate).addMSecs(43765));
 		check(finished, "the confirmed template operation finishes");
 		if (expected == YouTubeTemplateOutcome::Created)
 			check(outcomeId == eventId && writes == QStringList{QStringLiteral("create"), QStringLiteral("bind"), QStringLiteral("enable")},
@@ -1420,6 +1584,11 @@ void testYouTubeTemplateRequestFlow()
 			}
 		}
 		if (expected == YouTubeTemplateOutcome::CreateUnconfirmed) {
+			{
+				YouTubeStartReservation start;
+				check(start.open(state.path(), target.id) && start.pending() && !start.matches(targetResponse(false, true)),
+				      "an insert with a lost reply blocks preflight even when another event is ready");
+			}
 			connector.reset();
 			OAuthConnector reopened(nullptr, sender, state.path());
 			YouTubeTemplateOutcome recovery = YouTubeTemplateOutcome::LookupFailed;
@@ -1428,18 +1597,44 @@ void testYouTubeTemplateRequestFlow()
 				recovery = outcome;
 				outcomeId = id;
 			});
-			recoveryCandidates = 1;
+			recoveryCandidates = Matches::OtherKey;
 			reopened.prepareYouTubeTemplate(target);
 			check(recovery == YouTubeTemplateOutcome::PendingNotFound && writes.size() == 1,
 			      "a reservation on a different key cannot clear the pending write");
-			recoveryCandidates = 2;
+			recoveryCandidates = Matches::TwoUnbound;
 			reopened.prepareYouTubeTemplate(target, YouTubeReservationReview::Missing);
 			check(recovery == YouTubeTemplateOutcome::PendingAmbiguous && outcomeId.isEmpty() && writes.size() == 1,
 			      "two unbound matches require Studio confirmation");
-			recoveryCandidates = 3;
+			recoveryCandidates = Matches::Rebound;
+			reopened.prepareYouTubeTemplate(target, YouTubeReservationReview::Ambiguous);
+			check(recovery == YouTubeTemplateOutcome::PendingAmbiguous && outcomeId.isEmpty() &&
+			      reopened.youtubeReservationCandidates().size() == 2 && writes.size() == 1,
+			      "the same IDs and titles with a changed binding invalidate a previous Studio review");
+			for (const auto matches : {Matches::WrongTitleAndUnbound, Matches::WrongTitle, Matches::Mixed}) {
+				recoveryCandidates = matches;
+				reopened.prepareYouTubeTemplate(target, YouTubeReservationReview::Ambiguous);
+				check(recovery == YouTubeTemplateOutcome::PendingAmbiguous && outcomeId.isEmpty() && writes.size() == 1 &&
+				      reopened.youtubeReservationCandidates().size() == (matches == Matches::WrongTitle ? 1 : 2) &&
+				      exactReservationLookups == 0,
+				      "a conflicting title or changed set of candidates requires a new review without persisting an ID");
+			}
+			recoveryCandidates = Matches::Public;
+			reopened.prepareYouTubeTemplate(target);
+			check(recovery == YouTubeTemplateOutcome::PendingAmbiguous && outcomeId.isEmpty() &&
+			      exactReservationLookups == 0 && writes.size() == 1,
+			      "a public lookalike does not become the recovered ID for a private reservation");
+			recoveryCandidates = Matches::Drift;
+			reopened.prepareYouTubeTemplate(target);
+			check(recovery == YouTubeTemplateOutcome::PendingAmbiguous && outcomeId.isEmpty() &&
+			      exactReservationLookups == 0 && writes.size() == 1,
+			      "an unbound same-title event seven seconds later is never recorded as the expected ID");
+			recoveryCandidates = Matches::Unique;
+			reopened.prepareYouTubeTemplate(target, YouTubeReservationReview::Ambiguous);
+			check(recovery == YouTubeTemplateOutcome::PendingAmbiguous && outcomeId.isEmpty() &&
+			      exactReservationLookups == 0, "a newly appearing single candidate requires renewed review");
 			reopened.prepareYouTubeTemplate(target);
 			check(recovery == YouTubeTemplateOutcome::RecoveredReservation && outcomeId == QStringLiteral("oldTest0005") &&
-			      writes.size() == 1, "reconciliation prefers a match on the exact stream over an unbound title match");
+			      writes.size() == 1, "a unique match on exact time, title and stream recovers the original reservation");
 			expectedKnownId = QStringLiteral("oldTest0005");
 			reopened.prepareYouTubeTemplate(target);
 			check(recovery == YouTubeTemplateOutcome::RecoveredReservation && outcomeId == expectedKnownId &&
@@ -1447,7 +1642,7 @@ void testYouTubeTemplateRequestFlow()
 			reopened.acknowledgeYouTubeReservation(expectedKnownId);
 			check(recovery == YouTubeTemplateOutcome::PendingCleared && writes.size() == 1,
 			      "confirming the existing video clears the record without another insert");
-			recoveryCandidates = 0;
+			recoveryCandidates = Matches::None;
 			duplicateReply = true;
 			reopened.prepareYouTubeTemplate(target);
 			reopened.createYouTubeTemplate(QDateTime::fromString(schedule, Qt::ISODate));
@@ -1459,7 +1654,7 @@ void testYouTubeTemplateRequestFlow()
 			      "confirming an empty Studio slot clears local state without submitting a new reservation");
 			reopened.prepareYouTubeTemplate(target);
 			reopened.createYouTubeTemplate(QDateTime::fromString(schedule, Qt::ISODate));
-			recoveryCandidates = 2;
+			recoveryCandidates = Matches::TwoUnbound;
 			reopened.prepareYouTubeTemplate(target);
 			check(recovery == YouTubeTemplateOutcome::PendingAmbiguous && writes.size() == 3,
 			      "ambiguous results retain the record and offer a manual Studio check");
@@ -1468,6 +1663,937 @@ void testYouTubeTemplateRequestFlow()
 			      "manual review clears an ambiguous record without modifying any of the matching videos");
 		}
 	}
+}
+
+void YouTubeReservationFixture::testRecoveryOwnership() const
+{
+	using namespace dsk;
+	using Outcome = YouTubeTemplateOutcome;
+	using Review = YouTubeReservationReview;
+	enum class Case { Existing, SamePublicId, SharedId, RemovedOwner, OtherProfile, OtherPrivacy, OtherAutoStart, Retired, ReplacedJournal };
+	for (const auto scenario : {Case::Existing, Case::SamePublicId, Case::SharedId, Case::RemovedOwner, Case::OtherProfile, Case::OtherPrivacy, Case::OtherAutoStart,
+				    Case::Retired, Case::ReplacedJournal}) {
+		QTemporaryDir directory;
+		check(directory.isValid(), "recovery checks use an isolated directory");
+		if (!directory.isValid())
+			return;
+		auto owner = destination();
+		auto alias = owner;
+		alias.id += "-alias";
+		const auto earlier = QStringLiteral("oldTest0002");
+		const auto op = QByteArrayLiteral("ddba34bb-b7fa-4c99-b536-b07b7425f489");
+		{
+			YouTubeStartReservation start;
+			check(start.open(directory.path(), alias.id) && start.begin(op, streamId, "public") &&
+			      start.confirm(op, earlier), "the second destination has an earlier public reservation");
+		}
+		const auto checkStart = [&](const OutputTarget &target, bool pending, bool choice, const QString &id) {
+			YouTubeStartReservation start;
+			check(start.open(directory.path(), target.id) && start.pending() == pending &&
+			      start.selectionRequired() == choice && start.broadcastId() == id,
+			      "the start decision survives closing and reopening the editor");
+		};
+		auto replacement = stream;
+		replacement["id"] = "replacement";
+		auto cdn = stream.value("cdn").toObject();
+		auto info = cdn.value("ingestionInfo").toObject();
+		info["streamName"] = "fixture-replacement";
+		cdn["ingestionInfo"] = info;
+		replacement["cdn"] = cdn;
+		const bool existing = scenario == Case::Existing || scenario == Case::SamePublicId;
+		auto event = targetResponse(false, true);
+		if (scenario == Case::SamePublicId) {
+			event["id"] = earlier;
+			event["status"] = QJsonObject{{"privacyStatus", "public"}};
+		}
+		event["snippet"] = QJsonObject{{"title", "Review"}, {"scheduledStartTime", schedule}};
+		auto other = targetResponse(scenario == Case::OtherAutoStart, false);
+		other["id"] = "otherEv0004";
+		other["snippet"] = event.value("snippet");
+		if (scenario == Case::OtherPrivacy)
+			other["status"] = QJsonObject{{"privacyStatus", "public"}};
+		int posts = 0, binds = 0, eventReads = 0;
+		bool retired = false, incomplete = false, filtered = false, showReal = false, changed = false;
+		const auto sender = [&](HttpRequest request, HttpClient::Completion respond) {
+			const auto path = request.url.path();
+			const QUrlQuery query(request.url);
+			QJsonObject result;
+			int status = 200;
+			if (request.url.host() == "oauth2.googleapis.com") {
+				result["access_token"] = "fixture";
+			} else if (request.method == "GET" && path.endsWith("/liveStreams")) {
+				result = list(retired ? replacement : stream);
+				if (filtered) {
+					auto old = stream;
+					old["contentDetails"] = QJsonObject{{"isReusable", false}};
+					result["items"] = QJsonArray{old, replacement};
+				}
+				if (incomplete)
+					result["nextPageToken"] = false;
+			} else if (request.method == "GET" && path.endsWith("/liveBroadcasts")) {
+				if (query.hasQueryItem("id")) {
+					++eventReads;
+					check(query.queryItemValue("id") == eventId, "the other registration never persisted a guessed ID");
+					auto known = event;
+					if (changed)
+						known["status"] = QJsonObject{{"privacyStatus", "public"}};
+					result = list(known);
+				} else if (query.queryItemValue("broadcastStatus") == "completed") {
+					result = list(previous);
+				} else if (query.queryItemValue("broadcastStatus") == "active") {
+					result["items"] = QJsonArray{};
+				} else if (existing || showReal) {
+					result = list(event);
+				} else if (posts) {
+					result = list(other);
+				} else {
+					result["items"] = QJsonArray{};
+				}
+			} else if (request.method == "POST" && path.endsWith("/liveBroadcasts")) {
+				++posts;
+				if (scenario == Case::SharedId || scenario == Case::RemovedOwner || scenario == Case::OtherProfile)
+					result = targetResponse(false, false);
+				else
+					status = 503;
+			} else if (request.method == "POST" && path.endsWith("/bind")) {
+				++binds;
+				status = 503;
+			} else {
+				check(false, "recovery cannot mutate an existing broadcast or start transmission");
+				status = 400;
+			}
+			respond({status, QJsonDocument(result).toJson(), {}});
+		};
+		std::optional<Outcome> result;
+		QString id;
+		OAuthConnector api(nullptr, sender, directory.path());
+		QObject::connect(&api, &OAuthConnector::youtubeTemplateFinished, &api,
+				 [&](Outcome o, const QString &value) { result = o; id = value; });
+		const auto review = [&](const OutputTarget &target, Outcome expected, Review action = Review::Unreviewed) {
+			result.reset();
+			api.prepareYouTubeTemplate(target, action);
+			check(result == expected, "review verifies the original operation, current settings and stream availability");
+		};
+		api.setRegisteredReservationTargets({owner, alias});
+		api.prepareYouTubeTemplate(existing ? alias : owner);
+		api.createYouTubeTemplate(QDateTime::fromString(schedule, Qt::ISODate), {"Review", "private", false});
+		if (existing) {
+			check(result == Outcome::ExistingReservation && id == event.value("id").toString() && !posts && !binds,
+			      "an existing event is suggested without authorizing its previous public visibility");
+			checkStart(alias, false, true, {});
+			continue;
+		}
+		if (scenario == Case::SharedId || scenario == Case::RemovedOwner || scenario == Case::OtherProfile) {
+			if (scenario == Case::RemovedOwner || scenario == Case::OtherProfile)
+				api.setRegisteredReservationTargets({alias});
+			if (scenario == Case::OtherProfile) {
+				QFile file(directory.filePath(YouTubeStartReservation::recordName(owner.id)));
+				check(file.open(QIODevice::ReadWrite), "access the synthetic owner's journal");
+				auto record = QJsonDocument::fromJson(file.readAll()).object();
+				record["profile"] = "another-profile";
+				const auto bytes = QJsonDocument(record).toJson(QJsonDocument::Compact);
+				check(file.resize(0) && file.seek(0) && file.write(bytes) == bytes.size(), "simulate a different profile");
+			}
+			check(result == Outcome::BindingUnconfirmed, "the insert succeeded but its binding response was lost");
+			review(alias, Outcome::RecoveredReservation);
+			check(id == eventId, "a known ID can be opened from the second destination");
+			api.acknowledgeYouTubeReservation(id);
+			if (scenario == Case::RemovedOwner) {
+				check(result == Outcome::PendingCleared, "Studio review can retire a deleted destination's journal");
+				checkStart(alias, false, true, {});
+				continue;
+			}
+			check(result == Outcome::PendingOwnerReview, "Studio review on the alias directs the user to the original destination");
+			checkStart(alias, false, true, {});
+			checkStart(owner, true, false, {});
+			const auto path = directory.filePath("pending-v1-" + QString::fromLatin1(youtubeStreamIdHash(streamId)));
+			check(QFile::exists(path), "an alias cannot remove the only known video ID");
+			changed = true;
+			review(alias, Outcome::PendingAmbiguous);
+			review(alias, Outcome::PendingOwnerReview, Review::Ambiguous);
+			checkStart(owner, true, false, {});
+			changed = false;
+			review(alias, Outcome::RecoveredReservation);
+			api.acknowledgeYouTubeReservation(id, false);
+			checkStart(owner, true, false, {});
+			review(owner, Outcome::RecoveredReservation);
+			check(id == eventId && eventReads == 5, "the original registration verifies the same video ID again");
+			checkStart(owner, false, false, eventId);
+			api.acknowledgeYouTubeReservation(id);
+			check(result == Outcome::PendingCleared && !QFile::exists(path), "the owner can finish recovery");
+			checkStart(alias, false, true, {});
+			check(posts == 1 && binds == 1, "reopening a known broadcast never repeats bind");
+			continue;
+		}
+		check(result == Outcome::CreateUnconfirmed && posts == 1 && !binds, "the insert reply was lost");
+		if (scenario == Case::OtherPrivacy || scenario == Case::OtherAutoStart) {
+			review(alias, Outcome::PendingAmbiguous);
+			check(id.isEmpty(), "a different registration cannot accept a same-time impostor");
+			review(alias, Outcome::PendingOwnerReview, Review::Ambiguous);
+			checkStart(alias, false, true, {});
+			review(owner, Outcome::PendingAmbiguous);
+			checkStart(owner, true, false, {});
+			showReal = true;
+			review(owner, Outcome::RecoveredReservation);
+			checkStart(owner, false, false, eventId);
+			changed = true;
+			review(owner, Outcome::PendingAmbiguous);
+			checkStart(owner, false, true, {});
+		} else {
+			retired = true;
+			auto next = owner;
+			next.streamKey = "fixture-replacement";
+			filtered = true;
+			review(next, Outcome::PendingOtherStream);
+			filtered = false;
+			review(owner, Outcome::PendingStreamMissing);
+			review(next, Outcome::PendingStreamMissing, Review::Missing);
+			incomplete = true;
+			review(next, Outcome::LookupFailed, Review::RetiredStream);
+			checkStart(owner, true, false, {});
+			incomplete = false;
+			review(next, Outcome::PendingStreamMissing, Review::RetiredStream);
+			const auto path = directory.filePath("pending-v1-" + QString::fromLatin1(youtubeStreamIdHash(streamId)));
+			if (scenario == Case::ReplacedJournal) {
+				QFile journal(path);
+				check(journal.open(QIODevice::ReadWrite), "open the synthetic journal to simulate another operation");
+				auto fields = journal.readAll().split('\n');
+				if (fields.size() != 7)
+					return;
+				fields[2] = op;
+				const auto content = fields.join('\n');
+				check(journal.seek(0) && journal.write(content) == content.size(), "another registration replaced the journal");
+				journal.close();
+				review(next, Outcome::PendingStreamMissing, Review::RetiredStream);
+				checkStart(owner, true, false, {});
+				review(next, Outcome::PendingCleared, Review::RetiredStream);
+			} else {
+				PlatformPresetRegistry presets;
+				TargetEditDialog editor(presets, nullptr, sender, directory.path());
+				next.authAccountName = "Test channel";
+				editor.setTarget(next);
+				auto *prepare = editor.findChild<QPushButton *>("dskYouTubeReuseTemplate");
+				check(prepare && prepare->isEnabled(), "the editor offers recovery on the replacement stream");
+				if (!prepare)
+					return;
+				for (bool clear : {false, true}) {
+					bool clicked = false;
+					QTimer timer;
+					timer.setSingleShot(true);
+					QObject::connect(&timer, &QTimer::timeout, &editor, [&]() {
+						auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+						auto *box = qobject_cast<QMessageBox *>(dialog);
+						if (box) {
+							for (auto *button : box->buttons()) {
+								const auto role = clear ? QMessageBox::ActionRole : QMessageBox::RejectRole;
+								if (box->buttonRole(button) == role) {
+									clicked = true;
+									button->click();
+									return;
+								}
+							}
+						}
+						if (dialog)
+							dialog->reject();
+					});
+					timer.start(0);
+					prepare->click();
+					timer.stop();
+					check(clicked, "retirement offers Close and a separate explicit Studio confirmation");
+					checkStart(owner, !clear, clear, {});
+				}
+			}
+			checkStart(owner, false, true, {});
+			check(QFile::exists(path) == (scenario == Case::ReplacedJournal),
+			      "retiring a stream clears only the reviewed operation and leaves newer journals alone");
+			result.reset();
+			api.prepareYouTubeTemplate(next);
+			check(api.isPreparingYouTubeTemplate() && !result, "the replacement key can prepare a fresh reservation");
+			api.cancelYouTubeTemplate();
+		}
+		check(posts == 1 && !binds, "all recovery and retirement steps are read-only on YouTube");
+	}
+}
+
+void YouTubeReservationFixture::testStartChecks() const
+{
+	using namespace dsk;
+	using Outcome = YouTubeTemplateOutcome;
+	const auto incomplete = [&](const QString &missing) {
+		auto row = stream;
+		auto cdn = row.value("cdn").toObject();
+		auto info = cdn.value("ingestionInfo").toObject();
+		info.remove(missing);
+		cdn["ingestionInfo"] = missing == "ingestionInfo" ? QJsonValue(false) : QJsonValue(info);
+		row["cdn"] = missing == "cdn" ? QJsonObject{} : cdn;
+		return list(row);
+	};
+	for (const auto &brokenPage : {incomplete("streamName"), incomplete("rtmpsIngestionAddress"),
+				       incomplete("ingestionInfo"), incomplete("cdn"), QJsonObject{}, QJsonObject{{QStringLiteral("items"), 0}},
+				       QJsonObject{{QStringLiteral("items"), QJsonArray{stream}}, {QStringLiteral("nextPageToken"), false}},
+				       QJsonObject{{QStringLiteral("items"), QJsonArray{QJsonObject{}}}}}) {
+		int pages = 0;
+		std::optional<OAuthConnectionResult> refreshed;
+		const auto sender = [&](HttpRequest request, HttpClient::Completion respond) {
+			QJsonObject result;
+			if (request.url.host() == QStringLiteral("oauth2.googleapis.com")) {
+				result.insert(QStringLiteral("access_token"), QStringLiteral("fixture"));
+			} else if (request.method == "GET" && request.url.path().endsWith(QStringLiteral("/liveStreams"))) {
+				++pages;
+				result = pages == 1 ? list(stream) : brokenPage;
+				if (pages == 1)
+					result.insert(QStringLiteral("nextPageToken"), QStringLiteral("more"));
+			} else {
+				check(false, "a saved-login refresh can only read stream pages");
+			}
+			respond({200, QJsonDocument(result).toJson(), {}});
+		};
+		OAuthConnector connector(nullptr, sender);
+		QObject::connect(&connector, &OAuthConnector::finished, &connector,
+				 [&](const OAuthConnectionResult &result) { refreshed = result; });
+		connector.refreshYouTubeStreams(destination());
+		check(pages == 2 && refreshed && refreshed->youtubeStreamRefresh &&
+		      !refreshed->youtubeStreamLookupWarning.isEmpty() && refreshed->youtubeStreams.size() == 1,
+		      "an incomplete successful response on page two still warns the editor to keep its current selection");
+	}
+	enum class Change {
+		None, InvalidId, InvalidPage, WrongInList, WrongBeforeUpdate, WrongVisibility,
+		WrongAfterUpdate, MissingAfterUpdate, BadServer, BadMode, IncompleteCreate, ExplicitRejection
+	};
+	for (const auto change : {Change::None, Change::InvalidId, Change::InvalidPage, Change::WrongInList,
+				 Change::WrongBeforeUpdate, Change::WrongVisibility, Change::WrongAfterUpdate,
+				 Change::MissingAfterUpdate, Change::BadServer, Change::BadMode,
+				 Change::IncompleteCreate, Change::ExplicitRejection}) {
+		QTemporaryDir directory;
+		check(directory.isValid(), "the start checks use an isolated reservation directory");
+		if (!directory.isValid())
+			return;
+		auto target = destination();
+		auto vertical = stream;
+		vertical.insert(QStringLiteral("id"), QStringLiteral("other-stream"));
+		auto cdn = vertical.value(QStringLiteral("cdn")).toObject();
+		auto data = cdn.value(QStringLiteral("ingestionInfo")).toObject();
+		data.insert(QStringLiteral("streamName"), QStringLiteral("fixture-vertical"));
+		cdn.insert(QStringLiteral("ingestionInfo"), data);
+		vertical.insert(QStringLiteral("cdn"), cdn);
+		if (change == Change::BadServer || change == Change::BadMode) {
+			target.youtubeDualOutput = true;
+			target.youtubeVerticalKey = QStringLiteral("fixture-vertical");
+			target.youtubeVerticalServer = change == Change::BadServer ? QStringLiteral("rtmp://a.rtmp.youtube.com/live2") : target.serverUrl;
+			if (change == Change::BadMode)
+				target.youtubeBroadcastMode = YouTubeBroadcastMode::ArchiveRotation;
+		}
+		const auto rebound = [&](bool on) {
+			auto item = targetResponse(on, true);
+			auto details = item.value(QStringLiteral("contentDetails")).toObject();
+			details.insert(QStringLiteral("boundStreamId"), QStringLiteral("other-stream"));
+			item.insert(QStringLiteral("contentDetails"), details);
+			return item;
+		};
+		int inserts = 0, bindings = 0, updates = 0, directChecks = 0;
+		const auto sender = [&](HttpRequest request, HttpClient::Completion respond) {
+			const auto path = request.url.path();
+			const QUrlQuery q(request.url);
+			QJsonObject reply;
+			int status = 200;
+			if (request.url.host() == QStringLiteral("oauth2.googleapis.com")) {
+				reply.insert(QStringLiteral("access_token"), QStringLiteral("fixture"));
+			} else if (path.endsWith(QStringLiteral("/liveStreams")) && request.method == "GET") {
+				reply.insert(QStringLiteral("items"), QJsonArray{stream, vertical});
+			} else if (path.endsWith(QStringLiteral("/liveBroadcasts")) && request.method == "GET") {
+				if (q.hasQueryItem(QStringLiteral("id"))) {
+					++directChecks;
+					check(q.queryItemValue(QStringLiteral("id")) == eventId, "Auto-start rechecks the new event only");
+					auto item = change == Change::WrongBeforeUpdate ? rebound(false) : targetResponse(false, true);
+					if (change == Change::WrongVisibility)
+						item.insert(QStringLiteral("status"), QJsonObject{{QStringLiteral("privacyStatus"), QStringLiteral("public")}});
+					reply = list(item);
+				} else if (q.queryItemValue(QStringLiteral("broadcastStatus")) == QStringLiteral("completed")) {
+					reply = list(previous);
+				} else {
+					QJsonArray rows;
+					if (change == Change::InvalidId) {
+						auto malformed = targetResponse(true, true);
+						malformed.remove(QStringLiteral("id"));
+						rows.append(malformed);
+					}
+					if (change == Change::InvalidPage)
+						reply.insert(QStringLiteral("nextPageToken"), 1);
+					if (bindings && change == Change::WrongInList)
+						rows.append(rebound(false));
+					reply.insert(QStringLiteral("items"), rows);
+				}
+			} else if (path.endsWith(QStringLiteral("/bind")) && request.method == "POST") {
+				++bindings;
+				reply = targetResponse(false, true);
+			} else if (path.endsWith(QStringLiteral("/liveBroadcasts")) && request.method == "POST") {
+				++inserts;
+				if (change == Change::IncompleteCreate || change == Change::ExplicitRejection)
+					status = change == Change::IncompleteCreate ? 503 : 400;
+				else
+					reply = targetResponse(false, false);
+			} else if (path.endsWith(QStringLiteral("/liveBroadcasts")) && request.method == "PUT") {
+				++updates;
+				reply = change == Change::WrongAfterUpdate ? rebound(true) :
+					targetResponse(true, change != Change::MissingAfterUpdate);
+			} else {
+				check(false, "the safety checks cannot send video, transition or remove a broadcast");
+				status = 400;
+			}
+			respond({status, QJsonDocument(reply).toJson(), {}});
+		};
+		std::optional<Outcome> result;
+		{
+			OAuthConnector connector(nullptr, sender, directory.path());
+			QObject::connect(&connector, &OAuthConnector::youtubeTemplateFinished, &connector,
+					 [&](Outcome outcome) { result = outcome; });
+			connector.prepareYouTubeTemplate(target);
+			connector.createYouTubeTemplate(QDateTime::fromString(schedule, Qt::ISODate), {{}, QStringLiteral("private"), true});
+			if (result == Outcome::Created)
+				connector.acknowledgeYouTubeReservation(eventId, false);
+		}
+		if (change == Change::IncompleteCreate) {
+			OAuthConnector reopened(nullptr, sender, directory.path());
+			QObject::connect(&reopened, &OAuthConnector::youtubeTemplateFinished, &reopened,
+					 [&](Outcome outcome) { result = outcome; });
+			auto other = target;
+			other.streamKey = QStringLiteral("fixture-vertical");
+			reopened.prepareYouTubeTemplate(other);
+			check(result == Outcome::PendingOtherStream, "selecting a different key cannot bypass an uncertain insert");
+			auto alias = target;
+			alias.id.append(QStringLiteral("-alternate"));
+			reopened.prepareYouTubeTemplate(alias);
+			check(result == Outcome::PendingNotFound, "a shared stream sees the outstanding journal");
+			reopened.prepareYouTubeTemplate(alias, YouTubeReservationReview::Missing);
+			check(result == Outcome::PendingOwnerReview, "another destination must preserve the shared journal");
+			reopened.prepareYouTubeTemplate(target, YouTubeReservationReview::Missing);
+			check(result == Outcome::PendingNotFound, "the original destination still needs its own Studio review");
+			{
+				YouTubeStartReservation blocked;
+				check(blocked.open(directory.path(), target.id) && blocked.pending(),
+				      "no other destination can remove the start block");
+			}
+			reopened.prepareYouTubeTemplate(target, YouTubeReservationReview::Missing);
+			YouTubeStartReservation released;
+			check(result == Outcome::PendingCleared && released.open(directory.path(), target.id) && !released.exists() &&
+			      inserts == 1 && !bindings && !updates, "a local review can release the block without another remote write");
+			continue;
+		}
+		YouTubeStartReservation start;
+		check(start.open(directory.path(), target.id), "the start decision can be read after closing the editor");
+		if (change == Change::BadServer || change == Change::BadMode || change == Change::InvalidId || change == Change::InvalidPage) {
+			const auto expected = change == Change::BadServer ? Outcome::InvalidServer :
+					      change == Change::BadMode ? Outcome::InvalidDestination : Outcome::ReservationCheckFailed;
+			check(result == expected &&
+			      !start.exists() && !inserts && !bindings && !updates, "incomplete preflight stops every write");
+			continue;
+		}
+		if (change == Change::ExplicitRejection) {
+			check(inserts == 1 && !bindings && !updates && !start.exists(),
+			      "a definite rejection releases the start");
+			continue;
+		}
+		check(inserts == 1 && bindings == 1, "the fresh binding is checked without creating duplicate broadcasts");
+		if (change == Change::None) {
+			const auto paths = QDir(directory.path()).entryList({QStringLiteral("start-v1-*")}, QDir::Files);
+			for (const auto &name : paths) {
+				if (name.endsWith(QStringLiteral(".lock")))
+					continue;
+				QFile record(directory.filePath(name));
+				check(record.open(QIODevice::ReadOnly), "start reservation is readable");
+				const auto data = record.readAll();
+				check(!data.contains(fixtureKey.toUtf8()) && !data.contains(streamId.toUtf8()) &&
+				      !data.contains(target.oauthRefreshToken.toUtf8()) && !data.contains(target.oauthClientSecret.toUtf8()),
+				      "start reservation contains no ingest key, raw stream ID or login information");
+			}
+			check(result == Outcome::Created && updates == 1 && directChecks == 1 && start.broadcastId() == eventId &&
+			      start.matches(targetResponse(true, true)), "completion retains the exact private broadcast for the next start");
+			auto wrong = targetResponse(true, true);
+			wrong.insert(QStringLiteral("id"), QStringLiteral("oldTest0002"));
+			check(!start.matches(wrong) && !start.matches(rebound(true)) && !start.matches(targetResponse(true, false)),
+			      "another event, an unbound event or a replaced stream is never a prepared match");
+			wrong = targetResponse(true, true);
+			wrong.insert(QStringLiteral("status"), QJsonObject{{QStringLiteral("privacyStatus"), QStringLiteral("public")}});
+			check(!start.matches(wrong) && !start.matches({}), "missing or changed visibility cannot authorize a start");
+			YouTubeStartReservation concurrent;
+			check(!concurrent.open(directory.path(), target.id) && concurrent.busy(),
+			      "a second edit cannot replace the reservation during start preflight");
+			check(start.begin(QByteArrayLiteral("add1cdc1-41cc-4418-b6cc-79a6800bc559"), streamId, QStringLiteral("public")) &&
+			      start.pending() && start.rollback() && start.matches(targetResponse(false, true)),
+			      "an explicitly rejected second insert restores the previous private reservation");
+			check(start.discardReviewed(QByteArrayLiteral("another-operation")) && start.exists() &&
+			      !start.consume(QStringLiteral("oldTest0002")) && start.consume(eventId) && !start.exists(),
+			      "only the confirmed live broadcast can consume the start record");
+			const auto discarded = QByteArrayLiteral("705677f8-c082-4361-82c9-586ca1989bf5");
+			check(start.begin(discarded, streamId, QStringLiteral("private")) && start.confirm(discarded, eventId) &&
+			      start.matches(targetResponse(false, true)) && !start.matches(targetResponse(true, true)) &&
+			      start.discardReviewed(discarded) && !start.exists(),
+			      "reviewing a deleted reservation also clears its exact confirmed start record");
+			check(start.requireSelection() && !start.consume(eventId) && start.selectionRequired() &&
+			      !start.consume(QString(), true) && start.consume(eventId, true) && !start.exists(),
+			      "a live notification without manual approval cannot erase a required selection");
+		} else {
+			const bool late = change == Change::WrongAfterUpdate || change == Change::MissingAfterUpdate;
+			check(result == (change == Change::WrongVisibility ? Outcome::PrivacyMismatch : Outcome::BindingUnconfirmed) &&
+			      start.pending() && updates == (late ? 1 : 0) &&
+			      directChecks == (change == Change::WrongInList ? 0 : 1),
+			      "a changed event stops auto-start before update or leaves it unconfirmed after update");
+		}
+	}
+}
+
+void YouTubeReservationFixture::testManualStart() const
+{
+	using namespace dsk;
+	const QString verticalId = QStringLiteral("reusable-vertical");
+	const QString verticalKey = QStringLiteral("fixture-vertical-key");
+	auto vertical = stream;
+	vertical.insert(QStringLiteral("id"), verticalId);
+	vertical.insert(QStringLiteral("snippet"), QJsonObject{{QStringLiteral("title"), QStringLiteral("Portrait")}});
+	auto cdn = vertical.value(QStringLiteral("cdn")).toObject();
+	auto ingest = cdn.value(QStringLiteral("ingestionInfo")).toObject();
+	ingest.insert(QStringLiteral("streamName"), verticalKey);
+	cdn.insert(QStringLiteral("ingestionInfo"), ingest);
+	vertical.insert(QStringLiteral("cdn"), cdn);
+	auto publicSource = previous;
+	publicSource.insert(QStringLiteral("status"), QJsonObject{{QStringLiteral("lifeCycleStatus"), QStringLiteral("complete")},
+								 {QStringLiteral("privacyStatus"), QStringLiteral("public")}});
+	auto otherVertical = vertical;
+	otherVertical.insert(QStringLiteral("id"), QStringLiteral("other-vertical"));
+	ingest.insert(QStringLiteral("streamName"), QStringLiteral("other-vertical-key"));
+	cdn.insert(QStringLiteral("ingestionInfo"), ingest);
+	otherVertical.insert(QStringLiteral("cdn"), cdn);
+
+	using Outcome = YouTubeTemplateOutcome;
+	struct ManualReservation {
+		bool dual;
+		QString verticalState;
+		QString conflictingStream;
+		QJsonValue boundAutoStart;
+		Outcome expected;
+		QJsonValue visibility = QStringLiteral("private");
+		bool changeOnBind = false;
+	};
+	const QString inactive = QStringLiteral("inactive");
+	const ManualReservation cases[] = {
+		{true, inactive, {}, false, Outcome::Created},
+		{true, QStringLiteral("active"), {}, false, Outcome::VerticalStreamUnavailable},
+		{true, QStringLiteral("missing"), {}, false, Outcome::VerticalStreamUnavailable},
+		{true, inactive, verticalId, false, Outcome::ActiveKeyConflict},
+		{false, {}, streamId, false, Outcome::ActiveKeyConflict},
+		{true, QStringLiteral("duplicate"), {}, false, Outcome::VerticalStreamUnavailable},
+		{true, inactive, streamId, false, Outcome::KeyConflict},
+		{true, inactive, verticalId, false, Outcome::VerticalKeyConflict},
+		{false, {}, streamId, false, Outcome::KeyConflict},
+		{false, {}, verticalId, false, Outcome::Created},
+		{true, inactive, streamId, false, Outcome::ExistingReservation},
+		{false, {}, streamId, false, Outcome::ExistingReservation},
+		{true, inactive, streamId, false, Outcome::ExistingAmbiguous},
+		{true, inactive, verticalId, false, Outcome::ReservationCheckFailed},
+		{false, {}, streamId, false, Outcome::ReservationCheckFailed},
+		{false, {}, streamId, QJsonValue::Undefined, Outcome::ReservationCheckFailed},
+		{true, inactive, verticalId, QJsonValue::Undefined, Outcome::ReservationCheckFailed},
+		{true, inactive, {}, false, Outcome::PrivacyMismatch, QStringLiteral("public")},
+		{false, {}, {}, false, Outcome::PrivacyMismatch, QStringLiteral("unlisted"), true},
+		{true, inactive, {}, false, Outcome::PrivacyUnconfirmed, QJsonValue::Undefined},
+		{false, {}, {}, false, Outcome::PrivacyUnconfirmed, QJsonValue::Undefined, true},
+		{true, inactive, {}, false, Outcome::PrivacyUnconfirmed, QStringLiteral("invalid"), true},
+		{true, inactive, {}, true, Outcome::AutoStartUnconfirmed},
+		{true, inactive, {}, QJsonValue::Undefined, Outcome::AutoStartUnconfirmed},
+		{true, inactive, {}, QStringLiteral("false"), Outcome::AutoStartUnconfirmed},
+		{false, {}, {}, true, Outcome::AutoStartUnconfirmed},
+		{true, inactive, {}, false, Outcome::CreateUnconfirmed},
+	};
+	for (const auto &test : cases) {
+		QTemporaryDir directory;
+		check(directory.isValid(), "manual reservations use isolated state");
+		if (!directory.isValid())
+			return;
+		QStringList writes;
+		bool checkedStreams = false;
+		bool previewed = false;
+		std::optional<Outcome> finished;
+		QString resultId;
+		QString resultLabel;
+		const bool privacyWarning = test.expected == Outcome::PrivacyMismatch || test.expected == Outcome::PrivacyUnconfirmed;
+		const auto sender = [&](HttpRequest request, HttpClient::Completion reply) {
+			const QUrlQuery query(request.url);
+			const auto path = request.url.path();
+			QJsonObject result;
+			if (request.url.host() == QStringLiteral("oauth2.googleapis.com")) {
+				result.insert(QStringLiteral("access_token"), QStringLiteral("fixture-access"));
+			} else if (request.method == "GET" && path.endsWith(QStringLiteral("/liveStreams"))) {
+				QJsonArray items{stream};
+				if (query.hasQueryItem(QStringLiteral("id"))) {
+					const QString ids = test.dual ? streamId + QLatin1Char(',') + verticalId : streamId;
+					checkedStreams = query.queryItemValue(QStringLiteral("id")) == ids;
+					auto current = vertical;
+					current.insert(QStringLiteral("status"), QJsonObject{{QStringLiteral("streamStatus"), test.verticalState}});
+					if (test.dual && test.verticalState != QStringLiteral("missing"))
+						items.prepend(current);
+					if (test.verticalState == "duplicate") {
+						items[0] = vertical;
+						current["status"] = QJsonObject{{"streamStatus", "active"}};
+						items.append(current);
+					}
+				} else {
+					items.append(vertical);
+					items.append(otherVertical);
+				}
+				result.insert(QStringLiteral("items"), items);
+			} else if (request.method == "GET" && path.endsWith(QStringLiteral("/liveBroadcasts"))) {
+				if (query.hasQueryItem(QStringLiteral("id"))) {
+					check(query.queryItemValue(QStringLiteral("id")) == eventId, "recovery checks only the original video");
+					result = list(targetResponse(false, true));
+				} else if (query.queryItemValue(QStringLiteral("broadcastStatus")) == QStringLiteral("completed")) {
+					result = list(publicSource);
+				} else if (query.queryItemValue("broadcastStatus") == "active") {
+					result["items"] = QJsonArray{};
+					if (test.expected == Outcome::ActiveKeyConflict) {
+						if (!query.hasQueryItem("pageToken"))
+							result["nextPageToken"] = "active-page";
+						else
+							result = list(QJsonObject{{"id", "oldTest0003"}, {"contentDetails",
+								QJsonObject{{"boundStreamId", test.conflictingStream}}}});
+					}
+				} else if (test.expected == Outcome::ActiveKeyConflict) {
+					result["items"] = QJsonArray{};
+				} else if (test.expected == Outcome::CreateUnconfirmed && !writes.isEmpty()) {
+					result = list(QJsonObject{{QStringLiteral("id"), eventId},
+						{QStringLiteral("status"), savedStatus},
+						{QStringLiteral("contentDetails"), QJsonObject{{QStringLiteral("enableAutoStart"), false}}},
+						{QStringLiteral("snippet"), QJsonObject{{QStringLiteral("scheduledStartTime"), schedule},
+										       {QStringLiteral("title"), QStringLiteral("Edited")}}}});
+				} else if (!test.conflictingStream.isEmpty()) {
+					auto existing = targetResponse(false, true);
+					existing.insert(QStringLiteral("id"), QStringLiteral("oldTest0002"));
+					const auto earlier = QDateTime::fromString(schedule, Qt::ISODate).addSecs(7);
+					existing.insert(QStringLiteral("snippet"), QJsonObject{
+						{QStringLiteral("scheduledStartTime"), earlier.toOffsetFromUtc(9 * 3600).toString(Qt::ISODate)},
+						{QStringLiteral("title"), QStringLiteral("Edited")}});
+					if (test.expected == Outcome::ExistingReservation || test.expected == Outcome::ExistingAmbiguous) {
+						result = list(existing);
+						if (!query.hasQueryItem(QStringLiteral("pageToken"))) {
+							result.insert(QStringLiteral("nextPageToken"), QStringLiteral("more"));
+						} else if (test.expected == Outcome::ExistingAmbiguous) {
+							existing.insert(QStringLiteral("id"), QStringLiteral("oldTest0003"));
+							result = list(existing);
+						}
+					} else if (test.expected == Outcome::VerticalKeyConflict && !query.hasQueryItem(QStringLiteral("pageToken"))) {
+						result = list(existing);
+						result.insert(QStringLiteral("nextPageToken"), QStringLiteral("more"));
+					} else {
+						existing.insert(QStringLiteral("id"), QStringLiteral("oldTest0003"));
+						existing.insert(QStringLiteral("contentDetails"), QJsonObject{
+							{QStringLiteral("boundStreamId"), test.conflictingStream},
+							{QStringLiteral("enableAutoStart"), test.expected == Outcome::ReservationCheckFailed
+								? (test.boundAutoStart.isUndefined() ? QJsonValue(QJsonValue::Undefined) : QJsonValue(QStringLiteral("true")))
+								: QJsonValue(true)}});
+						result = list(existing);
+					}
+				} else {
+					result.insert(QStringLiteral("items"), QJsonArray{});
+				}
+			} else if (request.method == "POST" && path.endsWith(QStringLiteral("/liveBroadcasts"))) {
+				writes.append(QStringLiteral("create"));
+				const auto body = QJsonDocument::fromJson(request.body).object();
+				check(checkedStreams && body.value(QStringLiteral("status")).toObject() == savedStatus &&
+				      body.value(QStringLiteral("snippet")).toObject().value(QStringLiteral("title")) == QStringLiteral("Edited") &&
+				      body.value(QStringLiteral("snippet")).toObject().value(QStringLiteral("scheduledStartTime")) == schedule &&
+				      !body.value(QStringLiteral("contentDetails")).toObject().value(QStringLiteral("enableAutoStart")).toBool(true),
+				      "manual insert checks the selected streams, defaults to private and keeps Auto-start off");
+				if (test.expected == Outcome::CreateUnconfirmed) {
+					reply(HttpResponse{503, {}, {}});
+					return;
+				}
+				result = targetResponse(false, false);
+				if (privacyWarning && !test.changeOnBind)
+					result.insert(QStringLiteral("status"), QJsonObject{{QStringLiteral("privacyStatus"), test.visibility}});
+			} else if (request.method == "POST" && path.endsWith(QStringLiteral("/bind"))) {
+				writes.append(QStringLiteral("bind"));
+				check(query.queryItemValue(QStringLiteral("streamId")) == streamId &&
+				      query.queryItemValue(QStringLiteral("id")) == eventId, "manual reservation binds only the horizontal stream");
+				result = targetResponse(false, true);
+				if (privacyWarning && test.changeOnBind)
+					result.insert(QStringLiteral("status"), QJsonObject{{QStringLiteral("privacyStatus"), test.visibility}});
+				auto details = result.value(QStringLiteral("contentDetails")).toObject();
+				details.insert(QStringLiteral("enableAutoStart"), test.boundAutoStart);
+				result.insert(QStringLiteral("contentDetails"), details);
+			} else {
+				check(false, "manual reservation must never enable auto-start or transition a broadcast");
+			}
+			reply(HttpResponse{200, QJsonDocument(result).toJson(QJsonDocument::Compact), {}});
+		};
+		OAuthConnector connector(nullptr, sender, directory.path());
+		QObject::connect(&connector, &OAuthConnector::youtubeTemplateReady, &connector, [&](const YouTubeTemplatePreview &preview) {
+			previewed = preview.privacy == QStringLiteral("private") && preview.autoStart == !test.dual &&
+				    preview.verticalStream == (test.dual ? QStringLiteral("Portrait (ready)") : QString());
+		});
+		QObject::connect(&connector, &OAuthConnector::youtubeTemplateFinished, &connector,
+				 [&](YouTubeTemplateOutcome outcome, const QString &id, const QString &label) {
+			finished = outcome;
+			resultId = id;
+			resultLabel = label;
+		});
+		auto target = destination();
+		target.youtubeDualOutput = test.dual;
+		target.youtubeVerticalKey = verticalKey;
+		check(connector.prepareYouTubeTemplate(target) && previewed && writes.isEmpty(), "public history previews a private reservation");
+		connector.createYouTubeTemplate(QDateTime::fromString(schedule, Qt::ISODate).addMSecs(43765),
+						{QStringLiteral("Edited"), {}, test.dual || privacyWarning});
+		check(finished == test.expected, "manual reservation reports the expected result");
+		if (test.expected == Outcome::ExistingReservation || test.expected == Outcome::ExistingAmbiguous ||
+		    test.expected == Outcome::ReservationCheckFailed) {
+			const bool multiple = test.expected == Outcome::ExistingAmbiguous;
+			check(writes.isEmpty() && !checkedStreams && connector.youtubeReservationCandidates().size() == (multiple ? 2 : 0) &&
+			      resultId == (test.expected == Outcome::ExistingReservation ? QStringLiteral("oldTest0002") : QString()),
+			      "same-minute matches across pages and invalid auto-start values stop all writes without choosing an arbitrary ID");
+			continue;
+		}
+		if (test.expected == Outcome::KeyConflict || test.expected == Outcome::VerticalKeyConflict ||
+		    test.expected == Outcome::ActiveKeyConflict) {
+			check(resultId == QStringLiteral("oldTest0003") && writes.isEmpty(),
+			      "a conflicting auto-start broadcast takes precedence over an existing slot and blocks all writes");
+			continue;
+		}
+		check(checkedStreams, "manual preflight reads fresh status for exactly the selected streams");
+		if (privacyWarning) {
+			const auto original = writes;
+			check(resultId == eventId && writes == (test.changeOnBind ? QStringList{QStringLiteral("create"), QStringLiteral("bind")}
+									       : QStringList{QStringLiteral("create")}),
+			      "unknown or unexpected visibility stops all later writes and retains a Studio link");
+			connector.prepareYouTubeTemplate(target);
+			check(finished == Outcome::RecoveredReservation && resultId == eventId && writes == original,
+			      "a visibility warning leaves the exact reservation recoverable without a new insert");
+			continue;
+		}
+		if (test.expected == Outcome::VerticalStreamUnavailable) {
+			check(resultId.isEmpty() && writes.isEmpty(), "active or missing vertical streams block every write");
+			continue;
+		}
+		if (test.expected == Outcome::CreateUnconfirmed) {
+			check(writes == QStringList{QStringLiteral("create")} && resultId.isEmpty(), "uncertain insert leaves a pending record");
+		} else {
+			check(resultId == eventId && writes == QStringList{QStringLiteral("create"), QStringLiteral("bind")},
+			      "manual reservations never enable Auto-start even when the binding response is inconsistent");
+			check(resultLabel == (test.dual ? QStringLiteral("Portrait (ready)") : QString()),
+			      "the result identifies only the selected vertical stream");
+		}
+		if (!test.dual || (test.expected != Outcome::Created && test.expected != Outcome::CreateUnconfirmed))
+			continue;
+
+		const auto originalWrites = writes;
+		const auto recover = [&](const OutputTarget &selection, Outcome expected, const QString &label) {
+			finished.reset();
+			connector.prepareYouTubeTemplate(selection);
+			check(finished == expected && resultId == eventId && resultLabel == label && writes == originalWrites,
+			      "recovery checks the original vertical ID and never rewrites the reservation");
+		};
+		auto changed = target;
+		changed.youtubeVerticalKey = QStringLiteral("other-vertical-key");
+		recover(changed, Outcome::RecoveredKeysUnconfirmed, {});
+		changed.youtubeVerticalKey.clear();
+		recover(changed, Outcome::RecoveredKeysUnconfirmed, {});
+		changed.youtubeDualOutput = false;
+		recover(changed, Outcome::RecoveredKeysUnconfirmed, {});
+		recover(target, Outcome::RecoveredReservation, QStringLiteral("Portrait (ready)"));
+
+		const auto records = QDir(directory.path()).entryList({QStringLiteral("pending-v1-*")}, QDir::Files);
+		check(records.size() == 1, "recovery retains a single pending record");
+		if (records.size() != 1)
+			continue;
+		QFile record(directory.filePath(records.first()));
+		check(record.open(QIODevice::ReadWrite), "read the isolated reservation fixture");
+		if (!record.isOpen())
+			continue;
+		const auto bytes = record.readAll();
+		check(!bytes.contains(verticalKey.toUtf8()) && !bytes.contains(verticalId.toUtf8()) && !bytes.contains(fixtureKey.toUtf8()),
+		      "the pending record contains no raw stream IDs or keys");
+		check(record.seek(bytes.size() - 1) && record.write("x") == 1, "damage the stored vertical fingerprint");
+		record.close();
+		finished.reset();
+		connector.prepareYouTubeTemplate(target);
+		check(finished == Outcome::StorageUnavailable && resultId.isEmpty() && writes == originalWrites && record.exists(),
+		      "damaged vertical identity blocks creation and preserves the pending record");
+
+		const auto fields = bytes.split('\n');
+		check(fields.size() == 7 && fields.at(4) == "private" && fields.at(5) == "0" && fields.last().size() == 64,
+		      "a new dual recovery record keeps the requested visibility, Auto-start and vertical fingerprint");
+		check(record.resize(fields.mid(0, 4).join('\n').size()), "simulate a four-field legacy record without vertical identity");
+		recover(target, Outcome::RecoveredKeysUnconfirmed, {});
+		if (test.expected == Outcome::CreateUnconfirmed) {
+			const auto titleEnd = bytes.indexOf('\n', bytes.indexOf('\n') + 1);
+			check(record.resize(titleEnd), "simulate a two-field record without a video ID");
+			recover(target, Outcome::RecoveredKeysUnconfirmed, {});
+			recover(target, Outcome::RecoveredKeysUnconfirmed, {});
+		}
+		connector.acknowledgeYouTubeReservation(eventId);
+		check(finished == Outcome::PendingCleared && !record.exists(), "unverified legacy selections can be acknowledged after Studio review");
+
+		changed.youtubeDualOutput = true;
+		for (const auto &invalid : {QString(), fixtureKey}) {
+			changed.youtubeVerticalKey = invalid;
+			finished.reset();
+			connector.prepareYouTubeTemplate(changed);
+			check(finished == Outcome::VerticalStreamUnavailable && writes == originalWrites && !record.exists(),
+			      "a fresh reservation rejects missing or identical keys before creation");
+		}
+	}
+}
+
+void YouTubeReservationFixture::testEditorLock() const
+{
+	using namespace dsk;
+	QTemporaryDir directory;
+	check(directory.isValid(), "editor reservation test uses isolated state");
+	if (!directory.isValid())
+		return;
+	PlatformPresetRegistry platforms;
+	HttpClient::Completion resume;
+	const auto sender = [&](HttpRequest request, HttpClient::Completion reply) {
+		const auto status = QUrlQuery(request.url).queryItemValue(QStringLiteral("broadcastStatus"));
+		if (request.url.host() == QStringLiteral("oauth2.googleapis.com") || status == QStringLiteral("upcoming")) {
+			resume = std::move(reply);
+			return;
+		}
+		const bool streams = request.url.path().endsWith(QStringLiteral("/liveStreams"));
+		check(request.method == "GET" && (streams || status == QStringLiteral("completed")),
+		      "the editor test performs only fixture lookups");
+		reply(HttpResponse{200, QJsonDocument(list(streams ? stream : previous)).toJson(), {}});
+	};
+	TargetEditDialog dialog(platforms, nullptr, sender, directory.path());
+	auto target = destination();
+	target.id = QStringLiteral("editor-lock");
+	target.name = QStringLiteral("Editor fixture");
+	target.serverUrl = QStringLiteral("rtmps://a.rtmps.youtube.com/live2");
+	target.encoderGroup = EncoderGroup::DskHorizontalCanvas;
+	dialog.setTarget(target);
+	auto *prepare = dialog.findChild<QPushButton *>(QStringLiteral("dskYouTubeReuseTemplate"));
+	auto *buttons = dialog.findChild<QDialogButtonBox *>();
+	auto *connector = dialog.findChild<OAuthConnector *>();
+	check(prepare && buttons && connector, "editor exposes reservation and save controls");
+	if (!prepare || !buttons || !connector)
+		return;
+	const auto checkControls = [&](bool enabled) {
+		for (const auto *name : {"dskOutputDirection", "dskYouTubeStream", "dskYouTubeVerticalStream",
+					 "dskYouTubeDualHorizontalSource", "dskTargetServer", "dskTargetStreamKey",
+					 "dskUsePresetServer", "dskYouTubeBroadcastMode", "dskYouTubeReuseTemplate"}) {
+			const auto *control = dialog.findChild<QWidget *>(QString::fromLatin1(name));
+			check(control && control->isEnabled() == enabled, "reservation inputs follow the in-flight operation");
+		}
+		check(buttons->button(QDialogButtonBox::Ok)->isEnabled() == enabled, "save follows the reservation lock");
+	};
+	const auto deliver = [&](HttpResponse response) {
+		check(bool(resume), "a lookup is actually pending");
+		if (resume) {
+			auto reply = std::move(resume);
+			resume = {};
+			reply(std::move(response));
+		}
+	};
+	const HttpResponse token{200, QByteArrayLiteral("{\"access_token\":\"fixture-access\"}"), {}};
+	auto *key = dialog.findChild<QLineEdit *>(QStringLiteral("dskTargetStreamKey"));
+	auto *reveal = dialog.findChild<QCheckBox *>(QStringLiteral("dskShowStreamKey"));
+	if (reveal)
+		reveal->setChecked(true);
+	prepare->click();
+	checkControls(false);
+	check(key && reveal && !reveal->isChecked() && !reveal->isEnabled() && key->echoMode() == QLineEdit::Password,
+	      "starting a reservation masks a previously revealed fixture key");
+	dialog.accept();
+	check(dialog.result() != QDialog::Accepted && connector->isPreparingYouTubeTemplate(),
+	      "keyboard acceptance cannot save during a lookup");
+	deliver({503, {}, {}});
+	checkControls(true);
+	for (int attempt = 0; attempt < 3; ++attempt) {
+		const bool confirm = attempt != 0;
+		prepare->click();
+		checkControls(false);
+		bool shown = false;
+		QTimer::singleShot(0, &dialog, [&] {
+			auto *confirmation = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+			if (!confirmation || confirmation == &dialog)
+				return;
+			shown = true;
+			checkControls(false);
+			if (auto *when = confirmation->findChild<QDateTimeEdit *>())
+				when->setDateTime(QDateTime::fromString(schedule, Qt::ISODate).toLocalTime());
+			if (confirm)
+				confirmation->accept();
+			else
+				confirmation->reject();
+		});
+		deliver(token);
+		check(shown && connector->isCreatingYouTubeTemplate() == confirm,
+		      "cancel releases the lock while confirmation retains it through preflight");
+		if (attempt == 1) {
+			checkControls(false);
+			deliver({503, {}, {}});
+		} else if (attempt == 2) {
+			auto first = targetResponse(false, true);
+			first.insert(QStringLiteral("id"), QStringLiteral("oldTest0002"));
+			first.insert(QStringLiteral("snippet"), QJsonObject{{QStringLiteral("scheduledStartTime"), schedule},
+										{QStringLiteral("title"), QStringLiteral("Same title")}});
+			auto second = first;
+			second.insert(QStringLiteral("id"), QStringLiteral("oldTest0003"));
+			// Intercept HTTPS inside this test process. No browser or real Studio is involved.
+			QTextBrowser receiver;
+			QUrl opened;
+			QObject::connect(&receiver, &QTextBrowser::anchorClicked, [&](const QUrl &url) { opened = url; });
+			QDesktopServices::setUrlHandler(QStringLiteral("https"), &receiver, "anchorClicked");
+			bool picked = false;
+			QTimer::singleShot(0, &dialog, [&] {
+				auto *message = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+				if (!message)
+					return;
+				for (auto *button : message->buttons()) {
+					if (message->buttonRole(button) != QMessageBox::AcceptRole)
+						continue;
+					QTimer::singleShot(0, &dialog, [&] {
+						auto *picker = qobject_cast<QInputDialog *>(QApplication::activeModalWidget());
+						if (!picker)
+							return;
+						auto *options = picker->findChild<QComboBox *>();
+						picked = options && options->count() == 3 && options->currentIndex() == 0 &&
+							 options->itemText(2).contains(QStringLiteral("oldTest0003"));
+						if (picked)
+							options->setCurrentIndex(2);
+						picker->accept();
+					});
+					button->click();
+					return;
+				}
+				message->reject();
+			});
+			deliver({200, QJsonDocument(QJsonObject{{QStringLiteral("items"), QJsonArray{first, second}}}).toJson(), {}});
+			QDesktopServices::unsetUrlHandler(QStringLiteral("https"));
+			check(picked && opened == QUrl(QStringLiteral("https://studio.youtube.com/video/oldTest0003/livestreaming")),
+			      "same-title matches require a choice and route to the explicitly selected Studio video");
+		}
+		checkControls(true);
+	}
+	target.youtubeDualOutput = true;
+	dialog.setTarget(target);
+	OAuthConnectionResult options;
+	options.authMode = TargetAuthMode::YouTubeOAuth;
+	options.youtubeStreamRefresh = true;
+	options.youtubeStreams = {{QStringLiteral("vertical"), QStringLiteral("Portrait"), target.serverUrl,
+				   QStringLiteral("temporary-vertical"), {}}};
+	QMetaObject::invokeMethod(&dialog, "handleOAuthFinished", Qt::DirectConnection, Q_ARG(dsk::OAuthConnectionResult, options));
+	auto *vertical = dialog.findChild<QComboBox *>(QStringLiteral("dskYouTubeVerticalStream"));
+	if (!vertical)
+		return;
+	vertical->setCurrentIndex(1);
+	vertical->setCurrentIndex(0);
+	std::optional<YouTubeTemplateOutcome> result;
+	QObject::connect(connector, &OAuthConnector::youtubeTemplateFinished, connector,
+			 [&](YouTubeTemplateOutcome outcome) { result = outcome; });
+	prepare->click();
+	checkControls(false);
+	deliver(token);
+	check(!dialog.validateForSave() && result == YouTubeTemplateOutcome::VerticalStreamUnavailable,
+	      "a cleared vertical selection blocks saving and reservation creation");
+	checkControls(true);
 }
 
 void testYouTubeTemplateConfirmation()
@@ -1493,6 +2619,8 @@ void testYouTubeTemplateConfirmation()
 		inspected = true;
 		const auto *schedule = confirmation->findChild<QDateTimeEdit *>();
 		check(schedule && schedule->dateTime() > QDateTime::currentDateTime() &&
+		      schedule->time().second() == 0 && schedule->time().msec() == 0 &&
+		      schedule->minimumTime().second() == 0 && schedule->minimumTime().msec() == 0 &&
 		      schedule->calendarPopup(), "confirmation lets users choose the scheduled date and time");
 		const auto labels = confirmation->findChildren<QLabel *>();
 		auto hasLabel = [&labels](const QString &value) {
@@ -1500,32 +2628,104 @@ void testYouTubeTemplateConfirmation()
 				return label->text() == value;
 			});
 		};
-		check(hasLabel(QStringLiteral("Fixture source")) && hasLabel(QStringLiteral("Named horizontal key")) &&
-		      hasLabel(QStringLiteral("Unlisted")) && hasLabel(QStringLiteral("On")) && hasLabel(QStringLiteral("Off")),
-		      "confirmation shows source, key name, visibility and automatic settings before creating");
+		const auto *title = confirmation->findChild<QLineEdit *>(QStringLiteral("dskReservationTitle"));
+		const auto *visibility = confirmation->findChild<QComboBox *>(QStringLiteral("dskReservationVisibility"));
+		const auto *autoStart = confirmation->findChild<QCheckBox *>(QStringLiteral("dskReservationAutoStart"));
+		check(title && title->text() == QStringLiteral("Fixture source") &&
+		      visibility && visibility->currentData() == QStringLiteral("private") &&
+		      autoStart && !autoStart->isEnabled() && !autoStart->isChecked() &&
+		      hasLabel(QStringLiteral("Named horizontal key")) && hasLabel(QStringLiteral("Named vertical key")),
+		      "dual reservation preview identifies both keys and keeps Auto-start off until vertical setup");
 		confirmation->reject();
 	});
 	const dsk::YouTubeTemplatePreview preview{
-		QStringLiteral("Fixture source"), QStringLiteral("Named horizontal key"), QStringLiteral("unlisted"), true, false};
+		QStringLiteral("Fixture source"), QStringLiteral("Named horizontal key"), QStringLiteral("private"), true, false, QStringLiteral("Named vertical key")};
 	check(QMetaObject::invokeMethod(&dialog, "confirmYouTubeTemplate", Qt::DirectConnection,
 					Q_ARG(dsk::YouTubeTemplatePreview, preview)) && inspected,
 	      "cancel closes the preview without creating a broadcast");
-	for (const auto outcome : {dsk::YouTubeTemplateOutcome::Created, dsk::YouTubeTemplateOutcome::RecoveredReservation}) {
+	inspected = false;
+	QTimer::singleShot(0, &dialog, [&] {
+		auto *confirmation = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+		if (!confirmation || confirmation == &dialog)
+			return;
+		const auto *visibility = confirmation->findChild<QComboBox *>(QStringLiteral("dskReservationVisibility"));
+		const auto *autoStart = confirmation->findChild<QCheckBox *>(QStringLiteral("dskReservationAutoStart"));
+		inspected = visibility && visibility->currentData() == QStringLiteral("private") &&
+			    visibility->findData(QStringLiteral("public")) >= 0 && visibility->findData(QStringLiteral("unlisted")) >= 0 &&
+			    autoStart && autoStart->isEnabled() && autoStart->isChecked();
+		confirmation->reject();
+	});
+	auto horizontalPreview = preview;
+	horizontalPreview.verticalStream.clear();
+	check(QMetaObject::invokeMethod(&dialog, "confirmYouTubeTemplate", Qt::DirectConnection,
+					Q_ARG(dsk::YouTubeTemplatePreview, horizontalPreview)) && inspected,
+	      "horizontal reservation shares the same confirmation and lets the user choose a private manual start");
+	for (const auto outcome : {dsk::YouTubeTemplateOutcome::Created, dsk::YouTubeTemplateOutcome::RecoveredReservation,
+				   dsk::YouTubeTemplateOutcome::AutoStartUnconfirmed}) {
 		bool checkedVerticalNotice = false;
 		QTimer::singleShot(0, &dialog, [&] {
 			auto *result = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
 			if (!result)
 				return;
-			checkedVerticalNotice = result->informativeText().contains(QStringLiteral("before sending")) &&
+			checkedVerticalNotice = result->informativeText().contains(preview.verticalStream) &&
+				(outcome != dsk::YouTubeTemplateOutcome::AutoStartUnconfirmed ||
+				 result->text().contains(QStringLiteral("Auto-start could not be verified"))) &&
+				result->informativeText().contains(QStringLiteral("before sending")) &&
 				result->informativeText().contains(QStringLiteral("horizontal only")) &&
 				result->informativeText().contains(QStringLiteral("save the destination"));
 			result->reject();
 		});
 		check(QMetaObject::invokeMethod(&dialog, "showYouTubeTemplateResult", Qt::DirectConnection,
 						Q_ARG(dsk::YouTubeTemplateOutcome, outcome),
-						Q_ARG(QString, QStringLiteral("oldTest0002"))) && checkedVerticalNotice,
+						Q_ARG(QString, QStringLiteral("oldTest0002")), Q_ARG(QString, preview.verticalStream)) && checkedVerticalNotice,
 		      "dual-output result highlights the vertical setup before sending and the risk of horizontal-only startup");
 	}
+	for (const auto outcome : {dsk::YouTubeTemplateOutcome::RecoveredKeysUnconfirmed,
+				   dsk::YouTubeTemplateOutcome::PrivacyMismatch, dsk::YouTubeTemplateOutcome::PrivacyUnconfirmed,
+				   dsk::YouTubeTemplateOutcome::VerticalKeyConflict, dsk::YouTubeTemplateOutcome::ExistingReservation}) {
+		bool checked = false;
+		QTimer::singleShot(0, &dialog, [&] {
+			auto *result = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+			if (!result)
+				return;
+			const bool recovery = outcome == dsk::YouTubeTemplateOutcome::RecoveredKeysUnconfirmed;
+			const bool conflict = outcome == dsk::YouTubeTemplateOutcome::VerticalKeyConflict;
+			const bool mismatch = outcome == dsk::YouTubeTemplateOutcome::PrivacyMismatch;
+			const bool unknown = outcome == dsk::YouTubeTemplateOutcome::PrivacyUnconfirmed;
+			const auto buttons = result->buttons();
+			const bool canAcknowledge = std::any_of(buttons.cbegin(), buttons.cend(), [](const QAbstractButton *button) {
+				return button->text().contains(QStringLiteral("I checked this reservation"));
+			});
+			checked = !result->informativeText().contains(preview.verticalStream) && canAcknowledge == recovery &&
+				  (!mismatch || (result->icon() == QMessageBox::Warning && result->text().contains(QStringLiteral("visibility differs")))) &&
+				  (!unknown || (result->icon() == QMessageBox::Warning && result->text().contains(QStringLiteral("did not confirm")))) &&
+				  (!recovery || result->text().contains(QStringLiteral("could not be matched"))) &&
+				  (!conflict || result->text().contains(QStringLiteral("vertical key")));
+			result->reject();
+		});
+		check(QMetaObject::invokeMethod(&dialog, "showYouTubeTemplateResult", Qt::DirectConnection,
+						Q_ARG(dsk::YouTubeTemplateOutcome, outcome),
+						Q_ARG(QString, QStringLiteral("oldTest0002")), Q_ARG(QString, preview.verticalStream)) && checked,
+		      "unverified results never suggest the editor's vertical key and preserve the recovery action");
+	}
+	qputenv("DSK_UI_TEST_LOCALE", QByteArrayLiteral("ja-JP"));
+	for (const auto outcome : {dsk::YouTubeTemplateOutcome::PrivacyMismatch, dsk::YouTubeTemplateOutcome::PrivacyUnconfirmed}) {
+		bool checked = false;
+		QTimer::singleShot(0, &dialog, [&] {
+			auto *message = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+			if (!message)
+				return;
+			const auto expected = outcome == dsk::YouTubeTemplateOutcome::PrivacyMismatch
+				? QStringLiteral("公開範囲が指定と異なります") : QStringLiteral("公開範囲を確認できませんでした");
+			checked = message->text().contains(expected) && message->text().contains(QStringLiteral("YouTube Studio"));
+			message->reject();
+		});
+		QMetaObject::invokeMethod(&dialog, "showYouTubeTemplateResult", Qt::DirectConnection,
+					  Q_ARG(dsk::YouTubeTemplateOutcome, outcome), Q_ARG(QString, QStringLiteral("oldTest0002")),
+					  Q_ARG(QString, preview.verticalStream));
+		check(checked, "Japanese warnings distinguish altered visibility from a missing confirmation");
+	}
+	qputenv("DSK_UI_TEST_LOCALE", QByteArrayLiteral("en-US"));
 	target.youtubeDualOutput = false;
 	target.encoderGroup = dsk::EncoderGroup::DskVertical;
 	dialog.setTarget(target);
@@ -1598,8 +2798,23 @@ void testYouTubeStreamSelectionAfterLogin()
 	dialog.fillTarget(selected);
 	check(streamSelector->currentIndex() == 0,
 	      "a non-matching saved YouTube key keeps manual selection after reconnect");
-	check(selected.streamKey == QStringLiteral("existing-manual-key"),
-	      "YouTube stream lookup never overwrites a non-matching saved key");
+	check(selected.streamKey.isEmpty() && selected.authCredentialRef.isEmpty() && !dialog.validateForSave(),
+	      "interactive reconnect requires a new choice when the previous key is absent");
+	streamSelector->setCurrentIndex(1);
+	check(dialog.acceptedTarget().streamKey == result.youtubeStreams.first().streamKey,
+	      "the newly selected account stream replaces the old key");
+	input.streamKey.clear();
+	input.authCredentialRef = QStringLiteral("fixture-not-a-credential");
+	dialog.setTarget(input);
+	QMetaObject::invokeMethod(connector, "finished", Qt::DirectConnection, Q_ARG(dsk::OAuthConnectionResult, result));
+	check(dialog.acceptedTarget().authCredentialRef.isEmpty() && !dialog.validateForSave(),
+	      "a reference alone never establishes ownership after interactive login");
+	input.authCredentialRef.clear();
+	input.streamKey = result.youtubeStreams.first().streamKey;
+	dialog.setTarget(input);
+	QMetaObject::invokeMethod(connector, "finished", Qt::DirectConnection, Q_ARG(dsk::OAuthConnectionResult, result));
+	check(streamSelector->currentIndex() == 1 && dialog.acceptedTarget().streamKey == input.streamKey,
+	      "an existing key verified by the same login is retained");
 }
 
 void testKickPublisherOAuthUiAndMigration()
@@ -1715,7 +2930,14 @@ int main(int argc, char **argv)
 	run("YouTube dual output selection", testYouTubeDualOutput);
 	run("Saved YouTube stream refresh", testSavedYouTubeStreamRefresh);
 	run("YouTube template confirmation", testYouTubeTemplateConfirmation);
-	run("YouTube template request flow", testYouTubeTemplateRequestFlow);
+	const YouTubeReservationFixture reservations;
+	run("YouTube reservation editor lock", [&] { reservations.testEditorLock(); });
+	run("YouTube template request flow", [&] { reservations.testRequestFlow(); });
+	run("YouTube start safety", [&] {
+		reservations.testStartChecks();
+		reservations.testRecoveryOwnership();
+	});
+	run("YouTube manual start and recovery", [&] { reservations.testManualStart(); });
 
 	if (failures > 0) {
 		std::cerr << failures << " UI smoke test checks failed.\n";

@@ -73,7 +73,7 @@ private:
 	void updateTargetRow(const OutputTarget &target, const TargetRuntimeStatus &runtime, bool suppressIndependentTwitch,
 			     bool delayedStop, RowWidgets &widgets);
 	void updateObsNativeRow(RowWidgets &widgets, const QString &platformId, const QString &serviceName,
-				const QString &statusText, const QString &detail);
+				TwitchDualFormatState formatState, const QString &detail);
 	void removeStaleTargetRows(const QVector<OutputTarget> &targets);
 	void placeRow(QWidget *row, int index);
 	void removeRow(RowWidgets &widgets);

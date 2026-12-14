@@ -17,6 +17,7 @@ struct YouTubeStreamOption {
 struct YouTubeStreamPage {
 	QVector<YouTubeStreamOption> streams;
 	QString nextPageToken;
+	bool complete = true;
 };
 
 YouTubeStreamPage parseYouTubeStreamPage(const QJsonObject &response);

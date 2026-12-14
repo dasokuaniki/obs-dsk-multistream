@@ -52,6 +52,7 @@ struct TargetRuntimeStatus {
 	QString streamStatus;
 	QString lifeCycleStatus;
 	QString broadcastId;
+	bool dualOutputHasFailure = false;
 	QString transportMessage;
 	QString platformMessage;
 	QString lastUserMessage;
@@ -130,6 +131,7 @@ inline TargetRuntimeStatus combinedYouTubeTransport(TargetRuntimeStatus horizont
 		return state == TransportState::Connected || state == TransportState::Active;
 	};
 	const bool bothSending = sending(first) && sending(second);
+	horizontal.dualOutputHasFailure = has(TransportState::Failed);
 	if (has(TransportState::Stopping))
 		horizontal.transport = TransportState::Stopping;
 	else if (has(TransportState::Reconnecting))
@@ -150,8 +152,15 @@ inline TargetRuntimeStatus combinedYouTubeTransport(TargetRuntimeStatus horizont
 	horizontal.droppedFrames += vertical.droppedFrames;
 	horizontal.congestion = qMax(horizontal.congestion, vertical.congestion);
 	horizontal.reconnectDelaySeconds = qMax(horizontal.reconnectDelaySeconds, vertical.reconnectDelaySeconds);
+	const auto describeSide = [](TransportState transport, const QString &message) {
+		const QString detail = message.trimmed();
+		if (transport == TransportState::Failed && !detail.isEmpty())
+			return QStringLiteral("Failed: %1").arg(detail);
+		return transportStateToString(transport);
+	};
 	horizontal.transportMessage = QStringLiteral("16:9: %1 / 9:16: %2")
-					      .arg(transportStateToString(first), transportStateToString(second));
+					      .arg(describeSide(first, horizontal.lastUserMessage),
+						   describeSide(second, vertical.lastUserMessage));
 	horizontal.platformMessage = horizontal.transportMessage;
 	// The two transport sessions do not determine whether YouTube has gone live.
 	horizontal.platform = bothSending ? PlatformLiveState::RtmpSignalOnly : PlatformLiveState::Unknown;
@@ -185,7 +194,8 @@ inline PlatformLiveState platformStateForYouTubeApiWarningText(const QString &me
 		return PlatformLiveState::AuthExpired;
 	if (clean.contains(QStringLiteral("quota"), Qt::CaseInsensitive))
 		return PlatformLiveState::QuotaBlocked;
-	if (clean.startsWith(QStringLiteral("YouTube broadcast start blocked: multiple active broadcasts")))
+	if (clean.startsWith(QStringLiteral("YouTube broadcast start blocked: multiple active broadcasts")) ||
+	    clean.startsWith(QStringLiteral("YouTube broadcast start blocked: confirm the broadcast")))
 		return PlatformLiveState::MultipleBroadcasts;
 	if (clean.startsWith(QStringLiteral("YouTube broadcast start blocked: no active broadcast matched")))
 		return PlatformLiveState::BroadcastMismatch;
@@ -200,6 +210,8 @@ inline PlatformLiveState platformStateForYouTubeApiWarningText(const QString &me
 
 inline QString runtimeStatusLabel(const OutputTarget &target, const TargetRuntimeStatus &status)
 {
+	if (status.dualOutputHasFailure)
+		return runtimeTransportIsRunning(status) ? QStringLiteral("Partial output failure") : QStringLiteral("Failed");
 	if (runtimeTransportIsRunning(status)) {
 		if (status.transport == TransportState::Starting)
 			return QStringLiteral("Starting");

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QByteArray>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -29,14 +30,42 @@ struct YouTubeBroadcastSelection {
 	QString streamKey;
 };
 
+// A contradictory stream ID makes the whole lookup unusable for a start.
+QHash<QString, QJsonObject> youtubeBroadcastStreamsById(const QJsonArray &streams);
+
+// Session-local consent. Keep only a digest of the fields that determine the
+// destination, so a second lookup cannot authorize a different key or visibility.
+class YouTubeBroadcastReview {
+public:
+	QJsonArray offer(const QVector<QJsonObject> &candidates, const QHash<QString, QJsonObject> &streams,
+			 const QString &targetStreamKey);
+	bool approve(const QString &id);
+	bool rememberPrivate(const YouTubeBroadcastSelection &selection);
+	bool automaticallySelected() const { return !automatic_.isEmpty(); }
+	bool confirmed() const { return !approved_.isEmpty(); }
+	bool matches(const YouTubeBroadcastSelection &selection) const;
+
+private:
+	QHash<QString, QByteArray> offered_;
+	QByteArray approved_;
+	QByteArray automatic_;
+};
+
 YouTubeBroadcastSelection selectYouTubeBroadcast(const QJsonArray &broadcasts,
 						  const QHash<QString, QJsonObject> &streamsById,
 						  const QString &targetStreamKey,
 						  const QString &preferredBroadcastId = {},
 						  YouTubeBroadcastSelectionMode mode =
-							  YouTubeBroadcastSelectionMode::ActiveSignal);
+							  YouTubeBroadcastSelectionMode::ActiveSignal,
+						  bool requireSelection = false);
 
-bool youtubeHasConflictingAutoStart(const QVector<QJsonObject> &candidates,
-				    const QString &selectedBroadcastId);
+bool youtubeBroadcastIsPrivate(const QJsonObject &broadcast);
+
+enum class YouTubeStreamConflict { None, AutoStart, Live, Unverified };
+
+// Inspect the original listing, including events that cannot be selected.
+YouTubeStreamConflict youtubeStreamConflict(const QJsonArray &broadcasts,
+					    const QHash<QString, QJsonObject> &streamsById,
+					    const YouTubeBroadcastSelection &selection);
 
 } // namespace dsk

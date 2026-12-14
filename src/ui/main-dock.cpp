@@ -7,6 +7,7 @@
 #include "core/youtube-api-warning.hpp"
 #include "ui/scene-router-dock.hpp"
 #include "ui/localized-text.hpp"
+#include "ui/stream-display-text.hpp"
 #include "ui/stream-control-assets.hpp"
 #include "ui/stream-controls-dock.hpp"
 #include "ui/target-edit-dialog.hpp"
@@ -17,6 +18,7 @@
 #include <QDesktopServices>
 #include <QFrame>
 #include <QHeaderView>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QLabel>
@@ -124,74 +126,86 @@ bool isEditingBlockedByState(const OutputTarget &target, const TargetRuntimeStat
 	       runtimeTransportIsRunning(runtime) || runtime.transport == TransportState::Stopping;
 }
 
+QString outputForDisplay(EncoderGroup group)
+{
+	switch (group) {
+	case EncoderGroup::DskVertical:
+		return localizedText("Dock.OutputVertical", "Vertical");
+	case EncoderGroup::DskHorizontalCanvas:
+		return localizedText("Dock.OutputHorizontal", "DSK Horizontal");
+	default:
+		return localizedText("Dock.OutputObsMain", "OBS Main");
+	}
+}
+
 QString stateLabel(const OutputTarget &target, const TargetRuntimeStatus &runtime)
 {
-	if (runtimeHasSession(runtime))
-		return runtimeStatusLabel(target, runtime);
+	if (runtimeHasSession(runtime) || runtime.dualOutputHasFailure)
+		return streamStatusForDisplay(runtimeStatusLabel(target, runtime));
 	if (targetHasLiveYouTubeApiWarning(target))
-		return QStringLiteral("LIVE");
+		return localizedText("Dock.Live", "LIVE");
 	if (targetHasExpiredYouTubeLoginWarning(target))
-		return QStringLiteral("Needs login");
+		return localizedText("Dock.Login", "Needs login");
 	if (targetHasYouTubeApiWarning(target))
-		return QStringLiteral("API warning");
+		return localizedText("Dock.ApiWarning", "API warning");
 	if (!target.lastError.isEmpty())
-		return QStringLiteral("Error");
+		return localizedText("Dock.Error", "Error");
 	if (target.state == TargetState::Live)
-		return QStringLiteral("LIVE");
+		return localizedText("Dock.Live", "LIVE");
 	if (target.state == TargetState::Starting)
-		return QStringLiteral("STARTING");
+		return localizedText("Dock.Starting", "STARTING");
 	if (target.state == TargetState::Stopping)
-		return QStringLiteral("STOPPING");
+		return localizedText("Dock.Stopping", "STOPPING");
 	if (!target.enabled)
-		return QStringLiteral("Manual");
+		return localizedText("Dock.Manual", "Manual");
 
 	QString error;
 	if (validateOutputTargetConfig(target, &error)) {
 		if (isYouTubeTarget(target) && target.authMode == TargetAuthMode::YouTubeOAuth && !hasYouTubeApiLogin(target))
-			return QStringLiteral("Needs login");
+			return localizedText("Dock.Login", "Needs login");
 		if (isYouTubeTarget(target) && target.authMode == TargetAuthMode::ManualRtmp)
-			return QStringLiteral("RTMP ready");
-		return QStringLiteral("Ready");
+			return localizedText("Dock.RtmpReady", "RTMP ready");
+		return localizedText("Dock.Ready", "Ready");
 	}
 	if (error == "Stream key is empty.")
-		return QStringLiteral("Needs key");
+		return localizedText("Dock.NeedsKey", "Needs key");
 	if (error == "Server URL is empty." || error.startsWith("Server URL"))
-		return QStringLiteral("Needs server");
+		return localizedText("Dock.NeedsServer", "Needs server");
 	if (error == "Login mode does not match the selected platform.")
-		return QStringLiteral("Login mismatch");
+		return localizedText("Dock.LoginMismatch", "Login mismatch");
 	if (error == "Reconnect settings are invalid.")
-		return QStringLiteral("Reconnect issue");
-	return QStringLiteral("Needs setup");
+		return localizedText("Dock.ReconnectIssue", "Reconnect issue");
+	return localizedText("Dock.NeedsSetup", "Needs setup");
 }
 
 QString stateToolTip(const OutputTarget &target, const TargetRuntimeStatus &runtime)
 {
-	if (runtimeHasSession(runtime))
-		return runtimeStatusDetail(target, runtime);
+	if (runtimeHasSession(runtime) || runtime.dualOutputHasFailure)
+		return streamDetailForDisplay(runtimeStatusDetail(target, runtime));
 	if (targetHasLiveYouTubeApiWarning(target))
-		return QString("This target is live. YouTube API warning: %1").arg(target.lastError.trimmed());
+		return localizedText("Dock.LiveWarning", "This target is live. YouTube API warning: %1").arg(target.lastError.trimmed());
 	if (targetHasExpiredYouTubeLoginWarning(target))
-		return QStringLiteral("Reconnect YouTube login to enable automatic YouTube Live start. Manual RTMP can still start.");
+		return localizedText("Dock.LoginHelp", "Reconnect YouTube login to enable automatic YouTube Live start. Manual RTMP can still start.");
 	if (targetHasYouTubeApiWarning(target))
-		return QString("YouTube API start needs attention. RTMP can still start. Detail: %1").arg(target.lastError.trimmed());
+		return localizedText("Dock.ApiHelp", "YouTube API start needs attention. RTMP can still start. Detail: %1").arg(target.lastError.trimmed());
 	if (!target.lastError.isEmpty())
-		return target.lastError;
+		return streamDetailForDisplay(target.lastError);
 	if (!target.enabled)
-		return QStringLiteral("Automatic and bulk starts are off. Individual Start remains available.");
+		return localizedText("Dock.ManualHelp", "Automatic and bulk starts are off. Individual Start remains available.");
 	if (target.state == TargetState::Live)
-		return QStringLiteral("This target is live.");
+		return localizedText("Dock.LiveHelp", "This target is live.");
 	if (target.state == TargetState::Starting || target.state == TargetState::Stopping)
-		return targetStateToString(target.state);
+		return streamStatusForDisplay(targetStateToString(target.state));
 
 	QString error;
 	if (validateOutputTargetConfig(target, &error)) {
 		if (isYouTubeTarget(target) && target.authMode == TargetAuthMode::YouTubeOAuth && !hasYouTubeApiLogin(target))
-			return QStringLiteral("Connect YouTube login to enable automatic YouTube Live start.");
+			return localizedText("Dock.LoginStartHelp", "Connect YouTube login to enable automatic YouTube Live start.");
 		if (isYouTubeTarget(target) && target.authMode == TargetAuthMode::ManualRtmp)
-			return QStringLiteral("Ready to send RTMP signal. YouTube Studio or YouTube login is needed for automatic broadcast start.");
-		return QStringLiteral("Ready to start.");
+			return localizedText("Dock.RtmpReadyHelp", "Ready to send RTMP signal. YouTube Studio or YouTube login is needed for automatic broadcast start.");
+		return localizedText("Dock.ReadyHelp", "Ready to start.");
 	}
-	return error;
+	return validationMessageForDisplay(error);
 }
 
 QTableWidgetItem *newTextItem(const QString &text)
@@ -294,13 +308,17 @@ MainDock::MainDock(OutputManager *manager, QWidget *parent)
 	layout->setSpacing(0);
 	setStyleSheet(QStringLiteral("MainDock { background-color: #080c0f; border: 0; }"));
 	menuButton_ = new GearMenuButton(this);
-	menuButton_->setToolTip(QStringLiteral("Choose DSK Streaming page"));
-	menuButton_->setAccessibleName(QStringLiteral("DSK Streaming menu"));
+	menuButton_->setToolTip(localizedText("Dock.PageMenu", "Choose DSK Streaming page"));
+	menuButton_->setAccessibleName(localizedText("Dock.Menu", "DSK Streaming menu"));
 	menuButton_->setPopupMode(QToolButton::InstantPopup);
 
 	table_ = new QTableWidget(this);
 	table_->setColumnCount(5);
-	table_->setHorizontalHeaderLabels({"Auto", "Target", "Service", "Output", "Status"});
+	table_->setHorizontalHeaderLabels({localizedText("Dock.Auto", "Auto"),
+					   localizedText("Dock.Target", "Target"),
+					   localizedText("Dock.Service", "Service"),
+					   localizedText("Dock.Output", "Output"),
+					   localizedText("Dock.Status", "Status")});
 	table_->verticalHeader()->setVisible(false);
 	table_->verticalHeader()->setDefaultSectionSize(28);
 	table_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -316,33 +334,41 @@ MainDock::MainDock(OutputManager *manager, QWidget *parent)
 	table_->horizontalHeader()->setSectionResizeMode(PlatformColumn, QHeaderView::ResizeToContents);
 	table_->horizontalHeader()->setSectionResizeMode(EncoderColumn, QHeaderView::ResizeToContents);
 	table_->horizontalHeader()->setSectionResizeMode(StateColumn, QHeaderView::ResizeToContents);
-	table_->setColumnWidth(EnabledColumn, 42);
+	table_->setColumnWidth(EnabledColumn, qMax(42, table_->horizontalHeader()->sectionSizeHint(EnabledColumn)));
 	connect(table_, &QTableWidget::cellDoubleClicked, this, [this](int, int) { editSelectedTarget(); });
 	connect(table_, &QTableWidget::currentCellChanged, this, [this](int, int, int, int) { updateActionStates(); });
 	connect(table_, &QTableWidget::itemChanged, this, &MainDock::handleRouteCheckChanged);
 
-	auto *bottombar = new QHBoxLayout();
+	auto *bottombar = new QGridLayout();
 	bottombar->setContentsMargins(0, 0, 0, 0);
 	bottombar->setSpacing(4);
 
-	auto *add = makeDockButton(this, "Add");
-	auto *check = makeDockButton(this, "Check");
-	editButton_ = makeDockButton(this, "Edit");
-	removeButton_ = makeDockButton(this, "Remove");
-	add->setToolTip("Add a stream target.");
-	check->setToolTip("Check which targets are ready before starting OBS streaming.");
-	editButton_->setToolTip("Edit the selected target.");
-	removeButton_->setToolTip("Remove the selected target.");
+	auto *add = makeDockButton(this, localizedText("Dock.Add", "Add"));
+	auto *check = makeDockButton(this, localizedText("Dock.Check", "Check"));
+	editButton_ = makeDockButton(this, localizedText("Dock.Edit", "Edit"));
+	removeButton_ = makeDockButton(this, localizedText("Dock.Remove", "Remove"));
+	moveUpButton_ = makeDockButton(this, localizedText("Dock.MoveUp", "Move up"));
+	moveDownButton_ = makeDockButton(this, localizedText("Dock.MoveDown", "Move down"));
+	moveUpButton_->setObjectName(QStringLiteral("dskMoveTargetUp"));
+	moveDownButton_->setObjectName(QStringLiteral("dskMoveTargetDown"));
+	add->setToolTip(localizedText("Dock.AddHelp", "Add a stream target."));
+	check->setToolTip(localizedText("Dock.CheckHelp", "Check which targets are ready before starting OBS streaming."));
+	editButton_->setToolTip(localizedText("Dock.EditHelp", "Edit the selected target."));
+	removeButton_->setToolTip(localizedText("Dock.RemoveHelp", "Remove the selected target."));
 	connect(add, &QPushButton::clicked, this, &MainDock::addTarget);
 	connect(check, &QPushButton::clicked, this, &MainDock::checkRoutes);
 	connect(editButton_, &QPushButton::clicked, this, &MainDock::editSelectedTarget);
 	connect(removeButton_, &QPushButton::clicked, this, &MainDock::removeSelectedTarget);
+	connect(moveUpButton_, &QPushButton::clicked, this, [this]() { moveSelectedTarget(-1); });
+	connect(moveDownButton_, &QPushButton::clicked, this, [this]() { moveSelectedTarget(1); });
 
-	bottombar->addWidget(add);
-	bottombar->addWidget(check);
-	bottombar->addWidget(editButton_);
-	bottombar->addWidget(removeButton_);
-	bottombar->addStretch(1);
+	bottombar->addWidget(add, 0, 0);
+	bottombar->addWidget(editButton_, 0, 1);
+	bottombar->addWidget(removeButton_, 0, 2);
+	bottombar->addWidget(check, 1, 0);
+	bottombar->addWidget(moveUpButton_, 1, 1);
+	bottombar->addWidget(moveDownButton_, 1, 2);
+	bottombar->setColumnStretch(3, 1);
 
 	streamControls_ = new StreamControlsDock(manager_, this);
 	streamControls_->setObjectName(QStringLiteral("dskStreamingControls"));
@@ -379,10 +405,10 @@ MainDock::MainDock(OutputManager *manager, QWidget *parent)
 		pageActions->addAction(action);
 		connect(action, &QAction::triggered, this, [this, page, label]() { showPage(page, label); });
 	};
-	addPageAction(QStringLiteral("Controls"), streamControls_, true);
-	addPageAction(QStringLiteral("Targets"), targetsPage_);
+	addPageAction(localizedText("Dock.Controls", "Controls"), streamControls_, true);
+	addPageAction(localizedText("Dock.Targets", "Targets"), targetsPage_);
 	if (sceneRouter_)
-		addPageAction(QStringLiteral("Scene Routing (Experimental)"), sceneRouter_);
+		addPageAction(localizedText("Dock.SceneRouting", "Scene Routing (Experimental)"), sceneRouter_);
 	pageMenu->addSeparator();
 	auto addExternalAction = [this, pageMenu](const QString &label, const char *url) {
 		auto *action = pageMenu->addAction(label);
@@ -418,7 +444,7 @@ MainDock::MainDock(OutputManager *manager, QWidget *parent)
 	auto *toolbarLayout = new QHBoxLayout(toolbar);
 	toolbarLayout->setContentsMargins(6, 4, 8, 4);
 	toolbarLayout->setSpacing(8);
-	pageLabel_ = new QLabel(QStringLiteral("Controls"), toolbar);
+	pageLabel_ = new QLabel(localizedText("Dock.Controls", "Controls"), toolbar);
 	pageLabel_->setObjectName(QStringLiteral("dskStreamingPageLabel"));
 	pageLabel_->setStyleSheet(QStringLiteral(
 		"QLabel#dskStreamingPageLabel { color: #b8c0c7; border: 0; background: transparent; "
@@ -500,21 +526,21 @@ void MainDock::refresh()
 		enabled->setCheckState(target.enabled ? Qt::Checked : Qt::Unchecked);
 		enabled->setTextAlignment(Qt::AlignCenter);
 		enabled->setToolTip(target.enabled
-				    ? "Allow Start All and OBS-linked automatic starts."
-				    : "Automatic starts are off; individual Start remains available.");
+				    ? localizedText("Dock.AutoOnHelp", "Allow Start All and OBS-linked automatic starts.")
+				    : localizedText("Dock.AutoOffHelp", "Automatic starts are off; individual Start remains available."));
 		table_->setItem(row, EnabledColumn, enabled);
 
 		table_->setItem(row, NameColumn, newTextItem(target.name));
 		const auto preset = manager_->platforms().presetById(target.platformId);
 		auto *platform = newIconTextItem(platformIcon(target.platformId), preset.displayName);
-		platform->setToolTip(QString("Stream service: %1").arg(preset.displayName));
+		platform->setToolTip(localizedText("Dock.ServiceHelp", "Stream service: %1").arg(preset.displayName));
 		table_->setItem(row, PlatformColumn, platform);
 		const EncoderGroup displayGroup = target.encoderGroup;
 		auto *encoder = newIconTextItem(outputIcon(displayGroup), target.youtubeDualOutput
 									     ? QStringLiteral("16:9 + 9:16")
-									     : encoderGroupToString(displayGroup));
+									     : outputForDisplay(displayGroup));
 		encoder->setToolTip(target.youtubeDualOutput ? QStringLiteral("16:9 + 9:16") :
-			displayGroup == EncoderGroup::DskVertical ? QStringLiteral("Vertical DSK output") : QStringLiteral("Horizontal DSK output"));
+			outputForDisplay(displayGroup));
 		table_->setItem(row, EncoderColumn, encoder);
 
 		auto *state = newTextItem(stateLabel(target, runtime));
@@ -522,9 +548,11 @@ void MainDock::refresh()
 		const bool hasReadinessIssue = target.enabled && target.state == TargetState::Stopped &&
 					       !validateOutputTargetConfig(target, &readinessError);
 		const bool hasWarning = targetHasYouTubeApiWarning(target) ||
-					(isYouTubeTarget(target) && runtimePlatformIsWarning(runtime.platform) &&
+					(isYouTubeTarget(target) && (runtimePlatformIsWarning(runtime.platform) ||
+								     runtime.dualOutputHasFailure) &&
 					 runtimeTransportIsRunning(runtime));
-		const bool hasBlockingIssue = ((!target.lastError.isEmpty() && !hasWarning) || hasReadinessIssue) &&
+		const bool hasBlockingIssue = ((!target.lastError.isEmpty() && !hasWarning) || hasReadinessIssue ||
+					       runtime.dualOutputHasFailure) &&
 					      !runtimeTransportIsRunning(runtime);
 		state->setForeground(stateColor(target.state, target.enabled, hasBlockingIssue, hasWarning));
 		state->setTextAlignment(Qt::AlignCenter);
@@ -534,7 +562,7 @@ void MainDock::refresh()
 	}
 	table_->resizeColumnsToContents();
 	table_->horizontalHeader()->setSectionResizeMode(NameColumn, QHeaderView::Stretch);
-	table_->setColumnWidth(EnabledColumn, 42);
+	table_->setColumnWidth(EnabledColumn, qMax(42, table_->horizontalHeader()->sectionSizeHint(EnabledColumn)));
 	if (selectedRow >= 0)
 		table_->setCurrentCell(selectedRow, NameColumn);
 	table_->setUpdatesEnabled(true);
@@ -560,7 +588,7 @@ void MainDock::showPage(QWidget *page, const QString &title)
 void MainDock::updateDockTitle(const QString &pageTitle)
 {
 	Q_UNUSED(pageTitle);
-	const QString dockTitle = QStringLiteral("DSK Streaming");
+	const QString dockTitle = localizedText("DSKMultistream.Dock", "DSK Streaming");
 	for (QWidget *ancestor = parentWidget(); ancestor; ancestor = ancestor->parentWidget()) {
 		if (auto *dock = qobject_cast<QDockWidget *>(ancestor)) {
 			dock->setWindowTitle(dockTitle);
@@ -575,6 +603,8 @@ void MainDock::updateActionStates()
 		editButton_->setEnabled(false);
 	if (removeButton_)
 		removeButton_->setEnabled(false);
+	moveUpButton_->setEnabled(false);
+	moveDownButton_->setEnabled(false);
 
 	if (refreshing_ || !manager_ || !table_)
 		return;
@@ -602,18 +632,37 @@ void MainDock::updateActionStates()
 		editButton_->setEnabled(canEdit);
 	if (removeButton_)
 		removeButton_->setEnabled(hasSelection);
+	moveUpButton_->setEnabled(manager_->canMoveTarget(selectedId, -1));
+	moveDownButton_->setEnabled(manager_->canMoveTarget(selectedId, 1));
+}
+
+void MainDock::moveSelectedTarget(int direction)
+{
+	const QString id = targetIdForRow(table_->currentRow());
+	if (!manager_ || !manager_->canMoveTarget(id, direction))
+		return;
+	if (!manager_->moveTarget(id, direction)) {
+		QMessageBox::warning(this, localizedText("Dock.OrderTitle", "Destination order"),
+				     localizedText("Dock.OrderSaveFailed", "Could not save the destination order. See the OBS log for details."));
+		return;
+	}
+
+	refresh();
+	if (auto *item = table_->currentItem())
+		table_->scrollToItem(item);
 }
 
 void MainDock::addTarget()
 {
 	TargetEditDialog dialog(manager_->platforms(), this);
+	dialog.setRegisteredReservationTargets(manager_->targets());
 	dialog.setNewTargetDefaults(newTargetId());
 	if (dialog.exec() == QDialog::Accepted) {
 		OutputTarget accepted;
 		dialog.fillTarget(accepted);
 		if (!manager_->addTarget(accepted))
-			QMessageBox::warning(this, QStringLiteral("Add Target"),
-					     QStringLiteral("DSK could not save the new target. No target was added."));
+			QMessageBox::warning(this, localizedText("Dock.AddTitle", "Add Target"),
+					     localizedText("Dock.AddFailed", "DSK could not save the new target. No target was added."));
 	}
 }
 
@@ -648,13 +697,14 @@ void MainDock::editTargetById(const QString &id)
 	if (isEditingBlockedByState(*selected, manager_->runtimeStatusForTarget(selected->id))) {
 		logInfo(QString("Edit target blocked while state=%1 id=%2").arg(targetStateToString(selected->state), id));
 		QMessageBox::information(this,
-					 QStringLiteral("Edit Target"),
-					 QStringLiteral("Stop the target before editing it."));
+					 localizedText("Dock.EditTitle", "Edit Target"),
+					 localizedText("Dock.EditBusy", "Stop the target before editing it."));
 		return;
 	}
 
 	logInfo(QString("Edit target source ready: %1 platform=%2").arg(selected->id, selected->platformId));
 	TargetEditDialog dialog(manager_->platforms(), this);
+	dialog.setRegisteredReservationTargets(manager_->targets());
 	logInfo("Edit target dialog constructed");
 	dialog.setTarget(*selected);
 	logInfo("Edit target dialog populated");
@@ -665,8 +715,8 @@ void MainDock::editTargetById(const QString &id)
 		});
 		if (!saved) {
 			QMessageBox::warning(this,
-					     QStringLiteral("Save Target"),
-					     QStringLiteral("DSK could not save the target settings. The edit was not applied."));
+					     localizedText("Dock.SaveTitle", "Save Target"),
+					     localizedText("Dock.SaveFailed", "DSK could not save the target settings. The edit was not applied."));
 		}
 		logInfo("Edit target updated");
 	}
@@ -679,14 +729,22 @@ void MainDock::removeSelectedTarget()
 	const QString id = targetIdForRow(row);
 	if (id.isEmpty())
 		return;
-	if (QMessageBox::question(this, "Remove Target", "Remove selected stream target?") == QMessageBox::Yes)
+	QMessageBox confirm(QMessageBox::Question, localizedText("Dock.RemoveTitle", "Remove destination"),
+			    localizedText("Dock.RemoveConfirm", "Remove the selected streaming destination?"),
+			    QMessageBox::NoButton, this);
+	auto *remove = confirm.addButton(localizedText("Dock.Remove", "Remove"), QMessageBox::DestructiveRole);
+	auto *cancel = confirm.addButton(localizedText("TargetEdit.Cancel", "Cancel"), QMessageBox::RejectRole);
+	confirm.setDefaultButton(cancel);
+	confirm.exec();
+	if (confirm.clickedButton() == remove)
 		manager_->removeTarget(id);
 }
 
 void MainDock::checkRoutes()
 {
 	if (manager_->targets().isEmpty()) {
-		QMessageBox::information(this, "Check Routes", "No stream targets are configured.");
+		QMessageBox::information(this, localizedText("Dock.CheckTitle", "Destination check"),
+					 localizedText("Dock.Empty", "No stream targets are configured."));
 		return;
 	}
 
@@ -694,55 +752,74 @@ void MainDock::checkRoutes()
 	int ready = 0;
 	int issues = 0;
 	int off = 0;
-	int live = 0;
+	int active = 0;
 
 	for (const auto &target : manager_->targets()) {
 		const TargetRuntimeStatus runtime = manager_->runtimeStatusForTarget(target.id);
 		const auto preset = manager_->platforms().presetById(target.platformId);
 		const EncoderGroup displayGroup = target.encoderGroup;
-		const QString output = target.youtubeDualOutput ? QStringLiteral("16:9 + 9:16") : encoderGroupToString(displayGroup);
+		const QString output = target.youtubeDualOutput ? QStringLiteral("16:9 + 9:16") : outputForDisplay(displayGroup);
 		const QString prefix = QString("%1 - %2 - %3").arg(target.name, preset.displayName, output);
 
-		if (!target.enabled) {
-			++off;
-			lines.push_back(QString("Off: %1").arg(prefix));
+		if (target.state == TargetState::Live || runtimeTransportIsRunning(runtime) ||
+		    runtime.transport == TransportState::Stopping) {
+			++active;
+			const QString detail = streamDetailForDisplay(runtimeStatusDetail(target, runtime));
+			const bool showDetail = runtime.dualOutputHasFailure ||
+						(isYouTubeTarget(target) && (runtimePlatformIsWarning(runtime.platform) ||
+									     targetHasYouTubeApiWarning(target)));
+			lines.push_back(showDetail ? QString("%1: %2 - %3").arg(stateLabel(target, runtime), prefix, detail)
+						   : QString("%1: %2").arg(stateLabel(target, runtime), prefix));
 			continue;
 		}
-		if (target.state == TargetState::Live || runtimeTransportIsRunning(runtime)) {
-			++live;
-			const QString detail = runtimeStatusDetail(target, runtime);
-			const bool showDetail = isYouTubeTarget(target) &&
-						(runtimePlatformIsWarning(runtime.platform) || targetHasYouTubeApiWarning(target));
-			lines.push_back(showDetail ? QString("%1: %2 - %3").arg(runtimeStatusLabel(target, runtime), prefix, detail)
-						   : QString("%1: %2").arg(runtimeStatusLabel(target, runtime), prefix));
+		if (runtime.dualOutputHasFailure) {
+			++issues;
+			lines.push_back(localizedText("Dock.CheckIssue", "Issue: %1: %2")
+						.arg(prefix, streamDetailForDisplay(runtimeStatusDetail(target, runtime))));
+			continue;
+		}
+		if (!target.enabled) {
+			++off;
+			lines.push_back(localizedText("Dock.CheckOff", "Off: %1").arg(prefix));
 			continue;
 		}
 		if (!target.lastError.isEmpty() && targetHasYouTubeApiWarning(target)) {
 			++ready;
 			lines.push_back(targetHasExpiredYouTubeLoginWarning(target)
-						? QString("Ready with warning: %1: reconnect YouTube login for automatic Live start.").arg(prefix)
-						: QString("Ready with warning: %1: YouTube API start needs attention.").arg(prefix));
+						? localizedText("Dock.CheckWarnLogin", "Ready with warning: %1: reconnect YouTube login for automatic Live start.").arg(prefix)
+						: localizedText("Dock.CheckWarnApi", "Ready with warning: %1: YouTube API start needs attention.").arg(prefix));
 			continue;
 		}
 		if (!target.lastError.isEmpty()) {
 			++issues;
-			lines.push_back(QString("Issue: %1: %2").arg(prefix, target.lastError));
+			lines.push_back(localizedText("Dock.CheckIssue", "Issue: %1: %2").arg(prefix, streamDetailForDisplay(target.lastError)));
 			continue;
 		}
 
 		QString error;
 		if (validateOutputTargetConfig(target, &error)) {
+			if (isYouTubeTarget(target) && target.authMode == TargetAuthMode::YouTubeOAuth && !hasYouTubeApiLogin(target)) {
+				++issues;
+				lines.push_back(localizedText("Dock.CheckIssue", "Issue: %1: %2")
+							.arg(prefix, localizedText("Dock.LoginStartHelp", "Connect YouTube login to enable automatic YouTube Live start.")));
+				continue;
+			}
 			++ready;
-			lines.push_back(QString("Ready: %1").arg(prefix));
+			lines.push_back(localizedText("Dock.CheckReady", "Ready: %1").arg(prefix));
 		} else {
 			++issues;
-			lines.push_back(QString("Issue: %1: %2").arg(prefix, error));
+			lines.push_back(localizedText("Dock.CheckIssue", "Issue: %1: %2").arg(prefix, validationMessageForDisplay(error)));
 		}
 	}
 
-	const QString summary = QString("%1 ready / %2 live / %3 issues / %4 off").arg(ready).arg(live).arg(issues).arg(off);
+	const QString summary = localizedText("Dock.CheckSummary", "%1 ready / %2 sending or changing state / %3 issues / %4 off")
+					.arg(ready).arg(active).arg(issues).arg(off);
 	const QString details = lines.isEmpty() ? summary : QString("%1\n\n%2").arg(summary, lines.join('\n'));
-	QMessageBox::information(this, QStringLiteral("Target Check"), details);
+	QMessageBox result(QMessageBox::Information, localizedText("Dock.CheckTitle", "Destination check"),
+			   details, QMessageBox::NoButton, this);
+	result.setTextFormat(Qt::PlainText);
+	result.addButton(localizedText("Dock.Close", "Close"), QMessageBox::AcceptRole);
+	result.exec();
 }
 
 void MainDock::handleRouteCheckChanged(QTableWidgetItem *item)

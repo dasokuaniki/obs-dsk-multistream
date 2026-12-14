@@ -221,7 +221,12 @@ bool usesSavedYouTubeVerticalOutput(const OutputTarget &target)
 
 bool usesSavedYouTubeHorizontalOutput(const OutputTarget &target)
 {
-	return hasPairedYouTubeKey(target) && target.encoderGroup == EncoderGroup::DskHorizontalCanvas;
+	// Moving a paired horizontal stream to OBS Main changes only the picture.
+	// Keep the selected ingest and manual Studio start. Archive rotation has its own API flow.
+	return hasPairedYouTubeKey(target) &&
+	       (target.encoderGroup == EncoderGroup::DskHorizontalCanvas ||
+		(target.encoderGroup == EncoderGroup::DskHorizontal &&
+		 target.youtubeBroadcastMode == YouTubeBroadcastMode::Normal));
 }
 
 bool validateOutputTargetConfig(const OutputTarget &target, QString *errorMessage, bool requireEnabled)
@@ -263,7 +268,8 @@ bool validateOutputTargetConfig(const OutputTarget &target, QString *errorMessag
 	if (target.youtubeDualOutput) {
 		if (target.platformId != QStringLiteral("youtube") || target.authMode != TargetAuthMode::YouTubeOAuth ||
 		    target.youtubeBroadcastMode != YouTubeBroadcastMode::Normal ||
-		    target.encoderGroup != EncoderGroup::DskHorizontalCanvas) {
+		    (target.encoderGroup != EncoderGroup::DskHorizontal &&
+		     target.encoderGroup != EncoderGroup::DskHorizontalCanvas)) {
 			if (errorMessage)
 				*errorMessage = QStringLiteral("Horizontal + vertical requires Login with YouTube and normal broadcast mode.");
 			return false;
@@ -342,7 +348,7 @@ bool validateOutputTargetConfig(const OutputTarget &target, QString *errorMessag
 		return false;
 	}
 
-	if (target.encoderGroup == EncoderGroup::DskHorizontal && target.sceneMode == TargetSceneMode::FixedScene &&
+	if (targetSupportsSeparateObsScene(target) && target.sceneMode == TargetSceneMode::FixedScene &&
 	    target.sceneName.trimmed().isEmpty()) {
 		if (errorMessage)
 			*errorMessage = "Fixed scene mode needs an OBS scene.";

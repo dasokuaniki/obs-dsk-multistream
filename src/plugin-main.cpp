@@ -6,6 +6,7 @@
 #include "integration/comment-viewer-integration.hpp"
 #include "ui/canvas-dock-maximize-layout.hpp"
 #include "ui/main-dock.hpp"
+#include "ui/localized-text.hpp"
 #include "ui/vertical-layout-editor.hpp"
 
 #include <obs-frontend-api.h>
@@ -69,8 +70,7 @@ public:
 		: QWidget(parent),
 		  manager_(outputManager), group_(group),
 		  layout_(new QVBoxLayout(this)),
-		  placeholder_(new QLabel(group == dsk::EncoderGroup::DskHorizontalCanvas ? "DSK Horizontal is loading."
-											      : "DSK Vertical is loading.", this))
+		  placeholder_(new QLabel(dsk::localizedText("Canvas.Loading", "Loading layout…"), this))
 	{
 		layout_->setContentsMargins(0, 0, 0, 0);
 		placeholder_->setAlignment(Qt::AlignCenter);
@@ -635,7 +635,8 @@ void registerFrontendDockShells()
 		auto *layout = new QVBoxLayout(mainDockHost);
 		layout->setContentsMargins(0, 0, 0, 0);
 		layout->setSpacing(0);
-		if (!obs_frontend_add_dock_by_id("dsk_multistream", "DSK Streaming", mainDockHost)) {
+		const QByteArray dockTitle = dsk::localizedText("DSKMultistream.Dock", "DSK Streaming").toUtf8();
+		if (!obs_frontend_add_dock_by_id("dsk_multistream", dockTitle.constData(), mainDockHost)) {
 			delete mainDockHost.data();
 			mainDockHost = nullptr;
 		}
@@ -644,8 +645,9 @@ void registerFrontendDockShells()
 		dsk::logInfo("Creating DSK Vertical dock host");
 		verticalDock = new VerticalLayoutDockHost(nullptr, mainWindow);
 		dsk::logInfo("Registering DSK Vertical dock");
+		const QByteArray dockTitle = dsk::localizedText("DSKVertical.Dock", "DSK Vertical").toUtf8();
 		const bool verticalDockAdded =
-			obs_frontend_add_dock_by_id("dsk_vertical_layout", "DSK Vertical", verticalDock);
+			obs_frontend_add_dock_by_id("dsk_vertical_layout", dockTitle.constData(), verticalDock);
 		dsk::logInfo(QString("Registered DSK Vertical dock: %1").arg(verticalDockAdded ? "true" : "false"));
 		if (!verticalDockAdded) {
 			delete verticalDock.data();
@@ -654,7 +656,8 @@ void registerFrontendDockShells()
 	}
 	if (!horizontalDock) {
 		horizontalDock = new VerticalLayoutDockHost(nullptr, mainWindow, dsk::EncoderGroup::DskHorizontalCanvas);
-		if (!obs_frontend_add_dock_by_id("dsk_horizontal_layout", "DSK Horizontal", horizontalDock)) {
+		const QByteArray dockTitle = dsk::localizedText("DSKHorizontal.Dock", "DSK Horizontal").toUtf8();
+		if (!obs_frontend_add_dock_by_id("dsk_horizontal_layout", dockTitle.constData(), horizontalDock)) {
 			delete horizontalDock.data();
 			horizontalDock = nullptr;
 		}

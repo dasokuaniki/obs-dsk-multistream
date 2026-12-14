@@ -57,7 +57,7 @@ protected:
 	void paintEvent(QPaintEvent *) override
 	{
 		QPainter painter(this);
-		const bool stopMode = text().contains(QStringLiteral("STOP"), Qt::CaseInsensitive);
+		const bool stopMode = property("stopMode").toBool();
 		const QColor top = stopMode ? QColor(QStringLiteral("#8d4159")) : QColor(QStringLiteral("#6960e8"));
 		const QColor bottom = stopMode ? QColor(QStringLiteral("#5e2738")) : QColor(QStringLiteral("#286ee7"));
 		paintReferenceButtonFrame(painter, rect(), top, bottom,
@@ -88,14 +88,13 @@ protected:
 					  underMouse(), isDown());
 		painter.setRenderHint(QPainter::Antialiasing, true);
 		painter.setOpacity(isEnabled() ? 1.0 : 0.45);
-		const QString state = text().toUpper();
-		if (state.contains(QStringLiteral("STOP")) && !state.contains(QStringLiteral("STOPPING"))) {
+		if (!property("transitioning").toBool() && property("stopMode").toBool()) {
 			const qreal side = qMin(width(), height()) * 0.28;
 			painter.setPen(Qt::NoPen);
 			painter.setBrush(QColor(QStringLiteral("#ff7181")));
 			painter.drawRoundedRect(QRectF(width() / 2.0 - side / 2.0, height() / 2.0 - side / 2.0,
 						       side, side), 1.5, 1.5);
-		} else if (state.contains(QStringLiteral("ING"))) {
+		} else if (property("transitioning").toBool()) {
 			painter.setPen(Qt::NoPen);
 			painter.setBrush(QColor(QStringLiteral("#dce1ea")));
 			for (int offset : {-7, 0, 7})

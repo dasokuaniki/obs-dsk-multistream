@@ -1,5 +1,6 @@
 #include "ui/stream-controls-dock.hpp"
 #include "ui/localized-text.hpp"
+#include "ui/stream-display-text.hpp"
 
 #include "ui/stream-control-visuals.hpp"
 #include "ui/stream-control-assets.hpp"
@@ -11,6 +12,7 @@
 
 #include <obs.h>
 #include <obs-frontend-api.h>
+#include <util/config-file.h>
 
 #include <QDateTime>
 #include <QFrame>
@@ -70,34 +72,37 @@ bool hasYouTubeApiLogin(const OutputTarget &target)
 QString rowDetailText(const OutputTarget &target, const TargetRuntimeStatus &runtime, bool suppressIndependentTwitch = false)
 {
 	if (shouldSuppressIndependentTwitchTarget(target, suppressIndependentTwitch) && !isRunning(target, runtime))
-		return QStringLiteral("Handled by OBS Twitch Dual Format");
+		return localizedText("Controls.TwitchManaged", "Handled by OBS Twitch Dual Format");
+	if (runtime.dualOutputHasFailure)
+		return streamDetailForDisplay(runtimeStatusDetail(target, runtime));
 	if (runtimeHasSession(runtime) || runtimeTransportIsRunning(runtime)) {
 		if (target.youtubeDualOutput && runtime.platform == PlatformLiveState::RtmpSignalOnly)
 			return localizedText("Stream.YouTubeDualSending", "Sending both feeds · Check YouTube Studio");
-		if (target.youtubeDualOutput)
-			return runtimeStatusDetail(target, runtime);
+		if (target.youtubeDualOutput || runtime.transport == TransportState::Starting ||
+		    runtime.transport == TransportState::Stopping || runtime.transport == TransportState::Reconnecting)
+			return streamDetailForDisplay(runtimeStatusDetail(target, runtime));
 		if (isYouTubeTarget(target) && runtimeTransportIsRunning(runtime) &&
 		    runtimePlatformIsWarning(runtime.platform)) {
 			switch (runtime.platform) {
 			case PlatformLiveState::AuthExpired:
-				return QStringLiteral("YouTube preparing - login expired");
+				return localizedText("Controls.YoutubeExpired", "YouTube preparing - login expired");
 			case PlatformLiveState::NeedsManualStart:
-				return QStringLiteral("YouTube preparing - start in Studio");
+				return localizedText("Controls.YoutubeManual", "YouTube preparing - start in Studio");
 			case PlatformLiveState::QuotaBlocked:
-				return QStringLiteral("YouTube preparing - API quota");
+				return localizedText("Controls.YoutubeQuota", "YouTube preparing - API quota");
 			case PlatformLiveState::BroadcastMismatch:
-				return QStringLiteral("YouTube preparing - key mismatch");
+				return localizedText("Controls.YoutubeMismatch", "YouTube preparing - key mismatch");
 			case PlatformLiveState::MultipleBroadcasts:
-				return QStringLiteral("YouTube preparing - multiple broadcasts");
+				return localizedText("Controls.YoutubeMultiple", "YouTube preparing - multiple broadcasts");
 			case PlatformLiveState::WaitingForSignal:
-				return QStringLiteral("YouTube preparing - waiting for signal");
+				return localizedText("Controls.YoutubeSignal", "YouTube preparing - waiting for signal");
 			case PlatformLiveState::Failed:
-				return QStringLiteral("YouTube preparing - API warning");
+				return localizedText("Controls.YoutubeWarning", "YouTube preparing - API warning");
 			case PlatformLiveState::Preparing:
-				return QStringLiteral("YouTube preparing");
+				return localizedText("Controls.YoutubePreparing", "YouTube preparing");
 			case PlatformLiveState::RtmpSignalOnly:
 			case PlatformLiveState::Unknown:
-				return QStringLiteral("Checking YouTube Live");
+				return localizedText("Controls.YoutubeChecking", "Checking YouTube Live");
 			case PlatformLiveState::NotApplicable:
 			case PlatformLiveState::Testing:
 			case PlatformLiveState::LiveStarting:
@@ -105,19 +110,28 @@ QString rowDetailText(const OutputTarget &target, const TargetRuntimeStatus &run
 				break;
 			}
 		}
-		return runtimeStatusDetail(target, runtime);
+		return streamDetailForDisplay(runtimeStatusDetail(target, runtime));
 	}
+	if (target.state == TargetState::Error ||
+	    (!target.lastError.trimmed().isEmpty() && !targetHasYouTubeApiWarning(target)))
+		return streamDetailForDisplay(target.lastError.isEmpty() ? QStringLiteral("Output error.") : target.lastError);
 	if (!target.enabled)
-		return "Auto start off";
+		return localizedText("Status.AutoOff", "Auto start off");
 	if (targetHasLiveYouTubeApiWarning(target) || targetHasYouTubeApiWarning(target))
-		return liveYouTubeApiWarningRowText(target.lastError.trimmed());
-	if (!target.startWithAll && target.state == TargetState::Stopped)
-		return "Start All off";
+		return targetHasExpiredYouTubeLoginWarning(target)
+			       ? localizedText("Controls.LoginAgain", "Log in to YouTube again.")
+			       : localizedText("Controls.CheckStudio", "Check YouTube Studio.");
 	if (target.state == TargetState::Stopped) {
 		QString error;
-		return validateOutputTargetConfig(target, &error) ? QStringLiteral("Ready") : QStringLiteral("Needs setup");
+		if (!validateOutputTargetConfig(target, &error))
+			return validationMessageForDisplay(error);
+		if (isYouTubeTarget(target) && target.authMode == TargetAuthMode::YouTubeOAuth && !hasYouTubeApiLogin(target))
+			return localizedText("Controls.LoginAgain", "Log in to YouTube again.");
+		if (!target.startWithAll)
+			return localizedText("Controls.StartAllOff", "Start All off");
+		return localizedText("Status.Ready", "Ready");
 	}
-	return targetStateToString(target.state);
+	return streamStatusForDisplay(targetStateToString(target.state));
 }
 
 QString compactRowDetail(const OutputTarget &target, const QString &detail)
@@ -128,31 +142,31 @@ QString compactRowDetail(const OutputTarget &target, const QString &detail)
 
 	const QString lower = clean.toLower();
 	if (lower.contains(QStringLiteral("retry")))
-		return QStringLiteral("YouTube Live - retrying");
+		return localizedText("Controls.ArchiveRetry", "YouTube Live - retrying");
 	if (lower.contains(QStringLiteral("complete")))
-		return QStringLiteral("YouTube Live");
+		return localizedText("Status.YouTubeLive", "YouTube Live");
 	if (lower.contains(QStringLiteral("attention")))
-		return QStringLiteral("YouTube Live - action needed");
-	return QStringLiteral("YouTube Live - switching");
+		return localizedText("Controls.ArchiveAttention", "YouTube Live - action needed");
+	return localizedText("Controls.ArchiveSwitch", "YouTube Live - switching");
 }
 
 QString actionText(const OutputTarget &target, const TargetRuntimeStatus &runtime)
 {
 	if (target.state == TargetState::Starting || runtime.transport == TransportState::Starting)
-		return "Starting";
+		return localizedText("Status.Starting", "Starting");
 	if (target.state == TargetState::Stopping || runtime.transport == TransportState::Stopping)
-		return "Stopping";
-	return isRunning(target, runtime) ? QStringLiteral("Stop") : QStringLiteral("Start");
+		return localizedText("Status.Stopping", "Stopping");
+	return isRunning(target, runtime) ? localizedText("Controls.Stop", "Stop") : localizedText("Controls.Start", "Start");
 }
 
 QString youtubePrivacyLabel(const QString &privacy)
 {
 	if (privacy == QStringLiteral("public"))
-		return QStringLiteral("公開");
+		return localizedText("Controls.Public", "Public");
 	if (privacy == QStringLiteral("unlisted"))
-		return QStringLiteral("限定公開");
+		return localizedText("Controls.Unlisted", "Unlisted");
 	if (privacy == QStringLiteral("private"))
-		return QStringLiteral("非公開");
+		return localizedText("Controls.Private", "Private");
 	return privacy;
 }
 
@@ -162,7 +176,7 @@ QString youtubeBroadcastChoiceLabel(const QJsonObject &broadcast)
 	const QJsonObject status = broadcast.value(QStringLiteral("status")).toObject();
 	QString title = snippet.value(QStringLiteral("title")).toString().trimmed();
 	if (title.isEmpty())
-		title = QStringLiteral("タイトルなし");
+		title = localizedText("Controls.NoTitle", "Untitled broadcast");
 
 	QStringList details;
 	const QDateTime scheduled = QDateTime::fromString(
@@ -173,7 +187,18 @@ QString youtubeBroadcastChoiceLabel(const QJsonObject &broadcast)
 	if (!privacy.isEmpty())
 		details.push_back(privacy);
 
-	return details.isEmpty() ? title : QStringLiteral("%1 — %2").arg(title, details.join(QStringLiteral(" / ")));
+	if (!broadcast.value(QStringLiteral("dskUsesTargetStream")).toBool())
+		details.push_back(localizedText("Controls.BroadcastOtherKey", "Different stream key"));
+	const auto automatic = broadcast.value(QStringLiteral("contentDetails")).toObject().value(QStringLiteral("enableAutoStart"));
+	if (!automatic.isBool())
+		details.push_back(localizedText("Controls.BroadcastAutoUnknown", "Auto-start unverified"));
+	else if (automatic.toBool())
+		details.push_back(localizedText("Controls.BroadcastAutoOn", "Auto-start ON"));
+	else
+		details.push_back(localizedText("Controls.BroadcastAutoOff", "Auto-start OFF"));
+
+	// Keep visibility and key changes readable even when a long title is clipped.
+	return QStringLiteral("%1 — %2").arg(details.join(QStringLiteral(" / ")), title);
 }
 
 QString buttonStyle(const OutputTarget &target, const TargetRuntimeStatus &runtime, bool suppressIndependentTwitch = false)
@@ -199,6 +224,8 @@ QString allControlStyle(bool stopMode)
 
 QColor statusColor(const OutputTarget &target, const TargetRuntimeStatus &runtime)
 {
+	if (runtime.dualOutputHasFailure)
+		return QColor(runtimeTransportIsRunning(runtime) ? QStringLiteral("#e8bd59") : QStringLiteral("#ff646d"));
 	if (target.state == TargetState::Error || !target.lastError.isEmpty())
 		return QColor(QStringLiteral("#ff646d"));
 	if (runtimePlatformIsWarning(runtime.platform) || runtimeTransportIsBusy(runtime))
@@ -250,10 +277,10 @@ ObsNativeStreamInfo obsNativeStreamInfo()
 
 	info.available = obsNativeServiceConfigured(!serviceName.isEmpty(), !name.isEmpty(), !server.isEmpty(),
 						 !type.isEmpty());
-	info.serviceName = !serviceName.isEmpty() ? serviceName : (!name.isEmpty() ? name : QStringLiteral("OBS Native Stream"));
+	info.serviceName = !serviceName.isEmpty() ? serviceName : (!name.isEmpty() ? name : localizedText("Controls.Obs", "OBS Native Stream"));
 	info.platformId = platformFromService(info.serviceName, server, QStringLiteral("%1 %2").arg(type, id));
 	info.accountLabel = !username.isEmpty() ? username : account;
-	info.detail = info.accountLabel.isEmpty() ? QStringLiteral("OBS native stream")
+	info.detail = info.accountLabel.isEmpty() ? localizedText("Controls.ObsDetail", "OBS native stream")
 						 : QString("OBS native stream - %1").arg(info.accountLabel);
 	return info;
 }
@@ -262,17 +289,17 @@ QString twitchDualFormatRowStatus(TwitchDualFormatState state)
 {
 	switch (state) {
 	case TwitchDualFormatState::NotTwitch:
-		return QStringLiteral("Ready");
+		return localizedText("Status.Ready", "Ready");
 	case TwitchDualFormatState::VerticalCanvasUnavailable:
-		return QStringLiteral("DSK Vertical unavailable");
+		return localizedText("Controls.TwitchVerticalUnavailable", "DSK Vertical unavailable");
 	case TwitchDualFormatState::EnhancedBroadcastingDisabled:
-		return QStringLiteral("Enable Enhanced Broadcasting");
+		return localizedText("Controls.TwitchEnhanced", "Enable Enhanced Broadcasting");
 	case TwitchDualFormatState::VerticalCanvasNotSelected:
-		return QStringLiteral("Select DSK Vertical canvas");
+		return localizedText("Controls.TwitchSelectCanvas", "Select DSK Vertical canvas");
 	case TwitchDualFormatState::Ready:
-		return QStringLiteral("Dual Format ready");
+		return localizedText("Controls.TwitchReady", "Dual Format ready");
 	}
-	return QStringLiteral("Ready");
+	return localizedText("Status.Ready", "Ready");
 }
 
 } // namespace
@@ -317,10 +344,10 @@ StreamControlsDock::StreamControlsDock(OutputManager *manager, QWidget *parent)
 	layout->addWidget(delayedStopNotice_);
 
 	allToggle_ = new ReferenceAllButton(this);
-	allToggle_->setText(QStringLiteral("START ALL"));
+	allToggle_->setText(localizedText("Controls.AllStart", "START ALL"));
 	allToggle_->setObjectName(QStringLiteral("dskAllStreamsToggle"));
 	allToggle_->setFixedSize(90, 28);
-	allToggle_->setAccessibleName(QStringLiteral("Start all streams"));
+	allToggle_->setAccessibleName(localizedText("Controls.AllStartAccessible", "Start all streams"));
 	allToggle_->setStyleSheet(allControlStyle(false));
 	connect(allToggle_, &QPushButton::clicked, this, &StreamControlsDock::handleAllToggle);
 
@@ -433,10 +460,12 @@ void StreamControlsDock::showNextYouTubeBroadcastSelection()
 		activeYouTubeBroadcastSelection_ = request;
 		auto *dialog = new QInputDialog(this);
 		dialog->setAttribute(Qt::WA_DeleteOnClose);
-		dialog->setWindowTitle(QStringLiteral("YouTube配信枠を選択"));
-		dialog->setLabelText(QStringLiteral("開始する配信枠を選んでください。予約枠は削除されません。"));
+		dialog->setWindowTitle(localizedText("Controls.BroadcastTitle", "Select a YouTube broadcast"));
+		dialog->setLabelText(localizedText("Controls.BroadcastHelp", "Select the broadcast to start."));
 		dialog->setComboBoxItems(request.labels);
 		dialog->setComboBoxEditable(false);
+		dialog->setOkButtonText(localizedText("Controls.SelectBroadcast", "Select"));
+		dialog->setCancelButtonText(localizedText("TargetEdit.Cancel", "Cancel"));
 		dialog->setTextValue(request.labels.first());
 		youtubeBroadcastDialog_ = dialog;
 
@@ -497,7 +526,7 @@ void StreamControlsDock::handleYouTubeBroadcastSelection(const QString &targetId
 			continue;
 		QString label = youtubeBroadcastChoiceLabel(broadcast);
 		if (request.labels.contains(label))
-			label += QStringLiteral(" [%1]").arg(id.right(8));
+			label += QStringLiteral(" [%1]").arg(id);
 		request.labels.push_back(label);
 		request.ids.push_back(id);
 	}
@@ -576,8 +605,10 @@ void StreamControlsDock::refresh()
 		delayedStopNotice_->hide();
 		setEmptyStateVisible(true);
 		allToggleStops_ = false;
-		allToggle_->setText(QStringLiteral("START ALL"));
-		allToggle_->setAccessibleName(QStringLiteral("Start all streams"));
+		allToggle_->setProperty("stopMode", false);
+		allToggle_->setToolTip(QString());
+		allToggle_->setText(localizedText("Controls.AllStart", "START ALL"));
+		allToggle_->setAccessibleName(localizedText("Controls.AllStartAccessible", "Start all streams"));
 		allToggle_->setStyleSheet(allControlStyle(false));
 		allToggle_->setEnabled(false);
 		refreshing_ = false;
@@ -590,7 +621,7 @@ void StreamControlsDock::refresh()
 		if (!obsNativeRow_.row)
 			obsNativeRow_ = createObsNativeRow();
 		updateObsNativeRow(obsNativeRow_, nativeInfo.platformId, nativeInfo.serviceName,
-				   twitchDualFormatRowStatus(dualFormatState), nativeInfo.detail);
+				   dualFormatState, nativeInfo.detail);
 		placeRow(obsNativeRow_.row, rowIndex++);
 	}
 
@@ -629,14 +660,17 @@ void StreamControlsDock::refresh()
 						      startObsNative, obsNativeActive, obsNativeTransitioning_,
 						      obsNativeExpectedActive_, hasRunningTarget, hasStoppingTarget);
 	allToggleStops_ = state.stopMode;
-	allToggle_->setText(state.stopMode ? QStringLiteral("STOP ALL") : QStringLiteral("START ALL"));
-	allToggle_->setAccessibleName(state.stopMode ? QStringLiteral("Stop all streams")
-						      : QStringLiteral("Start all streams"));
+	allToggle_->setProperty("stopMode", state.stopMode);
+	allToggle_->setText(state.stopMode ? localizedText("Controls.AllStop", "STOP ALL") : localizedText("Controls.AllStart", "START ALL"));
+	allToggle_->setAccessibleName(state.stopMode ? localizedText("Controls.AllStopAccessible", "Stop all streams")
+						      : localizedText("Controls.AllStartAccessible", "Start all streams"));
 	allToggle_->setStyleSheet(allControlStyle(state.stopMode));
 	allToggle_->setEnabled(state.enabled);
 	allToggle_->setToolTip(state.stopMode
-				       ? QStringLiteral("Stop OBS native streaming and all running DSK targets.")
-				       : QStringLiteral("Start OBS native streaming and %1 included DSK target(s).")
+				       ? localizedText("Controls.AllStopHelp", "Stop OBS native streaming and all running DSK targets.")
+				       : (startObsNative
+						  ? localizedText("Controls.StartAllWithObs", "Start OBS and %1 selected DSK destination(s).")
+						  : localizedText("Controls.StartAllDsk", "Start %1 selected DSK destination(s)."))
 						 .arg(eligibleStartAllCount));
 	delayedStopNotice_->setVisible(hasDelayedStop);
 	refreshing_ = false;
@@ -767,14 +801,28 @@ void StreamControlsDock::handleStartEnabled()
 	if (startAllBlockedByTransition || (ids.isEmpty() && !startObsNative))
 		return;
 
-	requestStartTargets(ids);
-
-	if (startObsNative) {
-		beginObsNativeTransition(true);
-		if (manager_)
-			manager_->suppressNextObsAutoStart();
-		obs_frontend_streaming_start();
+	if (!startObsNative) {
+		requestStartTargets(ids);
+		return;
 	}
+
+	// A delayed native stream reports STARTED after its delay. Waiting for it
+	// would apply the delay twice. Keep those starts simultaneous as before.
+	auto *config = obs_frontend_get_profile_config();
+	const bool delayed = config && config_get_bool(config, "Output", "DelayEnable") &&
+			     config_get_int(config, "Output", "DelaySec") > 0;
+	QVector<QString> waitForProgram;
+	if (!delayed) {
+		for (const auto &target : targets) {
+			if (wantsObsProgramEncoder(target) && ids.removeOne(target.id))
+				waitForProgram.push_back(target.id);
+		}
+	}
+	beginObsNativeTransition(true);
+	if (manager_)
+		manager_->suppressNextObsAutoStart(waitForProgram);
+	requestStartTargets(ids);
+	obs_frontend_streaming_start();
 }
 
 void StreamControlsDock::handleStopAll()
@@ -847,7 +895,7 @@ void StreamControlsDock::setEmptyStateVisible(bool visible)
 		return;
 	}
 	if (!emptyState_) {
-		emptyState_ = new QLabel("No stream targets configured.", this);
+		emptyState_ = new QLabel(localizedText("Controls.Empty", "No stream targets configured."), this);
 		emptyState_->setAlignment(Qt::AlignCenter);
 		emptyState_->setMinimumHeight(48);
 	}
@@ -892,7 +940,8 @@ StreamControlsDock::RowWidgets StreamControlsDock::createVisualRow(const QString
 	auto *badge = new PlatformBadge(platformId, displayName, row);
 	layout->addWidget(badge, 0, 1, 2, 1, Qt::AlignCenter);
 
-	auto *name = new QLabel(displayName.isEmpty() ? QStringLiteral("Untitled") : displayName, row);
+	auto *name = new QLabel(displayName.isEmpty() ? localizedText("Controls.Untitled", "Untitled") : displayName, row);
+	name->setTextFormat(Qt::PlainText);
 	name->setObjectName(QStringLiteral("dskTargetName"));
 	name->setMinimumWidth(0);
 	name->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
@@ -917,6 +966,7 @@ StreamControlsDock::RowWidgets StreamControlsDock::createVisualRow(const QString
 	statusLayout->setSpacing(5);
 	auto *statusLight = new StatusLight(statusLine);
 	auto *details = new QLabel(row);
+	details->setTextFormat(Qt::PlainText);
 	details->setObjectName(QStringLiteral("dskTargetState"));
 	details->setMinimumWidth(0);
 	details->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
@@ -961,9 +1011,7 @@ StreamControlsDock::RowWidgets StreamControlsDock::createTargetRow(const OutputT
 	connect(widgets.button, &QPushButton::clicked, this, &StreamControlsDock::handleButtonClicked);
 
 	auto *actionMenu = new QMenu(widgets.actionMenu);
-	auto *toggleAction = actionMenu->addAction(QStringLiteral("Start or stop this target"));
-	connect(toggleAction, &QAction::triggered, widgets.button, &QPushButton::click);
-	auto *actionEdit = actionMenu->addAction(QStringLiteral("Edit target"));
+	auto *actionEdit = actionMenu->addAction(localizedText("Controls.Edit", "Edit target"));
 	connect(actionEdit, &QAction::triggered, this, [this, id = target.id]() { emit editTargetRequested(id); });
 	widgets.actionMenu->setMenu(actionMenu);
 
@@ -978,14 +1026,16 @@ void StreamControlsDock::updateTargetRow(const OutputTarget &target, const Targe
 	const bool running = isRunning(target, runtime);
 	const bool startSuppressed = shouldBlockIndependentTwitchStart(target, suppressIndependentTwitch, running);
 	static_cast<PlatformBadge *>(widgets.badge)->setIdentity(target.platformId, target.name);
-	widgets.name->setText(target.name.isEmpty() ? QStringLiteral("Untitled") : target.name);
+	widgets.name->setText(target.name.isEmpty() ? localizedText("Controls.Untitled", "Untitled") : target.name);
 	widgets.name->setToolTip(target.name);
 	const QString detail = delayedStop
 		? localizedText("Stream.DelayStopping", "Sending buffered video")
 		: rowDetailText(target, runtime, startSuppressed);
-	const QString compactDetail = compactRowDetail(target, detail);
+	const QString compactDetail = runtime.dualOutputHasFailure ? detail : compactRowDetail(target, detail);
 	widgets.details->setText(compactDetail);
-	widgets.details->setToolTip(compactDetail == detail ? QString() : detail);
+	widgets.details->setToolTip(detail.isEmpty() ? QString()
+						    : QStringLiteral("<p>%1</p>").arg(detail.toHtmlEscaped()));
+	widgets.details->setAccessibleDescription(detail);
 	const bool liveWarning = isYouTubeTarget(target) && runtimePlatformIsWarning(runtime.platform) &&
 				 runtimeTransportIsRunning(runtime);
 	const QString detailStyle = liveWarning
@@ -999,18 +1049,21 @@ void StreamControlsDock::updateTargetRow(const OutputTarget &target, const Targe
 		static_cast<StatusLight *>(widgets.statusLight)
 			->setColor(startSuppressed ? QColor(QStringLiteral("#66717a")) : statusColor(target, runtime));
 	widgets.button->setProperty("targetId", target.id);
+	const bool transitioning = isBusy(target, runtime);
+	widgets.button->setProperty("transitioning", transitioning);
+	widgets.button->setProperty("stopMode", running);
 	const QString action = actionText(target, runtime);
-	widgets.button->setText(action.toUpper());
+	widgets.button->setText(action);
 	widgets.button->setAccessibleName(QString("%1 %2").arg(action, target.name));
 	widgets.button->setToolTip(startSuppressed
-					  ? QStringLiteral("Use the OBS Twitch row for Dual Format streaming.")
-					  : (running ? QString("Stop only %1.").arg(target.name)
-									: QString("Start only %1.").arg(target.name)));
+					  ? localizedText("Controls.TwitchHelp", "Use the OBS Twitch row for Dual Format streaming.")
+					  : (running ? localizedText("Controls.StopHelp", "Stop only %1.").arg(target.name)
+									: localizedText("Controls.StartHelp", "Start only %1.").arg(target.name)));
 	if (widgets.actionMenu) {
-		widgets.actionMenu->setAccessibleName(QString("More stream actions for %1").arg(target.name));
-		widgets.actionMenu->setToolTip(QString("More stream actions for %1.").arg(target.name));
+		widgets.actionMenu->setAccessibleName(localizedText("Controls.MenuHelp", "More stream actions for %1.").arg(target.name));
+		widgets.actionMenu->setToolTip(localizedText("Controls.MenuHelp", "More stream actions for %1.").arg(target.name));
 	}
-	widgets.button->setEnabled(!startSuppressed && !isBusy(target, runtime));
+	widgets.button->setEnabled(!startSuppressed && !transitioning);
 	const QString style = buttonStyle(target, runtime, startSuppressed);
 	if (widgets.button->styleSheet() != style)
 		widgets.button->setStyleSheet(style);
@@ -1018,19 +1071,20 @@ void StreamControlsDock::updateTargetRow(const OutputTarget &target, const Targe
 
 StreamControlsDock::RowWidgets StreamControlsDock::createObsNativeRow()
 {
-	RowWidgets widgets = createVisualRow(QStringLiteral("custom"), QStringLiteral("OBS Native Stream"));
+	RowWidgets widgets = createVisualRow(QStringLiteral("custom"), localizedText("Controls.Obs", "OBS Native Stream"));
 	connect(widgets.button, &QPushButton::clicked, this, &StreamControlsDock::handleObsNativeClicked);
+	const QString settingsHelp = localizedText("Controls.ObsSettingsHelp", "Edit this destination in OBS: Settings → Stream.");
+	widgets.actionMenu->setAccessibleName(localizedText("Controls.ObsMenu", "OBS stream options"));
+	widgets.actionMenu->setToolTip(settingsHelp);
 	auto *actionMenu = new QMenu(widgets.actionMenu);
-	auto *toggleAction = actionMenu->addAction(QStringLiteral("Start or stop OBS native stream"));
-	connect(toggleAction, &QAction::triggered, widgets.button, &QPushButton::click);
+	auto *settingsNotice = actionMenu->addAction(settingsHelp);
+	settingsNotice->setEnabled(false);
 	widgets.actionMenu->setMenu(actionMenu);
-	auto *notice = actionMenu->addAction(QStringLiteral("Managed by OBS stream settings"));
-	notice->setEnabled(false);
 	return widgets;
 }
 
 void StreamControlsDock::updateObsNativeRow(RowWidgets &widgets, const QString &platformId,
-					    const QString &serviceName, const QString &statusText,
+					    const QString &serviceName, TwitchDualFormatState formatState,
 					    const QString &detail)
 {
 	if (!widgets.row)
@@ -1041,22 +1095,24 @@ void StreamControlsDock::updateObsNativeRow(RowWidgets &widgets, const QString &
 	widgets.details->setText(obsNativeTransitioning_ && !obsNativeExpectedActive_ && obsNativeStopDelaySeconds_ > 0
 				 ? localizedText("Stream.DelayStopping", "Sending buffered video")
 				 : obsNativeTransitioning_
-				 ? (obsNativeExpectedActive_ ? QStringLiteral("Starting OBS native stream")
-							     : QStringLiteral("Stopping OBS native stream"))
-				 : (active ? (statusText == QStringLiteral("Dual Format ready")
-					      ? QStringLiteral("Live - Twitch Dual Format")
-					      : QStringLiteral("Live - OBS native stream"))
-					   : statusText));
+				 ? (obsNativeExpectedActive_ ? localizedText("Controls.ObsStarting", "Starting OBS native stream")
+							     : localizedText("Controls.ObsStopping", "Stopping OBS native stream"))
+				 : (active ? (twitchDualFormatActive(formatState)
+					      ? localizedText("Controls.ObsTwitchLive", "Live - Twitch Dual Format")
+					      : localizedText("Controls.ObsLive", "Live - OBS native stream"))
+					   : twitchDualFormatRowStatus(formatState)));
 	widgets.details->setToolTip(detail);
-	const QString action = obsNativeTransitioning_ ? (obsNativeExpectedActive_ ? QStringLiteral("Starting")
-									     : QStringLiteral("Stopping"))
-						      : (active ? QStringLiteral("Stop") : QStringLiteral("Start"));
-	widgets.button->setText(action.toUpper());
+	widgets.button->setProperty("transitioning", obsNativeTransitioning_);
+	widgets.button->setProperty("stopMode", active);
+	const QString action = obsNativeTransitioning_ ? (obsNativeExpectedActive_ ? localizedText("Status.Starting", "Starting")
+									     : localizedText("Status.Stopping", "Stopping"))
+						      : (active ? localizedText("Controls.Stop", "Stop") : localizedText("Controls.Start", "Start"));
+	widgets.button->setText(action);
 	widgets.button->setAccessibleName(QString("%1 OBS native streaming").arg(action));
 	widgets.button->setToolTip(obsNativeTransitioning_
-				   ? QStringLiteral("OBS native streaming is changing state.")
-				   : (active ? QStringLiteral("Stop OBS native streaming.")
-					     : QStringLiteral("Start OBS native streaming with the OBS account/settings.")));
+				   ? localizedText("Controls.ObsTransition", "OBS native streaming is changing state.")
+				   : (active ? localizedText("Controls.ObsStop", "Stop OBS native streaming.")
+					     : localizedText("Controls.ObsStart", "Start OBS native streaming with the OBS account/settings.")));
 	widgets.button->setEnabled(!obsNativeTransitioning_);
 	if (widgets.statusLight) {
 		const QColor color = obsNativeTransitioning_ ? QColor(QStringLiteral("#e8bd59"))

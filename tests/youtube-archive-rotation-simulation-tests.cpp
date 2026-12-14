@@ -150,12 +150,34 @@ void verifyUserRequestedTemplateSettings()
 	       snippet.value(QStringLiteral("description")) == QStringLiteral("Virtual archive simulation") &&
 	       snippet.value(QStringLiteral("scheduledStartTime")) == scheduled,
 	       "user-requested reuse copies editable settings and uses the requested schedule");
-	verify(status.value(QStringLiteral("privacyStatus")) == QStringLiteral("unlisted") &&
+	verify(status.value(QStringLiteral("privacyStatus")) == QStringLiteral("private") &&
 	       details.value(QStringLiteral("enableAutoStart")).toBool() &&
 	       !details.value(QStringLiteral("enableAutoStop")).toBool(true) &&
 	       !details.contains(QStringLiteral("boundStreamId")),
-	       "user-requested reuse preserves visibility and both automatic controls without writing a binding");
+	       "reservations default to private while retaining automatic controls without writing a binding");
+	const auto automatic = youtubeReservationBeforeBinding(body).value(QStringLiteral("contentDetails")).toObject();
+	verify(!automatic.value(QStringLiteral("enableAutoStart")).toBool(true) &&
+	       !automatic.value(QStringLiteral("monitorStream")).toObject().value(QStringLiteral("enableMonitorStream")).toBool(true),
+	       "automatic reservation stays disarmed during binding without enabling a monitor");
+	auto manualBody = body;
+	auto manualDetails = details;
+	manualDetails.insert(QStringLiteral("enableAutoStart"), false);
+	manualBody.insert(QStringLiteral("contentDetails"), manualDetails);
+	const auto prepared = youtubeReservationBeforeBinding(manualBody);
+	const auto beforeBind = prepared.value(QStringLiteral("contentDetails")).toObject();
+	const auto monitor = beforeBind.value(QStringLiteral("monitorStream")).toObject();
+	verify(monitor.value(QStringLiteral("enableMonitorStream")).toBool() &&
+	       monitor.value(QStringLiteral("broadcastStreamDelayMs")).toInt(-1) == 0 &&
+	       !beforeBind.value(QStringLiteral("enableAutoStart")).toBool(true) &&
+	       prepared.value(QStringLiteral("status")) == status && prepared.value(QStringLiteral("snippet")) == snippet,
+	       "manual and dual reservations preview with zero delay even after an automatic broadcast");
+	const auto fresh = youtubeReservationBeforeBinding(youtubeBroadcastTemplateInsertBody({}, scheduled));
+	verify(fresh.value(QStringLiteral("contentDetails")).toObject().value(QStringLiteral("monitorStream"))
+		       .toObject().value(QStringLiteral("enableMonitorStream")).toBool(),
+	       "first manual reservation enables preview without a previous broadcast");
 	const auto rotation = youtubeArchiveBroadcastInsertBody(source, 2, scheduled).value(QStringLiteral("contentDetails")).toObject();
+	verify(!rotation.value(QStringLiteral("monitorStream")).toObject().value(QStringLiteral("enableMonitorStream")).toBool(true),
+	       "archive splits retain direct transitions");
 	verify(!rotation.value(QStringLiteral("enableAutoStart")).toBool(true) &&
 	       rotation.value(QStringLiteral("enableAutoStop")).toBool(),
 	       "user-requested template defaults do not change archive rotation");

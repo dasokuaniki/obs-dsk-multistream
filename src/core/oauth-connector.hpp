@@ -3,10 +3,13 @@
 #include "core/http-client.hpp"
 #include "core/output-target.hpp"
 #include "core/youtube-stream-options.hpp"
+#include "core/youtube-start-reservation.hpp"
 
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QMap>
+#include <QSet>
 #include <QObject>
 #include <QLockFile>
 #include <memory>
@@ -47,17 +50,27 @@ struct YouTubeTemplatePreview {
 	QString privacy;
 	bool autoStart = false;
 	bool autoStop = false;
+	QString verticalStream;
 };
 
+struct YouTubeReservationOptions {
+	QString title;
+	QString privacy;
+	std::optional<bool> autoStart;
+};
+
+QDateTime youtubeReservationMinute(const QDateTime &time);
+
 enum class YouTubeTemplateOutcome {
-	Created, NoSource, StreamUnavailable, LoginRequired, LookupFailed, CreateFailed,
-	CreateUnconfirmed, BindingUnconfirmed, AutoStartUnconfirmed,
-	KeyConflict, ExistingReservation, RecoveredReservation, PendingAmbiguous, PendingNotFound,
-	PendingCleared, ReservationCheckFailed,
+	Created, StreamUnavailable, VerticalStreamUnavailable, LoginRequired, LookupFailed, CreateFailed,
+	CreateUnconfirmed, BindingUnconfirmed, AutoStartUnconfirmed, PrivacyMismatch, PrivacyUnconfirmed,
+	KeyConflict, VerticalKeyConflict, ActiveKeyConflict, ExistingReservation, ExistingAmbiguous, RecoveredReservation, RecoveredKeysUnconfirmed,
+	PendingAmbiguous, PendingNotFound,
+	PendingCleared, PendingOwnerReview, ReservationCheckFailed, InvalidServer, InvalidDestination, PendingOtherStream, PendingStreamMissing,
 	InvalidSchedule, PermissionDenied, ReservationLimit, RateLimited, StorageUnavailable, ReservationBusy,
 };
 
-enum class YouTubeReservationReview { Unreviewed, Missing, Ambiguous };
+enum class YouTubeReservationReview { Unreviewed, Missing, Ambiguous, RetiredStream };
 
 class OAuthConnector : public QObject {
 	Q_OBJECT
@@ -75,15 +88,18 @@ public:
 	bool prepareYouTubeTemplate(const OutputTarget &target, YouTubeReservationReview review = YouTubeReservationReview::Unreviewed);
 	bool isCreatingYouTubeTemplate() const;
 	bool isPreparingYouTubeTemplate() const;
-	void createYouTubeTemplate(const QDateTime &scheduledStart);
+	void createYouTubeTemplate(const QDateTime &scheduledStart, const YouTubeReservationOptions &options = {});
 	void cancelYouTubeTemplate();
+	const QMap<QString, QString> &youtubeReservationCandidates() const { return reservationReviewCandidates_; }
+	void setRegisteredReservationTargets(const QVector<OutputTarget> &targets);
 	void acknowledgeYouTubeReservation(const QString &id, bool notify = true);
 	bool isRunning() const;
 
 signals:
 	void finished(const dsk::OAuthConnectionResult &result);
 	void youtubeTemplateReady(const dsk::YouTubeTemplatePreview &preview);
-	void youtubeTemplateFinished(dsk::YouTubeTemplateOutcome outcome, const QString &broadcastId);
+	void youtubeTemplateFinished(dsk::YouTubeTemplateOutcome outcome, const QString &broadcastId,
+				     const QString &verticalStreamLabel = {});
 
 private slots:
 	void acceptCallbackConnection();
@@ -108,14 +124,19 @@ private:
 	bool requestSavedYouTubeToken(const OutputTarget &target, SavedYouTubeToken completion);
 	void finishYouTubeStreamLookup(const QString &warning = {});
 	void listCompletedYouTubeTemplates(const QString &pageToken = {});
-	void checkYouTubeTemplateStreamIdle(std::function<void(bool)> completion);
-	bool lockYouTubeReservation();
+	void checkActiveYouTubeReservations(bool afterBind, const QString &pageToken = {}, int page = 1);
+	void checkYouTubeTemplateStreamsIdle(bool afterBind);
+	bool lockYouTubeReservation(const QByteArray &streamHash);
+	void reviewMissingYouTubeStream();
+	bool rememberYouTubeCandidate(const QJsonObject &reservation);
 	bool writeYouTubeReservation(const QString &id = {});
 	void findKnownYouTubeReservation();
 	void finishYouTubeReservationSearch();
+	void finishRecoveredYouTubeReservation(const QString &id);
 	void checkUpcomingYouTubeReservations(bool recovering, const QString &pageToken = {}, int page = 1);
 	void insertYouTubeTemplate(QJsonObject body);
 	void bindYouTubeTemplate();
+	void verifyYouTubeTemplateBinding();
 	void enableYouTubeTemplateAutoStart();
 	void finishYouTubeTemplate(YouTubeTemplateOutcome outcome);
 	HttpRequest youtubeTemplateRequest(const QString &resource, const QUrlQuery &query,
@@ -128,21 +149,35 @@ private:
 		QString streamKey;
 		QString streamId;
 		QString streamLabel;
+		QString verticalStreamKey;
+		QString verticalStreamId;
+		QString verticalStreamLabel;
+		QString targetName;
+		QString targetId;
+		YouTubeStartReservation startReservation;
+		bool validServers = false;
+		bool validDestination = false;
 		QString broadcastId;
 		QString reservationPath;
 		QDateTime pendingSchedule;
 		QByteArray pendingTitleHash;
+		QByteArray pendingVerticalIdHash;
 		QByteArray pendingRecord;
 		QByteArray pendingOperationId;
 		QString pendingId;
-		QStringList boundCandidates;
-		QStringList unboundCandidates;
+		QSet<QByteArray> listedStreamHashes;
+		QString pendingPrivacy;
+		bool requestedAutoStart = false;
+		QMap<QString, QString> candidates; // Video ID to display title, across all pages.
+		QMap<QString, QByteArray> candidateDetails;
+		bool uncertainMatch = false;
 		std::unique_ptr<QLockFile> reservationLock;
 		QJsonArray completed;
 		QJsonObject source;
 		QJsonObject body;
 		int pageCount = 0;
 		bool creating = false;
+		bool dualOutput = false;
 		YouTubeReservationReview review = YouTubeReservationReview::Unreviewed;
 	};
 	std::optional<YouTubeTemplate> youtubeTemplate_;
@@ -159,9 +194,13 @@ private:
 	QTimer *timeout_ = nullptr;
 	RequestSender sendYouTubeRequest_;
 	QString youtubeReservationDirectory_;
+	std::optional<QSet<QString>> registeredReservationRecords_;
 	QString reservationReviewPath_;
 	QByteArray reservationReviewRecord_;
 	QString reservationReviewId_;
+	bool reservationReviewNeedsOwner_ = false;
+	QMap<QString, QString> reservationReviewCandidates_;
+	QMap<QString, QByteArray> reservationReviewDetails_;
 	YouTubeReservationReview reservationReview_ = YouTubeReservationReview::Unreviewed;
 	bool running_ = false;
 	bool refreshingYouTubeStreams_ = false;

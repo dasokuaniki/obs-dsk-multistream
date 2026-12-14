@@ -2,16 +2,18 @@
 
 DSK Multistream is an OBS Studio plugin for sending one OBS session to Twitch, YouTube, Kick, and Manual RTMP destinations.
 
-This repository contains the source for the **0.5.5 public beta**. The signed Windows installer is available from [DSK LABS](https://dsk.dasoku.org/download). It requires Windows 10 or later and 64-bit OBS Studio 32 or later, including OBS 33.
+This repository contains the source for the **0.5.6 public beta**. The signed Windows installer is available from [DSK LABS](https://dsk.dasoku.org/download). It requires Windows 10 or later and 64-bit OBS Studio 32 or later, including OBS 33.
 
 [Official download page](https://dsk.dasoku.org/download) · [Release notes](https://dsk.dasoku.org/releases)
+
+[日本語の説明書：横配信のエンコーダーを共有する](docs/account-connections.md#obs-main-ja)
 
 ## Scope
 
 - Start OBS plus all selected targets / stop all outputs.
 - Start / stop each target independently.
 - OBS Main, DSK Horizontal (1920×1080), and DSK Vertical (1080×1920) are distinct output choices.
-- Shared or dedicated encoders within each canvas group. Video encoders are not shared across different canvases; audio uses the existing OBS mix.
+- With sharing enabled, **OBS Main** destinations can reuse the running OBS stream's H.264 video. Start OBS first or use **Start All**. DSK keeps its own audio encoding and never shares video across canvases.
 - Horizontal and vertical canvases with mouse editing, snapping, source ordering, and independent saved layouts and OBS scene links.
 - One-click Twitch and Kick publisher login with automatic stream-key retrieval, publisher-configured YouTube OAuth, and manual RTMP targets.
 - Manual RTMP also supports domestic services such as TwitCasting and OPENREC when the service has issued an RTMP URL and stream key for the account.

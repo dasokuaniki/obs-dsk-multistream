@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28...3.30)
 
-project(obs-dsk-multistream VERSION 0.5.5 LANGUAGES CXX)
+project(obs-dsk-multistream VERSION 0.5.6 LANGUAGES CXX)
 
 # CMake 4.2 can mojibake the UTF-8 /showIncludes prefix from Japanese MSVC,
 # leaving Ninja with no header dependencies and stale incremental objects.
@@ -104,6 +104,8 @@ target_sources(
     src/core/oauth-connector.cpp
     src/core/oauth-connector.hpp
     src/core/oauth-youtube-template.cpp
+    src/core/youtube-start-reservation.cpp
+    src/core/youtube-start-reservation.hpp
     src/core/oauth-provider.cpp
     src/core/oauth-provider.hpp
     src/core/comment-viewer-contract.hpp
@@ -562,6 +564,8 @@ if(DSK_BUILD_TESTS)
     src/core/oauth-connector.cpp
     src/core/oauth-connector.hpp
     src/core/oauth-youtube-template.cpp
+    src/core/youtube-start-reservation.cpp
+    src/core/youtube-start-reservation.hpp
     src/core/youtube-archive-rotation.cpp
     src/core/youtube-archive-rotation.hpp
     src/core/secret-store.cpp

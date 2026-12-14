@@ -212,24 +212,36 @@ QJsonObject youtubeReusedBroadcastInsertBody(const QJsonObject &completedBroadca
 		title = QStringLiteral("Live stream");
 	if (title.size() > 100)
 		title = title.left(100).trimmed();
-	return youtubeBroadcastInsertBody(completedBroadcast, title, scheduledStartTimeUtc);
+	// Reuse without an explicit visibility choice must never publish an event.
+	auto body = youtubeBroadcastInsertBody(completedBroadcast, title, scheduledStartTimeUtc);
+	QJsonObject status = body.value(QStringLiteral("status")).toObject();
+	status.insert(QStringLiteral("privacyStatus"), QStringLiteral("private"));
+	body.insert(QStringLiteral("status"), status);
+	return body;
 }
 
 QJsonObject youtubeBroadcastTemplateInsertBody(const QJsonObject &completedBroadcast,
 					       const QString &scheduledStartTimeUtc)
 {
 	QJsonObject body = youtubeReusedBroadcastInsertBody(completedBroadcast, scheduledStartTimeUtc);
-	const QJsonObject sourceStatus = completedBroadcast.value(QStringLiteral("status")).toObject();
-	QJsonObject status = body.value(QStringLiteral("status")).toObject();
-	const QString privacy = sourceStatus.value(QStringLiteral("privacyStatus")).toString();
-	if (privacy != QStringLiteral("public") && privacy != QStringLiteral("unlisted"))
-		status.insert(QStringLiteral("privacyStatus"), QStringLiteral("private"));
-	body.insert(QStringLiteral("status"), status);
-
 	const QJsonObject previous = completedBroadcast.value(QStringLiteral("contentDetails")).toObject();
 	QJsonObject details = body.value(QStringLiteral("contentDetails")).toObject();
 	for (const QString &flag : {QStringLiteral("enableAutoStart"), QStringLiteral("enableAutoStop")})
 		details.insert(flag, previous.value(flag).toBool());
+	body.insert(QStringLiteral("contentDetails"), details);
+	return body;
+}
+
+QJsonObject youtubeReservationBeforeBinding(QJsonObject body)
+{
+	auto details = body.value(QStringLiteral("contentDetails")).toObject();
+	// Use the final user choice, not the previous broadcast or the temporary binding state.
+	const bool manual = !details.value(QStringLiteral("enableAutoStart")).toBool();
+	details.insert(QStringLiteral("enableAutoStart"), false);
+	QJsonObject monitor{{QStringLiteral("enableMonitorStream"), manual}};
+	if (manual)
+		monitor.insert(QStringLiteral("broadcastStreamDelayMs"), 0);
+	details.insert(QStringLiteral("monitorStream"), monitor);
 	body.insert(QStringLiteral("contentDetails"), details);
 	return body;
 }

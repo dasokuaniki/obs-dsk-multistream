@@ -1,8 +1,3 @@
-#ifndef DSK_DIAGNOSTICS_QT_FALLBACK
-#include <obs-module.h>
-#include <util/bmem.h>
-#endif
-
 #include "core/oauth-connector.hpp"
 #include "core/diagnostics.hpp"
 #include "core/oauth-provider.hpp"
@@ -92,15 +87,8 @@ OAuthConnector::OAuthConnector(QObject *parent, RequestSender youtubeRequestSend
 	  sendYouTubeRequest_(std::move(youtubeRequestSender)),
 	  youtubeReservationDirectory_(std::move(youtubeReservationDirectory))
 {
-#ifndef DSK_DIAGNOSTICS_QT_FALLBACK
-	if (youtubeReservationDirectory_.isEmpty()) {
-		char *path = obs_module_config_path("youtube-reservations");
-		if (path) {
-			youtubeReservationDirectory_ = QString::fromUtf8(path);
-			bfree(path);
-		}
-	}
-#endif
+	if (youtubeReservationDirectory_.isEmpty())
+		youtubeReservationDirectory_ = dsk::youtubeReservationDirectory();
 	if (!sendYouTubeRequest_)
 		sendYouTubeRequest_ = [this](HttpRequest request, HttpClient::Completion completion) {
 			http_->send(std::move(request), std::move(completion));
@@ -594,11 +582,29 @@ void OAuthConnector::handleYouTubeStreamsReply(HttpResponse response, const QStr
 		return;
 	}
 
+	// A 2xx response can still be an incomplete page. Never report that as
+	// a successful refresh, which would replace the editor's current selection.
 	const YouTubeStreamPage page = parseYouTubeStreamPage(object);
+	if (!page.complete) {
+		finishYouTubeStreamLookup(QStringLiteral("YouTube returned an incomplete stream list. Refresh the streams again."));
+		return;
+	}
+	if (youtubeTemplate_) {
+		// Excluded streams (e.g. single-use inputs) still exist. They must
+		// never be mistaken for a retired horizontal key.
+		for (const auto &row : object.value(QStringLiteral("items")).toArray()) {
+			const auto id = row.toObject().value(QStringLiteral("id")).toString().trimmed();
+			youtubeTemplate_->listedStreamHashes.insert(youtubeStreamIdHash(id));
+		}
+	}
 	for (const YouTubeStreamOption &stream : page.streams) {
 		bool duplicate = false;
 		for (const YouTubeStreamOption &existing : youtubeStreams_) {
-			if (existing.streamKey == stream.streamKey) {
+			if (existing.streamKey == stream.streamKey || existing.id == stream.id) {
+				if (existing.streamKey != stream.streamKey || existing.id != stream.id) {
+					finishYouTubeStreamLookup(QStringLiteral("The YouTube stream list changed. Refresh the streams again."));
+					return;
+				}
 				duplicate = true;
 				break;
 			}

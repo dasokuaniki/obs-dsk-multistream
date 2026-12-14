@@ -20,10 +20,15 @@ class TargetEditDialog : public QDialog {
 	Q_OBJECT
 
 public:
-	TargetEditDialog(const PlatformPresetRegistry &platforms, QWidget *parent = nullptr);
+	TargetEditDialog(const PlatformPresetRegistry &platforms, QWidget *parent = nullptr,
+			 OAuthConnector::RequestSender youtubeRequestSender = {}, QString youtubeReservationDirectory = {});
 
 	void setTarget(const OutputTarget &target);
 	void setNewTargetDefaults(const QString &targetId);
+	void setRegisteredReservationTargets(const QVector<OutputTarget> &targets)
+	{
+		oauthConnector_->setRegisteredReservationTargets(targets);
+	}
 	void fillTarget(OutputTarget &target) const;
 	OutputTarget acceptedTarget() const;
 	bool validateForSave(QString *errorMessage = nullptr) const;
@@ -47,12 +52,15 @@ private slots:
 	void refreshSavedYouTubeStreams();
 	void prepareYouTubeTemplate();
 	void confirmYouTubeTemplate(const dsk::YouTubeTemplatePreview &preview);
-	void showYouTubeTemplateResult(dsk::YouTubeTemplateOutcome outcome, const QString &broadcastId);
+	void showYouTubeTemplateResult(dsk::YouTubeTemplateOutcome outcome, const QString &broadcastId,
+				       const QString &verticalStreamLabel);
 	void handleOAuthFinished(const dsk::OAuthConnectionResult &result);
 	void applySelectedYouTubeStream(int index);
 
 private:
 	bool hasConnectedOAuthAccount(TargetAuthMode authMode) const;
+	const YouTubeStreamOption *selectedYouTubeVerticalStream() const;
+	QString verticalSelectionWarning(const OutputTarget &target) const;
 	void resetYouTubeStreamOptions();
 	void setYouTubeStreamOptions(QVector<YouTubeStreamOption> streams, bool preserveExistingKey,
 				    bool applySelection = true);
@@ -85,6 +93,8 @@ private:
 	TargetAuthMode loadedAuthMode_ = TargetAuthMode::ManualRtmp;
 	TargetAuthMode connectedAuthMode_ = TargetAuthMode::ManualRtmp;
 	bool oauthConnectedThisEdit_ = false;
+	bool youtubeReselectKey_ = false;
+	bool youtubeReselectVertical_ = false;
 	bool useSharedEncoderValue_ = true;
 	bool autoStartWithObsValue_ = false;
 	bool autoStopWithObsValue_ = true;
@@ -109,9 +119,11 @@ private:
 	QComboBox *youtubeVerticalStream_ = nullptr;
 	QWidget *youtubeVerticalStreamLabel_ = nullptr;
 	QLabel *youtubeDualHint_ = nullptr;
-	QString youtubeVerticalServer_;
-	QString youtubeVerticalKey_;
-	QString youtubeVerticalKeyRef_;
+	QComboBox *youtubeDualHorizontalSource_ = nullptr;
+	QWidget *youtubeDualHorizontalSourceLabel_ = nullptr;
+	QString savedVerticalServer_;
+	QString savedVerticalKey_;
+	QString savedVerticalKeyRef_;
 	QLabel *authStatus_ = nullptr;
 	QLabel *youtubeLegalLinks_ = nullptr;
 	QCheckBox *useCustomOAuthApp_ = nullptr;
@@ -122,6 +134,7 @@ private:
 	QPushButton *connectOAuthButton_ = nullptr;
 	QPushButton *refreshYouTubeStreamsButton_ = nullptr;
 	QPushButton *reuseYouTubeTemplateButton_ = nullptr;
+	QPushButton *saveButton_ = nullptr;
 	QLabel *platformHint_ = nullptr;
 	QLineEdit *server_ = nullptr;
 	QPushButton *presetServerButton_ = nullptr;

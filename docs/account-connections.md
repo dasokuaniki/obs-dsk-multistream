@@ -22,7 +22,103 @@ Distribution builds use the verified DSK publisher Google desktop OAuth applicat
 - Google treats installed applications as unable to keep a client secret confidential. The bundled desktop credential identifies the publisher app; user authorization remains protected by PKCE and the local callback.
 - DSK stores the user's refresh token in Windows Credential Manager. Bundled publisher credentials are not copied into target settings or the settings JSON.
 - `Use custom Google OAuth app` preserves the legacy path for advanced users and existing targets. Custom Client IDs and Client Secrets continue to be stored through the target's DSK credential references.
-- Before RTMP starts, DSK lists ready YouTube broadcasts. One ready broadcast is selected automatically; multiple broadcasts require an explicit choice. DSK retrieves the selected broadcast's bound stream key and sends video only after that choice is confirmed. If no ready broadcast exists, DSK can create a new broadcast from the most recent compatible reusable completed broadcast.
+### Preparing a broadcast
+
+Select the output direction and streams, then choose **Prepare a reservation**.
+Check the title, visibility and scheduled time before confirming. New reservations
+default to private. In dual mode both servers must support YouTube RTMPS and
+Auto-start stays off. When Auto-start is off, DSK requests a pre-live
+monitor with zero added delay for new reservations. This does not change
+existing reservations or make the broadcast live.
+
+A partial stream-list refresh keeps your previous choices.
+If a complete refresh no longer lists the vertical stream you just selected,
+choose the vertical stream again before saving or preparing the reservation.
+Save the destination before sending if you changed the streams.
+Before creation, DSK checks both upcoming and active events, then verifies
+that each selected input has exactly one idle status. Use different keys if
+another event is still live, even if its encoder is temporarily disconnected.
+
+For horizontal starts that use the YouTube API, DSK checks the prepared video
+ID, horizontal stream and visibility again before sending. If you prepared
+the event with Auto-start off, it must still be off. If a different reservation
+is found during preparation or recovery, DSK asks you to select the broadcast
+before starting. Check the title, time, visibility and Auto-start. The picker
+flags a different stream key without displaying the key. If the visibility,
+stream or Auto-start setting changes during selection, DSK stops before
+sending video. After connecting, DSK rechecks the selected broadcast before
+requesting a live transition. If the settings no longer match, DSK stops
+that output and discards its delayed frames. The same protection applies
+if another event starts using the key or a final lookup fails. Check Studio before retrying.
+This cannot recall video already sent or prevent YouTube's own Auto-start.
+
+Before starting an API-managed horizontal output, DSK also checks other
+broadcasts on the selected key. If another broadcast is live or starting,
+use a different key, even if Auto-start is off. If another upcoming broadcast
+has Auto-start on, disable it in Studio or use a different key. If DSK cannot
+verify the other broadcast's status or Auto-start setting, check Studio and
+retry. DSK does not send video while this check is unresolved.
+
+If creation was interrupted, check the result with **Prepare a reservation**
+on the original destination using the original horizontal key. Another
+destination using the same stream cannot confirm a guessed video ID.
+Checking a known reservation in Studio from that destination leaves the
+original destination's pending recovery intact. Return to the original
+destination and use **Prepare a reservation** to verify the same video ID.
+For a destination deleted or never saved in this OBS profile, review the interrupted
+operation in Studio from a destination using the same stream. Confirming
+the review clears the shared hold without authorizing a start. For another
+profile or a record without profile information, return to the original
+profile and destination to finish recovery.
+If the old horizontal key was retired, select a replacement and check the original
+channel and its reservations in Studio. Only confirm retirement if the old
+key is gone. This clears the local hold for the reviewed operation and leaves
+YouTube broadcasts intact. Prepare the next reservation or select an event
+explicitly before starting.
+
+Opening Studio or closing the confirmation keeps the start check in place
+across restarts. A newly confirmed reservation replaces the previous start
+choice for that destination.
+
+Without a prepared event or an outstanding review, DSK can automatically
+select a single private broadcast on the saved stream. A valid selection
+from [DSK Comment Viewer](comment-viewer-integration.md) identifies a
+specific event and is subject to the same key and visibility checks. Other
+eligible events require explicit selection. If no upcoming or active event
+exists and there is no pending selection, DSK can reuse a completed broadcast
+only when it was private and used the same saved stream. To create an event with
+different settings, use **Prepare a reservation**.
+
+<a id="obs-main-ja"></a>
+
+### 横配信のエンコーダーを共有する（0.5.6以降）
+
+**個別に開始する場合は、必ずOBS標準の配信を先に開始してください。** OBSが「配信中」になってから、YouTube横、Kick、カスタム配信などを好きな順で開始できます。
+
+1. 横の各配信先で映像元を「OBSメイン」にし、「条件が合えば映像エンコーダーを共有」をオンにします。YouTubeの横＋縦では、横の映像元だけを変更します。
+2. OBS標準と各配信先で、H.264、CBR、解像度、ビットレート、キーフレーム間隔をそろえます。エンコーダーを指定する場合は同じものを選びます。
+3. OBS標準から順に開始します。OBSの配信遅延がオフで、OBS標準と対象の配信先をまとめて開始する場合は「一括開始」でも共有できます。
+
+DSKから先に開始した配信は、後からOBS標準を開始しても自動で共有に切り替わりません。次の配信では上記の順番で開始してください。OBS標準の配信を開始すると、その配信先にも映像が送られます。DSKだけに送信したい場合は、DSKだけを開始してください。
+
+横の設定が一致すれば、OBS標準を含めて横映像のエンコードは1本です。縦映像や「DSK横型」の専用シーンは別にエンコードします。音声もOBS標準とは別です。
+
+### Sharing the OBS streaming encoder
+
+For one horizontal encode, select **OBS Main** for every horizontal destination
+and enable encoder sharing. In a paired YouTube destination, choose **OBS Main**
+under **Horizontal video source** only if you intend to send the OBS program
+instead of your separate horizontal scene. Vertical video stays independent.
+
+Start OBS first or use **Start All**. When starting OBS together with DSK,
+eligible destinations wait for the OBS start event. With stream delay enabled,
+simultaneous starts use DSK encoding to avoid applying the delay twice.
+Start OBS first to share in that case. If OBS fails or times out,
+check the affected cards and start them individually. A compatible single
+H.264 stream must match the output resolution, CBR bitrate, keyframe interval,
+and any explicitly chosen encoder. DSK encodes audio separately. A standalone
+start, incompatible stream, or separate scene uses DSK encoding. Starting OBS
+later does not switch an already running destination.
 
 ### Two encoders on one YouTube event
 
@@ -45,8 +141,9 @@ Before DSK starts YouTube OAuth, the editor displays the DSK privacy policy,
 YouTube Terms of Service, Google Privacy Policy, and Google permissions page.
 Google's own OAuth consent screen requests the actual account authorization. Disconnecting YouTube
 removes the saved account and refresh token after `Save`. The RTMP stream key
-remains available for reconnecting. Cancelling the editor keeps the previous
-saved connection. Access can also be revoked from
+remains saved on disconnect. On interactive reconnection, choose the stream
+again or re-enter a manual key if DSK cannot verify the old key against the
+new account's streams. Cancelling the editor keeps the previous saved connection. Access can also be revoked from
 <https://security.google.com/settings/security/permissions>; revoking at Google
 does not replace removal of the local credential.
 

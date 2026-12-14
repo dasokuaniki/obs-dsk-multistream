@@ -22,7 +22,7 @@ foreach(required IN ITEMS
   endif()
 endforeach()
 foreach(required IN ITEMS
-  "obs_frontend_add_dock_by_id(\"dsk_horizontal_layout\", \"DSK Horizontal\", horizontalDock)"
+  "obs_frontend_add_dock_by_id(\"dsk_horizontal_layout\", dockTitle.constData(), horizontalDock)"
   "horizontalDock->prepareForUnload();"
   "horizontalDock->handleSceneCollectionChanged();")
   string(FIND "${plugin}" "${required}" found)

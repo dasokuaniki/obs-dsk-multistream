@@ -1,6 +1,7 @@
 #include "ui/scene-router-dock.hpp"
 
 #include "ui/layout-widget-utils.hpp"
+#include "ui/localized-text.hpp"
 
 #include <QComboBox>
 #include <QFrame>
@@ -19,29 +20,15 @@ namespace {
 QString outputModeText(EncoderGroup group)
 {
 	if (group == EncoderGroup::DskVertical)
-		return QStringLiteral("Vertical layout");
+		return localizedText("Routes.Vertical", "Vertical layout");
 	if (group == EncoderGroup::DskHorizontalCanvas)
-		return QStringLiteral("Horizontal layout");
-	return QStringLiteral("OBS main output");
+		return localizedText("Routes.Horizontal", "Horizontal layout");
+	return localizedText("Routes.Main", "OBS main output");
 }
 
 QString targetDisplayName(const OutputTarget &target)
 {
-	return target.name.trimmed().isEmpty() ? QStringLiteral("Untitled") : target.name.trimmed();
-}
-
-bool canRouteTarget(const OutputTarget &target)
-{
-	return target.encoderGroup == EncoderGroup::DskHorizontal;
-}
-
-QString targetNoteText(const OutputTarget &target)
-{
-	if (target.encoderGroup == EncoderGroup::DskVertical)
-		return QStringLiteral("Uses DSK Vertical Layout");
-	if (target.encoderGroup == EncoderGroup::DskHorizontalCanvas)
-		return QStringLiteral("Uses DSK Horizontal Layout");
-	return QStringLiteral("Separate scene output");
+	return target.name.trimmed().isEmpty() ? localizedText("Routes.Untitled", "Untitled") : target.name.trimmed();
 }
 
 } // namespace
@@ -56,12 +43,12 @@ SceneRouterDock::SceneRouterDock(OutputManager *manager, QWidget *parent)
 
 	currentScene_ = new QLabel(this);
 	currentScene_->setStyleSheet(QStringLiteral("QLabel { color: #d8d8d8; font-weight: 700; }"));
-	currentScene_->setText(QStringLiteral("Current OBS scene: -"));
+	currentScene_->setText(localizedText("Routes.CurrentEmpty", "Current OBS scene: -"));
 	layout->addWidget(currentScene_);
 
 	summary_ = new QLabel(this);
 	summary_->setStyleSheet(QStringLiteral("QLabel { color: #9fa4ac; font-size: 11px; }"));
-	summary_->setText(QStringLiteral("No stream targets configured."));
+	summary_->setText(localizedText("Routes.Empty", "No stream targets configured."));
 	layout->addWidget(summary_);
 
 	auto *scroll = new QScrollArea(this);
@@ -75,7 +62,7 @@ SceneRouterDock::SceneRouterDock(OutputManager *manager, QWidget *parent)
 	scroll->setWidget(scrollBody);
 	layout->addWidget(scroll, 1);
 
-	auto *refreshButton = new QPushButton(QStringLiteral("Refresh Scenes"), this);
+	auto *refreshButton = new QPushButton(localizedText("Routes.Refresh", "Refresh Scenes"), this);
 	refreshButton->setMinimumHeight(26);
 	refreshButton->setStyleSheet(QStringLiteral(
 		"QPushButton { padding: 4px 10px; color: #e8e8e8; background-color: #34383f; "
@@ -132,7 +119,7 @@ void SceneRouterDock::populateSceneCombo(QComboBox *combo,
 	for (const QString &scene : scenes)
 		combo->addItem(scene, scene);
 	if (!selected.trimmed().isEmpty() && combo->findData(selected.trimmed()) < 0)
-		combo->addItem(QStringLiteral("Missing: %1").arg(selected.trimmed()), selected.trimmed());
+		combo->addItem(localizedText("Routes.Missing", "Missing: %1").arg(selected.trimmed()), selected.trimmed());
 
 	const int index = combo->findData(selected.trimmed());
 	combo->setCurrentIndex(index >= 0 ? index : 0);
@@ -178,15 +165,15 @@ QWidget *SceneRouterDock::createTargetRow(const OutputTarget &target,
 
 	auto *name = new QLabel(targetDisplayName(target), row);
 	name->setStyleSheet(QStringLiteral("QLabel { color: #f0f0f0; font-weight: 800; font-size: 12px; }"));
-	auto *note = new QLabel(QStringLiteral("%1 - %2").arg(outputModeText(target.encoderGroup), targetNoteText(target)), row);
+	auto *note = new QLabel(outputModeText(target.encoderGroup), row);
 	note->setStyleSheet(QStringLiteral("QLabel { color: #a4a7ad; font-size: 10px; }"));
 
 	auto *mode = new QComboBox(row);
-	mode->addItem(targetSceneModeDisplayName(TargetSceneMode::FollowObs),
+	mode->addItem(localizedText("TargetEdit.SceneFollowObs", "Follow OBS Program"),
 		      targetSceneModeToString(TargetSceneMode::FollowObs));
-	mode->addItem(targetSceneModeDisplayName(TargetSceneMode::FixedScene),
+	mode->addItem(localizedText("TargetEdit.SceneFixed", "Fixed OBS scene"),
 		      targetSceneModeToString(TargetSceneMode::FixedScene));
-	mode->addItem(targetSceneModeDisplayName(TargetSceneMode::LinkedScene),
+	mode->addItem(localizedText("TargetEdit.SceneLinked", "Linked OBS scenes"),
 		      targetSceneModeToString(TargetSceneMode::LinkedScene));
 	const int modeIndex = mode->findData(targetSceneModeToString(target.sceneMode));
 	mode->setCurrentIndex(modeIndex >= 0 ? modeIndex : 0);
@@ -202,7 +189,7 @@ QWidget *SceneRouterDock::createTargetRow(const OutputTarget &target,
 	auto *currentLink = new QComboBox(row);
 	populateSceneCombo(currentLink, scenes, routeForScene(target, currentObsScene, currentObsSceneUuid), true);
 
-	const bool canRoute = canRouteTarget(target);
+	const bool canRoute = targetSupportsSeparateObsScene(target);
 	const TargetRuntimeStatus runtime = manager_ ? manager_->runtimeStatusForTarget(target.id) : TargetRuntimeStatus{};
 	const bool targetRunning = runtimeHasSession(runtime) || runtimeTransportIsRunning(runtime) ||
 				   runtimeTransportIsBusy(runtime) || target.state == TargetState::Live ||
@@ -213,9 +200,9 @@ QWidget *SceneRouterDock::createTargetRow(const OutputTarget &target,
 	scene->setEnabled(canEditRoute && selectedMode != TargetSceneMode::FollowObs);
 	currentLink->setEnabled(canEditRoute && selectedMode == TargetSceneMode::LinkedScene && !currentObsScene.trimmed().isEmpty());
 
-	auto *modeLabel = new QLabel(QStringLiteral("Mode"), row);
-	auto *sceneLabel = new QLabel(QStringLiteral("Scene"), row);
-	auto *linkLabel = new QLabel(QStringLiteral("This OBS scene"), row);
+	auto *modeLabel = new QLabel(localizedText("Routes.Mode", "Mode"), row);
+	auto *sceneLabel = new QLabel(localizedText("Routes.Scene", "Scene"), row);
+	auto *linkLabel = new QLabel(localizedText("Routes.ThisScene", "This OBS scene"), row);
 	const QString labelStyle = QStringLiteral("QLabel { color: #8f949c; font-size: 10px; }");
 	modeLabel->setStyleSheet(labelStyle);
 	sceneLabel->setStyleSheet(labelStyle);
@@ -234,9 +221,9 @@ QWidget *SceneRouterDock::createTargetRow(const OutputTarget &target,
 	grid->setColumnStretch(2, 1);
 
 	if (!canEditRoute) {
-		const QString reason = targetRunning
-			? QStringLiteral("Stop this output before changing its scene routing.")
-			: QStringLiteral("Only DSK horizontal independent outputs can stream a separate OBS scene.");
+		const QString reason = !canRoute
+			? localizedText("Routes.Independent", "This destination does not use OBS scene routing.")
+			: localizedText("Routes.Busy", "Stop this output before changing its scene routing.");
 		mode->setToolTip(reason);
 		scene->setToolTip(mode->toolTip());
 		currentLink->setToolTip(mode->toolTip());
@@ -286,30 +273,28 @@ void SceneRouterDock::refresh()
 	const QString currentObsScene = manager_->currentObsSceneName();
 	const QString currentObsSceneUuid = manager_->currentObsSceneUuid();
 	currentScene_->setText(currentObsScene.isEmpty()
-				       ? QStringLiteral("Current OBS scene: -")
-				       : QStringLiteral("Current OBS scene: %1").arg(currentObsScene));
+				       ? localizedText("Routes.CurrentEmpty", "Current OBS scene: -")
+				       : localizedText("Routes.Current", "Current OBS scene: %1").arg(currentObsScene));
 
 	const QStringList scenes = manager_->obsSceneNames();
 	const auto &targets = manager_->targets();
 	int routable = 0;
 	for (const auto &target : targets) {
-		if (canRouteTarget(target))
+		if (targetSupportsSeparateObsScene(target))
 			++routable;
 		rows_->insertWidget(rows_->count() - 1,
 				    createTargetRow(target, scenes, currentObsScene, currentObsSceneUuid));
 	}
 
 	if (targets.isEmpty()) {
-		auto *empty = new QLabel(QStringLiteral("No stream targets configured."), this);
+		auto *empty = new QLabel(localizedText("Routes.Empty", "No stream targets configured."), this);
 		empty->setAlignment(Qt::AlignCenter);
 		empty->setMinimumHeight(42);
 		empty->setStyleSheet(QStringLiteral("QLabel { color: #9fa4ac; }"));
 		rows_->insertWidget(0, empty);
 	}
 
-	summary_->setText(QStringLiteral("%1 output%2 can use separate scenes")
-				  .arg(routable)
-				  .arg(routable == 1 ? QString() : QStringLiteral("s")));
+	summary_->setText(localizedText("Routes.Summary", "Destinations that can use separate scenes: %1").arg(routable));
 	refreshing_ = false;
 }
 

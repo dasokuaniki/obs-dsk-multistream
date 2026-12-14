@@ -73,12 +73,21 @@ inline QString userFacingYouTubeApiWarningText(const QString &message)
 
 inline QString userFacingYouTubePreflightWarningText(const QString &message)
 {
+	if (message.startsWith(QStringLiteral("YouTube broadcast start blocked: selected broadcast settings changed")))
+		return QStringLiteral("Video was not sent. The selected YouTube broadcast changed. Review the stream, visibility and Auto-start before starting again.");
+	if (message.startsWith(QStringLiteral("YouTube broadcast start blocked: prepared reservation")))
+		return QStringLiteral("Video was not sent. Check the prepared YouTube reservation, stream key, visibility and Auto-start before starting.");
 	if (message.startsWith(QStringLiteral("YouTube token refresh failed")))
 		return QStringLiteral("YouTube login could not be refreshed. Video was not sent.");
 	if (message.contains(QStringLiteral("quota"), Qt::CaseInsensitive))
 		return QStringLiteral("YouTube API quota is exhausted. Video was not sent, so choose or start the broadcast in YouTube Studio.");
-	if (message.startsWith(QStringLiteral("YouTube broadcast start blocked: multiple active broadcasts")))
+	if (message.startsWith(QStringLiteral("YouTube broadcast start blocked: multiple active broadcasts")) ||
+	    message.startsWith(QStringLiteral("YouTube broadcast start blocked: confirm the broadcast")))
 		return QStringLiteral("Choose the YouTube broadcast in DSK Streaming before video is sent.");
+	if (message == QStringLiteral("YouTube broadcast start blocked: this key is in use by another live or starting broadcast."))
+		return QStringLiteral("Video was not sent. Another YouTube broadcast on this key is live or starting. Choose a different key.");
+	if (message == QStringLiteral("YouTube broadcast start blocked: could not verify another broadcast on this key."))
+		return QStringLiteral("Video was not sent. Could not verify the stream binding, status or Auto-start of another YouTube broadcast. Check Studio and retry.");
 	if (message.startsWith(QStringLiteral("YouTube broadcast start blocked: another broadcast")))
 		return QStringLiteral("Another broadcast using this stream key has Auto-start enabled. Video was not sent; disable Auto-start on the other broadcast and retry.");
 	if (message.startsWith(QStringLiteral("YouTube broadcast start blocked: selected broadcast")))

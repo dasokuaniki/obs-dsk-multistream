@@ -19,6 +19,33 @@ struct EncoderProfile {
 	QString audioEncoderId;
 };
 
+inline bool wantsObsProgramEncoder(const OutputTarget &target)
+{
+	return target.useSharedEncoder && target.encoderGroup == EncoderGroup::DskHorizontal &&
+	       target.sceneMode == TargetSceneMode::FollowObs;
+}
+
+struct ObsStreamVideo {
+	QString codec;
+	QString encoderId;
+	QString rateControl;
+	int width;
+	int height;
+	qint64 bitrate;
+	qint64 keyframeSeconds;
+};
+
+inline bool compatibleObsStreamVideo(const OutputTarget &target, const EncoderProfile &profile,
+				     const ObsStreamVideo &video)
+{
+	return wantsObsProgramEncoder(target) && profile.group == EncoderGroup::DskHorizontal &&
+	       video.codec.compare(QStringLiteral("h264"), Qt::CaseInsensitive) == 0 &&
+	       video.rateControl.compare(QStringLiteral("CBR"), Qt::CaseInsensitive) == 0 &&
+	       video.width == profile.width && video.height == profile.height && video.width > video.height &&
+	       video.bitrate == profile.videoBitrateKbps && video.keyframeSeconds == profile.keyframeSeconds &&
+	       (target.videoEncoderId.trimmed().isEmpty() || target.videoEncoderId.trimmed() == video.encoderId);
+}
+
 class EncoderProfileManager {
 public:
 	EncoderProfile profileFor(EncoderGroup group) const;

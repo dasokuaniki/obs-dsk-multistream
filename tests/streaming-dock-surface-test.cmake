@@ -29,9 +29,9 @@ if(pages_layout_position EQUAL -1 OR toolbar_layout_position EQUAL -1 OR
    toolbar_layout_position LESS pages_layout_position)
   message(FATAL_ERROR "The Controls and Start/Stop All bar must sit below the streaming target cards")
 endif()
-if(NOT main_dock_cpp MATCHES "QStringLiteral\\(\"DSK Streaming\"\\)" OR
+if(NOT main_dock_cpp MATCHES "localizedText\\(\"DSKMultistream.Dock\", \"DSK Streaming\"\\)" OR
    NOT main_dock_cpp MATCHES "dock->setWindowTitle\\(dockTitle\\)")
-  message(FATAL_ERROR "The actual OBS dock title must remain DSK Streaming on every page")
+  message(FATAL_ERROR "The actual OBS dock must retain the same localized title on every page")
 endif()
 foreach(required_legal_url
     "https://dsk.dasoku.org/privacy"
@@ -43,6 +43,10 @@ foreach(required_legal_url
     message(FATAL_ERROR "The settings menu must keep the legal/support URL available: ${required_legal_url}")
   endif()
 endforeach()
+if(NOT controls_cpp MATCHES "widgets.details->setAccessibleDescription\\(detail\\)" OR
+   NOT controls_cpp MATCHES "detail.toHtmlEscaped\\(\\)")
+  message(FATAL_ERROR "Clipped stream status text must remain available in a plain text tooltip and accessible description")
+endif()
 if(controls_cpp MATCHES "stopAll_" OR controls_hpp MATCHES "stopAll_")
   message(FATAL_ERROR "Start All and Stop All must be one state-dependent control")
 endif()
@@ -160,6 +164,21 @@ if(NOT visuals_hpp MATCHES "youtube-icons-2x.png" OR
    visuals_hpp MATCHES "#25f4ee")
   message(FATAL_ERROR
     "Platform badges must use first-party YouTube/Twitch/Kick assets and an aligned neutral public TikTok glyph")
+endif()
+string(FIND "${controls_cpp}" "StreamControlsDock::RowWidgets StreamControlsDock::createObsNativeRow()" native_row_start)
+if(native_row_start EQUAL -1)
+  message(FATAL_ERROR "OBS native stream creation is missing")
+endif()
+string(SUBSTRING "${controls_cpp}" ${native_row_start} -1 native_controls)
+string(FIND "${native_controls}" "void StreamControlsDock::updateObsNativeRow(" native_row_end)
+if(native_row_end EQUAL -1)
+  message(FATAL_ERROR "OBS native stream update is missing")
+endif()
+string(SUBSTRING "${native_controls}" 0 ${native_row_end} native_create)
+if(NOT native_create MATCHES "widgets.actionMenu->setMenu" OR
+   native_create MATCHES "widgets.actionMenu->hide" OR
+   NOT native_create MATCHES "Controls.ObsSettingsHelp")
+  message(FATAL_ERROR "The OBS native stream must keep the shared action layout and show where to edit its settings")
 endif()
 foreach(asset_reference
     settings-button.png)

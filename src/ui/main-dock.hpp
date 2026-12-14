@@ -43,6 +43,7 @@ private:
 	void showPage(QWidget *page, const QString &title);
 	void updateDockTitle(const QString &pageTitle);
 	void editTargetById(const QString &id);
+	void moveSelectedTarget(int direction);
 
 	OutputManager *manager_ = nullptr;
 	QTableWidget *table_ = nullptr;
@@ -54,6 +55,8 @@ private:
 	QLabel *pageLabel_ = nullptr;
 	QPushButton *editButton_ = nullptr;
 	QPushButton *removeButton_ = nullptr;
+	QPushButton *moveUpButton_ = nullptr;
+	QPushButton *moveDownButton_ = nullptr;
 	VisibleRefreshGate targetRefreshGate_;
 	bool refreshPending_ = false;
 	bool refreshing_ = false;

@@ -104,6 +104,11 @@ QString newTargetId();
 bool validYouTubeDualServer(const QString &server);
 bool usesSavedYouTubeVerticalOutput(const OutputTarget &target);
 bool usesSavedYouTubeHorizontalOutput(const OutputTarget &target);
+inline bool targetSupportsSeparateObsScene(const OutputTarget &target)
+{
+	return !target.youtubeDualOutput && target.encoderGroup == EncoderGroup::DskHorizontal;
+}
+
 bool validateOutputTargetConfig(const OutputTarget &target, QString *errorMessage = nullptr, bool requireEnabled = true);
 QVector<QString> startAllTargetIds(const QVector<OutputTarget> &targets);
 

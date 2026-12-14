@@ -70,6 +70,8 @@ public:
 	bool addTarget(const OutputTarget &target);
 	bool mutateTargetForUi(const QString &id, const std::function<void(OutputTarget &)> &mutator);
 	void removeTarget(const QString &id);
+	bool canMoveTarget(const QString &id, int direction) const;
+	bool moveTarget(const QString &id, int direction);
 	void setTargetEnabled(const QString &id, bool enabled);
 	QString addRuntimeTarget(const OutputTarget &target);
 	void removeRuntimeTarget(const QString &id);
@@ -82,7 +84,7 @@ public:
 					     quint64 selectionGeneration);
 	void startAll();
 	void stopAll();
-	void suppressNextObsAutoStart();
+	void suppressNextObsAutoStart(const QVector<QString> &waitForProgram = {});
 	void suppressNextObsAutoStop();
 	void clearNextObsAutoStartSuppression();
 	void clearNextObsAutoStopSuppression();
@@ -254,6 +256,7 @@ private:
 					quint64 operationGeneration, const QString &message,
 					bool currentBroadcastMayBeComplete = false,
 					bool discardPreparedBroadcast = true);
+	void failYouTubeLookup(const QString &targetId, const QString &message, quint64 sessionSerial);
 	void setTargetApiWarning(const QString &targetId, const QString &message, quint64 sessionSerial = 0);
 	void clearTargetApiWarning(const QString &targetId);
 	void recoverDeferredObsContext();
@@ -281,6 +284,7 @@ private:
 	obs_canvas_t *horizontalCanvas_ = nullptr;
 	QHash<QString, obs_canvas_t *> sceneCanvases_;
 #endif
+	QPair<qsizetype, qsizetype> targetMoveIndices(const QString &id, int direction) const;
 	QVector<OutputTarget> targets_;
 	QVector<Session *> sessions_;
 	QHash<QString, TargetRuntimeStatus> runtimeStatuses_;
@@ -291,6 +295,7 @@ private:
 	QSet<QString> pendingPersistentRemovalIds_;
 	QSet<QString> pendingRuntimeRemovalIds_;
 	bool shuttingDown_ = false;
+	QVector<QString> pendingProgramStarts_;
 	bool suppressNextObsAutoStart_ = false;
 	bool suppressNextObsAutoStop_ = false;
 	bool unloadPrepared_ = false;

@@ -2,6 +2,13 @@
 
 All notable user-facing changes are documented in this file.
 
+## [0.5.6] - Public beta - 2026-12-14
+
+- Reuse the active OBS streaming video encoder for compatible OBS Main destinations. Start OBS first or use Start All with stream delay off. Separate scenes and vertical video keep their own encoders.
+- Choose OBS Main or a dedicated horizontal canvas for the horizontal leg of a paired YouTube destination. Keep the selected horizontal stream when switching a pair to horizontal only.
+- Enable the preview for new manual-start YouTube reservations. Recheck the intended event before starting and preserve recovery information across OBS restarts.
+- Improve stream controls, destination names and access to OBS streaming settings.
+
 ## [0.5.5] - Public beta - 2026-12-10
 
 - Schedule a YouTube broadcast from the last completed broadcast that used the selected horizontal key. Review the copied settings and schedule before creating it. For dual output, check the vertical key in YouTube Studio before sending.

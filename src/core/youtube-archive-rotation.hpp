@@ -37,4 +37,6 @@ QJsonObject youtubeReusedBroadcastInsertBody(const QJsonObject &completedBroadca
 QJsonObject youtubeBroadcastTemplateInsertBody(const QJsonObject &completedBroadcast,
 					       const QString &scheduledStartTimeUtc);
 
+QJsonObject youtubeReservationBeforeBinding(QJsonObject body);
+
 } // namespace dsk

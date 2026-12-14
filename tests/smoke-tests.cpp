@@ -80,6 +80,56 @@ QSet<QString> localeKeys(const QString &path)
 	return keys;
 }
 
+void testObsProgramSharing()
+{
+	using namespace dsk;
+	OutputTarget target;
+	EncoderProfile profile;
+	ObsStreamVideo native{QStringLiteral("h264"), QStringLiteral("obs_nvenc_h264_tex"),
+			      QStringLiteral("CBR"), 1920, 1080, 6000, 2};
+	auto matches = [&] { return compatibleObsStreamVideo(target, profile, native); };
+	check(matches(), "OBS Main follows the live H.264 encoder in automatic mode");
+	target.youtubeDualOutput = true;
+	target.audioBitrateKbps = 192;
+	check(matches(), "paired horizontal can share OBS video independently of audio");
+	target.encoderGroup = EncoderGroup::DskVertical;
+	check(!matches(), "never send OBS Main to a vertical destination");
+	target.encoderGroup = EncoderGroup::DskHorizontalCanvas;
+	check(!matches(), "never replace the separate horizontal composition");
+	target.encoderGroup = EncoderGroup::DskHorizontal;
+	target.youtubeDualOutput = false;
+	for (auto mode : {TargetSceneMode::FixedScene, TargetSceneMode::LinkedScene}) {
+		target.sceneMode = mode;
+		check(!matches(), "separate OBS scene cannot fall through to program");
+	}
+	target.sceneMode = TargetSceneMode::FollowObs;
+	target.useSharedEncoder = false;
+	check(!matches(), "unshared output never borrows OBS video");
+	target.useSharedEncoder = true;
+	target.videoEncoderId = QStringLiteral("obs_x264");
+	check(!matches(), "explicit encoder selection is honored");
+	target.videoEncoderId = native.encoderId;
+	check(matches(), "matching explicit encoder can share");
+	const auto compatible = native;
+	native.codec = QStringLiteral("hevc");
+	check(!matches(), "HEVC is not an H.264 fallback");
+	native = compatible;
+	native.width = 1280;
+	check(!matches(), "scaled output mismatch");
+	native = compatible;
+	native.height = 720;
+	check(!matches(), "height mismatch");
+	native = compatible;
+	native.bitrate = 4500;
+	check(!matches(), "bitrate mismatch");
+	native = compatible;
+	native.rateControl = QStringLiteral("VBR");
+	check(!matches(), "VBR is not interchangeable with CBR");
+	native = compatible;
+	native.keyframeSeconds = 0;
+	check(!matches(), "unknown keyframe interval cannot satisfy an explicit interval");
+}
+
 void testOutputTargetHelpers()
 {
 	using namespace dsk;
@@ -216,6 +266,34 @@ void testOutputTargetHelpers()
 	dual.streamKey = QStringLiteral("horizontal-fixture");
 	dual.youtubeVerticalKey = QStringLiteral("vertical-fixture");
 	check(validateOutputTargetConfig(dual, &error), "dual YouTube accepts distinct keys from one login");
+	dual.encoderGroup = EncoderGroup::DskHorizontal;
+	check(validateOutputTargetConfig(dual, &error), "dual YouTube also accepts the shared OBS Main route");
+	auto mainOnly = dual;
+	mainOnly.youtubeDualOutput = false;
+	mainOnly.youtubeVerticalKey.clear();
+	mainOnly.youtubeVerticalKeyRef = QStringLiteral("saved-vertical-ref");
+	mainOnly.streamKey.clear();
+	mainOnly.authCredentialRef = QStringLiteral("saved-horizontal-ref");
+	check(usesSavedYouTubeHorizontalOutput(mainOnly) && !usesSavedYouTubeVerticalOutput(mainOnly) &&
+	      validateOutputTargetConfig(mainOnly, &error) && wantsObsProgramEncoder(mainOnly),
+	      "paired horizontal-only OBS Main keeps the selected key and Studio start while sharing video");
+	mainOnly.authCredentialRef.clear();
+	check(!validateOutputTargetConfig(mainOnly, &error), "paired OBS Main never falls back to a different key");
+	mainOnly.youtubeBroadcastMode = YouTubeBroadcastMode::ArchiveRotation;
+	check(!usesSavedYouTubeHorizontalOutput(mainOnly), "archive rotation keeps its API flow");
+	mainOnly.youtubeBroadcastMode = YouTubeBroadcastMode::Normal;
+	mainOnly.youtubeVerticalKeyRef.clear();
+	check(!usesSavedYouTubeHorizontalOutput(mainOnly), "unpaired OBS Main keeps its API flow");
+	const auto savedShared = outputTargetFromJson(outputTargetToJson(dual));
+	check(savedShared.youtubeDualOutput && savedShared.encoderGroup == EncoderGroup::DskHorizontal &&
+	      savedShared.useSharedEncoder, "saving a dual destination retains its shared horizontal route");
+	dual.encoderGroup = EncoderGroup::DskHorizontalCanvas;
+	const auto savedCanvas = outputTargetFromJson(outputTargetToJson(dual));
+	check(savedCanvas.youtubeDualOutput && savedCanvas.encoderGroup == EncoderGroup::DskHorizontalCanvas,
+	      "saved dual destinations retain the original dedicated horizontal canvas");
+	dual.encoderGroup = EncoderGroup::DskVertical;
+	check(!validateOutputTargetConfig(dual, &error), "dual YouTube rejects a vertical source for its horizontal leg");
+	dual.encoderGroup = EncoderGroup::DskHorizontal;
 	dual.youtubeVerticalKey = dual.streamKey;
 	check(!validateOutputTargetConfig(dual, &error), "dual YouTube rejects matching keys");
 	dual.youtubeVerticalKey = QStringLiteral("vertical-fixture");
@@ -235,10 +313,34 @@ void testOutputTargetHelpers()
 	check(both.transport == TransportState::Active && both.totalFrames == 110 &&
 	      both.platform == PlatformLiveState::RtmpSignalOnly, "dual YouTube reports both feeds without assuming manual start");
 	verticalStatus.transport = TransportState::Failed;
+	verticalStatus.lastUserMessage = QStringLiteral("Failed to create video encoder.");
 	const auto partial = combinedYouTubeTransport(horizontalStatus, verticalStatus);
 	check(runtimeTransportIsRunning(partial) && partial.platform == PlatformLiveState::Unknown &&
-	      partial.transportMessage.contains(QStringLiteral("9:16: Failed")),
-	      "dual YouTube keeps the remaining route stoppable and reports the failed side");
+	      partial.dualOutputHasFailure &&
+	      partial.transportMessage.contains(QStringLiteral("9:16: Failed: Failed to create video encoder.")),
+	      "dual YouTube keeps the remaining route stoppable and reports why the vertical output failed");
+	horizontalStatus = {};
+	const auto rolledBack = combinedYouTubeTransport(horizontalStatus, verticalStatus);
+	check(rolledBack.transport == TransportState::Failed && rolledBack.dualOutputHasFailure &&
+	      runtimeStatusDetail(dual, rolledBack).contains(verticalStatus.lastUserMessage),
+	      "vertical startup error remains available after horizontal rollback");
+	verticalStatus = {};
+	horizontalStatus.transport = TransportState::Failed;
+	horizontalStatus.lastUserMessage = QStringLiteral("Connection failed.");
+	const auto horizontalFailure = combinedYouTubeTransport(horizontalStatus, verticalStatus);
+	check(horizontalFailure.transportMessage.startsWith(QStringLiteral("16:9: Failed: Connection failed.")),
+	      "dual YouTube reports a horizontal failure under the horizontal output");
+	dual.youtubeBroadcastMode = YouTubeBroadcastMode::Normal;
+	dual.sceneMode = TargetSceneMode::FixedScene;
+	dual.sceneName.clear();
+	check(!targetSupportsSeparateObsScene(dual) && validateOutputTargetConfig(dual, &error),
+	      "dual OBS main ignores an unused fixed scene setting");
+	auto standalone = valid;
+	standalone.encoderGroup = EncoderGroup::DskHorizontal;
+	standalone.sceneMode = TargetSceneMode::FixedScene;
+	standalone.sceneName.clear();
+	check(targetSupportsSeparateObsScene(standalone) && !validateOutputTargetConfig(standalone, &error),
+	      "a standalone fixed OBS scene still requires its scene to be selected");
 
 	OutputTarget disabledTarget = valid;
 	disabledTarget.enabled = false;
@@ -980,6 +1082,36 @@ void testYouTubeApiWarningHelpers()
 	check(liveYouTubeApiWarningRowText(youtube.lastError) == "RTMP only - login expired",
 	      "invalid_grant row text distinguishes RTMP from YouTube Live");
 
+	youtube.lastError = "YouTube broadcast start blocked: confirm the broadcast before sending.";
+	check(platformStateForYouTubeApiWarningText(youtube.lastError) == PlatformLiveState::MultipleBroadcasts &&
+	      userFacingYouTubePreflightWarningText(youtube.lastError).contains("before video is sent"),
+	      "the dock must keep a required confirmation open even when there is only one choice");
+	youtube.lastError = "YouTube broadcast lookup found no broadcasts ready for selection.";
+	check(platformStateForYouTubeApiWarningText(youtube.lastError) != PlatformLiveState::MultipleBroadcasts &&
+	      userFacingYouTubePreflightWarningText(youtube.lastError).contains("Video was not sent"),
+	      "an empty list cannot ask the user to select a nonexistent broadcast");
+	youtube.lastError = "YouTube broadcast start blocked: this key is in use by another live or starting broadcast.";
+	check(platformStateForYouTubeApiWarningText(youtube.lastError) == PlatformLiveState::Failed &&
+	      userFacingYouTubePreflightWarningText(youtube.lastError).contains("live or starting"),
+	      "preflight reports the specific reason video was not sent");
+	youtube.lastError = "YouTube broadcast start blocked: could not verify another broadcast on this key.";
+	check(platformStateForYouTubeApiWarningText(youtube.lastError) == PlatformLiveState::Failed &&
+	      userFacingYouTubePreflightWarningText(youtube.lastError).contains("Could not verify"),
+	      "preflight reports the specific reason video was not sent");
+	{
+		auto blocked = youtube;
+		blocked.state = TargetState::Error;
+		blocked.lastError = userFacingYouTubePreflightWarningText(youtube.lastError);
+		TargetRuntimeStatus failed;
+		failed.transport = TransportState::Failed;
+		failed.platform = PlatformLiveState::Failed;
+		check(!targetHasYouTubeApiWarning(blocked) && runtimeStatusDetail(blocked, failed) == blocked.lastError,
+		      "a stopped preflight must retain its cause and never report a connected RTMP session");
+	}
+	youtube.lastError = "YouTube broadcast start blocked: selected broadcast settings changed.";
+	check(userFacingYouTubePreflightWarningText(youtube.lastError).contains("Auto-start") &&
+	      platformStateForYouTubeApiWarningText(youtube.lastError) != PlatformLiveState::MultipleBroadcasts,
+	      "changed settings terminate the previous selection before sending");
 	youtube.lastError = "YouTube broadcast start blocked: multiple active broadcasts";
 	check(targetHasYouTubeApiWarning(youtube), "multiple broadcasts is API warning");
 	check(userFacingYouTubeApiWarningText(youtube.lastError).contains("Multiple YouTube broadcasts"),
@@ -1392,6 +1524,66 @@ void testYouTubeBroadcastSelection()
 	streams.insert(QStringLiteral("stream-a"), youtubeTestStream(QStringLiteral("stream-a"), QStringLiteral("key-a")));
 	streams.insert(QStringLiteral("stream-b"), youtubeTestStream(QStringLiteral("stream-b"), QStringLiteral("key-b")));
 
+	{
+		const auto firstStream = streams.value("stream-a");
+		const auto secondStream = streams.value("stream-b");
+		const auto replacement = youtubeTestStream("stream-a", "replacement-key");
+		check(youtubeBroadcastStreamsById({firstStream, secondStream, firstStream}) == streams &&
+		      youtubeBroadcastStreamsById({firstStream, replacement}).isEmpty() &&
+		      youtubeBroadcastStreamsById({replacement, firstStream}).isEmpty() &&
+		      youtubeBroadcastStreamsById({firstStream, QJsonObject{}}).isEmpty(),
+		      "contradictory or missing stream IDs cannot choose a key based on response order");
+		const auto id = QStringLiteral("review-broadcast");
+		auto selected = youtubeTestBroadcast(id, QStringLiteral("stream-a"));
+		selected["status"] = QJsonObject{{"lifeCycleStatus", "ready"}, {"privacyStatus", "private"}};
+		selected["contentDetails"] = QJsonObject{{"boundStreamId", "stream-a"}, {"enableAutoStart", false}};
+		YouTubeBroadcastReview automatic;
+		const auto chosen = selectYouTubeBroadcast({selected}, streams, "key-a", {}, YouTubeBroadcastSelectionMode::Preflight);
+		check(automatic.rememberPrivate(chosen) && automatic.matches(chosen) && !automatic.confirmed(),
+		      "remembering a private event does not grant explicit consent");
+		YouTubeBroadcastReview review;
+		auto waiting = selected;
+		waiting["id"] = "waiting";
+		waiting["contentDetails"] = QJsonObject{{"enableAutoStart", false}};
+		const auto pending = selectYouTubeBroadcast({waiting, selected}, streams, "key-a", "waiting",
+							   YouTubeBroadcastSelectionMode::Preflight);
+		const auto alternatives = review.offer(pending.candidates, streams, "key-a");
+		check(pending.state == YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable &&
+		      pending.streamKey.isEmpty() && alternatives.size() == 1 && alternatives.first().toObject().value("id") == id &&
+		      !review.approve("waiting") && review.approve(id),
+		      "an unbound Viewer reservation keeps usable alternatives for explicit selection only");
+		auto decision = selectYouTubeBroadcast({selected}, streams, QStringLiteral("key-a"), {},
+						      YouTubeBroadcastSelectionMode::Preflight, true);
+		check(decision.state == YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable && decision.streamKey.isEmpty(),
+		      "reviewing a different reservation cannot silently select even a lone private event");
+		const auto alternate = review.offer(decision.candidates, streams, QStringLiteral("key-b"));
+		const auto choices = review.offer(decision.candidates, streams, QStringLiteral("key-a"));
+		check(alternate.size() == 1 && !alternate.first().toObject().value("dskUsesTargetStream").toBool(true) &&
+		      choices.size() == 1 && choices.first().toObject().value("dskUsesTargetStream").toBool() &&
+		      !QJsonDocument(alternate).toJson().contains("key-a") && !QJsonDocument(alternate).toJson().contains("key-b"),
+		      "the dialog can warn about a different stream without getting either ingest key");
+		check(!review.approve(QStringLiteral("other")) &&
+		      review.approve(id) && !review.approve(id), "approval is limited to a single displayed choice");
+		const auto accepted = [&](QJsonObject event) {
+			return review.matches(selectYouTubeBroadcast({event}, streams, QStringLiteral("key-a"), id,
+								   YouTubeBroadcastSelectionMode::Preflight));
+		};
+		check(accepted(selected), "an unchanged manual selection is still usable");
+		auto updated = selected;
+		updated["status"] = QJsonObject{{"lifeCycleStatus", "ready"}, {"privacyStatus", "public"}};
+		check(!automatic.matches(selectYouTubeBroadcast({updated}, streams, "key-a", id, YouTubeBroadcastSelectionMode::Preflight)),
+		      "automatic selection cannot survive a privacy change");
+		check(!accepted(updated), "a switch to public invalidates manual consent for the same ID");
+		updated = selected;
+		updated["contentDetails"] = QJsonObject{{"boundStreamId", "stream-b"}};
+		check(!accepted(updated), "a different binding invalidates approval");
+		updated["contentDetails"] = QJsonObject{{"boundStreamId", "stream-a"}, {"enableAutoStart", true}};
+		check(!accepted(updated), "changed Auto-start invalidates approval");
+		streams["stream-a"] = youtubeTestStream("stream-a", "rotated");
+		check(!accepted(selected), "a replacement key on the original stream cannot inherit approval");
+		streams["stream-a"] = youtubeTestStream("stream-a", "key-a");
+		check(review.offer({}, streams, QStringLiteral("key-a")).isEmpty() && !review.confirmed(), "refreshing the options retires the old consent");
+	}
 	QJsonArray one{youtubeTestBroadcast(QStringLiteral("broadcast-a"), QStringLiteral("stream-a"))};
 	YouTubeBroadcastSelection selection = selectYouTubeBroadcast(one, streams, QString());
 	check(selection.state == YouTubeBroadcastSelectionState::Selected,
@@ -1403,11 +1595,47 @@ void testYouTubeBroadcastSelection()
 				   QStringLiteral("stale-saved-key"),
 				   {},
 				   YouTubeBroadcastSelectionMode::Preflight);
-	check(selection.state == YouTubeBroadcastSelectionState::Selected &&
-		      selection.broadcast.value(QStringLiteral("id")).toString() == QStringLiteral("broadcast-a"),
-	      "YouTube preflight selects the only eligible broadcast even when the saved key is stale");
-	check(selection.streamKey == QStringLiteral("key-a"),
-	      "YouTube preflight returns the selected broadcast's stream key for the RTMP session");
+	check(selection.state == YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable &&
+		      selection.streamKey.isEmpty() && selection.candidates.size() == 1,
+	      "a stale saved key requires an explicit choice before exposing the lone candidate's key");
+	auto publicBroadcast = one.first().toObject();
+	publicBroadcast.insert(QStringLiteral("status"), QJsonObject{
+		{QStringLiteral("lifeCycleStatus"), QStringLiteral("ready")},
+		{QStringLiteral("privacyStatus"), QStringLiteral("public")}});
+	const auto unbound = youtubeTestBroadcast(QStringLiteral("unbound"), {}, QStringLiteral("created"));
+	for (const auto &key : {QStringLiteral("key-a"), QStringLiteral("stale"), QString()}) {
+		selection = selectYouTubeBroadcast({unbound, publicBroadcast}, streams, key, {}, YouTubeBroadcastSelectionMode::Preflight);
+		check(selection.state == YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable &&
+			      selection.streamKey.isEmpty() && selection.candidates.size() == 1,
+		      "a public broadcast never replaces a private unbound event without confirmation");
+	}
+	check(!youtubeBroadcastIsPrivate(publicBroadcast) && !youtubeBroadcastIsPrivate(unbound),
+	      "an omitted or public visibility cannot be used for automatic completed-broadcast reuse");
+	auto privateBroadcast = publicBroadcast;
+	privateBroadcast.insert(QStringLiteral("status"), QJsonObject{
+		{QStringLiteral("lifeCycleStatus"), QStringLiteral("ready")},
+		{QStringLiteral("privacyStatus"), QStringLiteral("private")}});
+	selection = selectYouTubeBroadcast({privateBroadcast}, streams, QStringLiteral("key-a"), {},
+					   YouTubeBroadcastSelectionMode::Preflight);
+	check(selection.state == YouTubeBroadcastSelectionState::Selected && selection.streamKey == QStringLiteral("key-a"),
+	      "the only private broadcast on the saved key can still be selected automatically");
+	selection = selectYouTubeBroadcast({privateBroadcast}, streams, QStringLiteral("key-b"), {},
+					   YouTubeBroadcastSelectionMode::Preflight);
+	check(selection.state == YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable && selection.streamKey.isEmpty(),
+	      "a different private key also requires confirmation");
+	auto changedCopy = privateBroadcast;
+	changedCopy.insert(QStringLiteral("status"), QJsonObject{{QStringLiteral("lifeCycleStatus"), QStringLiteral("ready")},
+							       {QStringLiteral("privacyStatus"), QStringLiteral("public")}});
+	selection = selectYouTubeBroadcast({privateBroadcast, changedCopy}, streams, QStringLiteral("key-a"),
+					   privateBroadcast.value(QStringLiteral("id")).toString(),
+					   YouTubeBroadcastSelectionMode::Preflight);
+	check(selection.state == YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable &&
+	      selection.streamKey.isEmpty() && selection.candidates.isEmpty(),
+	      "inconsistent copies of one event cannot authorize a start or offer a substitute");
+	selection = selectYouTubeBroadcast({privateBroadcast, privateBroadcast}, streams, QStringLiteral("key-a"), {},
+					   YouTubeBroadcastSelectionMode::Preflight);
+	check(selection.state == YouTubeBroadcastSelectionState::Selected && selection.candidates.size() == 1,
+	      "identical copies across pages do not create an extra choice");
 
 	QJsonArray two = one;
 	two.push_back(youtubeTestBroadcast(QStringLiteral("broadcast-b"), QStringLiteral("stream-b")));
@@ -1503,10 +1731,44 @@ void testYouTubeBroadcastSelection()
 					   QStringLiteral("key-a"),
 					   QStringLiteral("broadcast-b"),
 					   YouTubeBroadcastSelectionMode::Preflight);
-	check(youtubeHasConflictingAutoStart(selection.candidates, QStringLiteral("broadcast-b")),
-	      "YouTube preflight blocks RTMP while a non-selected broadcast can auto-start on the same stream key");
-	check(!youtubeHasConflictingAutoStart(selection.candidates, QStringLiteral("broadcast-a")),
-	      "the selected broadcast's own Auto-start setting is not treated as a conflict");
+	using Conflict = YouTubeStreamConflict;
+	const auto checkOther = [&](QString lifecycle, QJsonValue automatic, Conflict expected) {
+		auto other = firstConflict;
+		auto details = firstConflictDetails;
+		details.insert("enableAutoStart", automatic);
+		other.insert("contentDetails", details);
+		QJsonObject status{{"privacyStatus", "public"}};
+		if (!lifecycle.isEmpty())
+			status.insert("lifeCycleStatus", lifecycle);
+		other.insert("status", status);
+		const QJsonArray all{other, selection.broadcast};
+		check(youtubeStreamConflict(all, inactiveDuplicateKeyStreams, selection) == expected,
+		      "the original listing must rule out a second live, starting, automatic or unverifiable broadcast");
+	};
+	checkOther("ready", true, Conflict::AutoStart);
+	checkOther("ready", false, Conflict::None);
+	checkOther("live", false, Conflict::Live);
+	checkOther("liveStarting", false, Conflict::Live);
+	checkOther("live", true, Conflict::Live);
+	checkOther("ready", QStringLiteral("false"), Conflict::Unverified);
+	checkOther("ready", QJsonValue::Undefined, Conflict::Unverified);
+	checkOther({}, true, Conflict::Unverified);
+	checkOther("unknown", false, Conflict::Unverified);
+	checkOther("complete", QJsonValue::Undefined, Conflict::None);
+	auto unresolved = firstConflict;
+	unresolved["status"] = QJsonObject{{"lifeCycleStatus", "live"}};
+	unresolved["contentDetails"] = QJsonObject{{"boundStreamId", "unknown-stream"}};
+	check(youtubeStreamConflict({selection.broadcast, unresolved}, inactiveDuplicateKeyStreams, selection) == Conflict::Unverified,
+	      "an unknown live binding cannot be assumed to use a different key");
+	auto own = selection.broadcast;
+	own.insert("status", QJsonObject{{"lifeCycleStatus", "live"}});
+	auto ownDetails = own.value("contentDetails").toObject();
+	ownDetails.insert("enableAutoStart", true);
+	own.insert("contentDetails", ownDetails);
+	auto differentStreams = inactiveDuplicateKeyStreams;
+	differentStreams.insert("stream-a", youtubeTestStream("stream-a", "different"));
+	check(youtubeStreamConflict({own, firstConflict}, differentStreams, selection) == Conflict::None,
+	      "the selected broadcast's own Auto-start, its reconnect and another key are not conflicts");
 
 	QJsonArray completedChoice{
 		youtubeTestBroadcast(QStringLiteral("broadcast-a"), QStringLiteral("stream-a")),
@@ -1749,8 +2011,12 @@ void testYouTubeArchiveRotationHelpers()
 		      QStringLiteral("Keep this description"),
 	      "YouTube zero-broadcast recovery preserves the previous description");
 	check(reusedBody.value(QStringLiteral("status")).toObject().value(QStringLiteral("privacyStatus")).toString() ==
-		      QStringLiteral("unlisted"),
-	      "YouTube zero-broadcast recovery preserves the previous privacy status");
+		      QStringLiteral("private"),
+	      "YouTube zero-broadcast recovery cannot inherit an unlisted visibility");
+	auto publicSource = latestCompleted;
+	publicSource.insert(QStringLiteral("status"), QJsonObject{{QStringLiteral("privacyStatus"), QStringLiteral("public")}});
+	check(youtubeBroadcastIsPrivate(youtubeReusedBroadcastInsertBody(publicSource, QStringLiteral("2026-08-06T12:00:05Z"))),
+	      "YouTube zero-broadcast recovery cannot inherit public visibility");
 	check(!reusedBody.value(QStringLiteral("status")).toObject().contains(QStringLiteral("madeForKids")),
 	      "YouTube zero-broadcast recovery omits read-only audience state");
 	const QJsonObject reusedDetails = reusedBody.value(QStringLiteral("contentDetails")).toObject();
@@ -2052,6 +2318,7 @@ int main(int argc, char **argv)
 {
 	QCoreApplication app(argc, argv);
 
+	testObsProgramSharing();
 	testOutputTargetHelpers();
 	testLayoutsAndProfiles();
 	testVerticalLayoutChangeClassification();
