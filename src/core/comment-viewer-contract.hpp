@@ -210,7 +210,7 @@ inline QUrl commentViewerBrowserDockUrl(const QUrl &viewerUrl)
 {
 	QUrl baseUrl = viewerUrl;
 	baseUrl.setPath({});
-	baseUrl.setQuery({});
+	baseUrl.setQuery(QString{});
 	baseUrl.setFragment({});
 	if (!isSupportedCommentViewerBaseUrl(baseUrl) ||
 	    viewerUrl != baseUrl.resolved(QUrl(QStringLiteral("/viewer?dock=chat&send=1")))) {

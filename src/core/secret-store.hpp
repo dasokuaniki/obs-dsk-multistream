@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QString>
+#include <QStringList>
 
 namespace dsk {
 
@@ -17,6 +18,8 @@ public:
 	SecretReadResult readSecretResult(const QString &credentialRef, QString *secret,
 					QString *errorMessage = nullptr) const;
 	bool deleteSecret(const QString &credentialRef, QString *errorMessage = nullptr) const;
+
+	QStringList versionedProfileRefs(const QString &profilePrefix) const;
 
 	static QString streamKeyCredentialRef(const QString &targetId);
 	static QString oauthClientSecretCredentialRef(const QString &targetId);

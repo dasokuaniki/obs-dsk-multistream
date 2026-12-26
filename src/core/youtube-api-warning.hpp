@@ -1,8 +1,49 @@
 #pragma once
 
 #include "core/output-target.hpp"
+#include "core/youtube-broadcast-selector.hpp"
 
 namespace dsk {
+
+inline QString youtubeEndedText()
+{
+	return QStringLiteral("YouTube broadcast ended or was revoked. Output stopped.");
+}
+
+inline QString youtubeStudioCheckText()
+{
+	return QStringLiteral("Unable to verify YouTube broadcast status. Check YouTube Studio.");
+}
+
+inline QString youtubeAutoStartEnabledText()
+{
+	return QStringLiteral("Auto-start enabled - check the broadcast in YouTube Studio");
+}
+
+inline QString youtubeConflictText(YouTubeStreamConflict conflict)
+{
+	switch (conflict) {
+	case YouTubeStreamConflict::AutoStart:
+		return QStringLiteral("Turn off Auto-start on the other broadcast using the horizontal key, then retry.");
+	case YouTubeStreamConflict::Live:
+		return QStringLiteral("Another broadcast is live or starting on the horizontal key.");
+	case YouTubeStreamConflict::VerticalAutoStart:
+		return QStringLiteral("Turn off Auto-start on the other broadcast using the vertical key, then retry.");
+	case YouTubeStreamConflict::VerticalLive:
+		return QStringLiteral("Another broadcast is live or starting on the vertical key.");
+	case YouTubeStreamConflict::WrongVertical:
+		return QStringLiteral("Choose a broadcast assigned to the saved vertical key or its paired horizontal key.");
+	case YouTubeStreamConflict::VerticalUnverified:
+		return QStringLiteral("Check the vertical key and Auto-start settings in Studio, then retry.");
+	case YouTubeStreamConflict::WrongHorizontal:
+		return QStringLiteral("Choose the configured horizontal key in Studio, then retry.");
+	case YouTubeStreamConflict::Unverified:
+		return QStringLiteral("Check the stream key and broadcast settings in Studio, then retry.");
+	case YouTubeStreamConflict::None:
+		return {};
+	}
+	return {};
+}
 
 inline bool isYouTubeTarget(const OutputTarget &target)
 {
@@ -73,6 +114,11 @@ inline QString userFacingYouTubeApiWarningText(const QString &message)
 
 inline QString userFacingYouTubePreflightWarningText(const QString &message)
 {
+	if (message == QStringLiteral("YouTube broadcast start blocked: OBS already uses the selected input."))
+		return QStringLiteral("The OBS native stream is already using this YouTube key.");
+	const QString conflictPrefix = QStringLiteral("YouTube broadcast start blocked: input conflict. ");
+	if (message.startsWith(conflictPrefix))
+		return message.mid(conflictPrefix.size());
 	if (message.startsWith(QStringLiteral("YouTube broadcast start blocked: selected broadcast settings changed")))
 		return QStringLiteral("Video was not sent. The selected YouTube broadcast changed. Review the stream, visibility and Auto-start before starting again.");
 	if (message.startsWith(QStringLiteral("YouTube broadcast start blocked: prepared reservation")))

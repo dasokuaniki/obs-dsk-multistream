@@ -53,10 +53,26 @@ struct YouTubeTemplatePreview {
 	QString verticalStream;
 };
 
+constexpr qsizetype MaxYouTubeThumbnailBytes = 2 * 1024 * 1024;
+
+struct YouTubeThumbnail {
+	QByteArray bytes;
+	QByteArray mimeType;
+	bool valid() const
+	{
+		return bytes.size() >= 4 && bytes.size() <= MaxYouTubeThumbnailBytes &&
+		       ((mimeType == "image/png" && bytes.startsWith("\x89PNG\r\n\x1a\n")) ||
+			(mimeType == "image/jpeg" && bytes.startsWith("\xff\xd8\xff")));
+	}
+};
+
+enum class YouTubeThumbnailStatus { None, Uploaded, Failed };
+
 struct YouTubeReservationOptions {
 	QString title;
 	QString privacy;
 	std::optional<bool> autoStart;
+	YouTubeThumbnail thumbnail;
 };
 
 QDateTime youtubeReservationMinute(const QDateTime &time);
@@ -90,6 +106,11 @@ public:
 	bool isPreparingYouTubeTemplate() const;
 	void createYouTubeTemplate(const QDateTime &scheduledStart, const YouTubeReservationOptions &options = {});
 	void cancelYouTubeTemplate();
+	bool canUploadYouTubeThumbnail(const QString &id) const;
+	bool uploadYouTubeThumbnail(const QString &id, const YouTubeThumbnail &image = {});
+	bool isUploadingYouTubeThumbnail() const;
+	YouTubeThumbnailStatus youtubeThumbnailStatus(const QString &id) const;
+	void discardYouTubeThumbnail(const QString &id);
 	const QMap<QString, QString> &youtubeReservationCandidates() const { return reservationReviewCandidates_; }
 	void setRegisteredReservationTargets(const QVector<OutputTarget> &targets);
 	void acknowledgeYouTubeReservation(const QString &id, bool notify = true);
@@ -175,12 +196,23 @@ private:
 		QJsonArray completed;
 		QJsonObject source;
 		QJsonObject body;
+		YouTubeThumbnail thumbnail;
 		int pageCount = 0;
 		bool creating = false;
 		bool dualOutput = false;
 		YouTubeReservationReview review = YouTubeReservationReview::Unreviewed;
 	};
 	std::optional<YouTubeTemplate> youtubeTemplate_;
+	struct ThumbnailUpload {
+		QString id;
+		QString accessToken;
+		QString verticalLabel;
+		YouTubeTemplateOutcome outcome;
+		YouTubeThumbnail image;
+		YouTubeThumbnailStatus status = YouTubeThumbnailStatus::None;
+		bool uploading = false;
+	};
+	std::optional<ThumbnailUpload> thumbnailUpload_;
 	TargetAuthMode authMode_ = TargetAuthMode::ManualRtmp;
 	QString clientId_;
 	QString clientSecret_;

@@ -37,6 +37,35 @@ enum class PlatformLiveState {
 	Failed,
 };
 
+inline constexpr int YouTubeStudioInitialChecks = 24;
+
+inline constexpr int youtubeStudioPollIntervalMs(bool automatic, int remaining, bool slowRefresh = false)
+{
+	if (slowRefresh)
+		return 60000;
+	const int fastChecks = automatic ? 5 : YouTubeStudioInitialChecks;
+	return remaining > YouTubeStudioInitialChecks - fastChecks ? 5000 : 30000;
+}
+
+struct YouTubeStudioStatus {
+	PlatformLiveState state;
+	QString message;
+};
+
+inline YouTubeStudioStatus youtubeStudioStatus(const QJsonObject &broadcast, bool dual)
+{
+	const auto lifecycle = broadcast.value(QStringLiteral("status")).toObject().value(QStringLiteral("lifeCycleStatus")).toString();
+	if (lifecycle == QStringLiteral("live"))
+		return {PlatformLiveState::Live, QStringLiteral("YouTube broadcast is live")};
+	if (lifecycle == QStringLiteral("liveStarting"))
+		return {PlatformLiveState::LiveStarting, QStringLiteral("YouTube is switching to live")};
+	if (broadcast.value(QStringLiteral("contentDetails")).toObject().value(QStringLiteral("enableAutoStart")).toBool())
+		return {PlatformLiveState::RtmpSignalOnly, youtubeAutoStartEnabledText()};
+	if (dual)
+		return {PlatformLiveState::RtmpSignalOnly, QStringLiteral("Check both previews and the broadcast status in YouTube Studio.")};
+	return {PlatformLiveState::NeedsManualStart, QStringLiteral("YouTube preparing - start in YouTube Studio")};
+}
+
 struct TargetRuntimeStatus {
 	QString targetId;
 	quint64 sessionSerial = 0;
@@ -121,16 +150,26 @@ inline bool runtimeTransportIsRunning(const TargetRuntimeStatus &status)
 	       status.transport == TransportState::Active || status.transport == TransportState::Reconnecting;
 }
 
+inline bool youtubeFeedSending(TransportState transport)
+{
+	return transport == TransportState::Connected || transport == TransportState::Active;
+}
+
+inline bool hasStudioBroadcastStatus(const TargetRuntimeStatus &status)
+{
+	return status.platform == PlatformLiveState::AuthExpired || status.platform == PlatformLiveState::Live ||
+	       status.platform == PlatformLiveState::LiveStarting ||
+	       (status.platform == PlatformLiveState::RtmpSignalOnly &&
+		(status.platformMessage == youtubeAutoStartEnabledText() || status.platformMessage == youtubeStudioCheckText()));
+}
+
 inline TargetRuntimeStatus combinedYouTubeTransport(TargetRuntimeStatus horizontal,
 						    const TargetRuntimeStatus &vertical)
 {
 	const TransportState first = horizontal.transport;
 	const TransportState second = vertical.transport;
 	const auto has = [first, second](TransportState state) { return first == state || second == state; };
-	const auto sending = [](TransportState state) {
-		return state == TransportState::Connected || state == TransportState::Active;
-	};
-	const bool bothSending = sending(first) && sending(second);
+	const bool bothSending = youtubeFeedSending(first) && youtubeFeedSending(second);
 	horizontal.dualOutputHasFailure = has(TransportState::Failed);
 	if (has(TransportState::Stopping))
 		horizontal.transport = TransportState::Stopping;
@@ -138,7 +177,7 @@ inline TargetRuntimeStatus combinedYouTubeTransport(TargetRuntimeStatus horizont
 		horizontal.transport = TransportState::Reconnecting;
 	else if (has(TransportState::Starting))
 		horizontal.transport = TransportState::Starting;
-	else if (sending(first) || sending(second))
+	else if (youtubeFeedSending(first) || youtubeFeedSending(second))
 		horizontal.transport = TransportState::Active;
 	else if (has(TransportState::Failed))
 		horizontal.transport = TransportState::Failed;
@@ -161,6 +200,8 @@ inline TargetRuntimeStatus combinedYouTubeTransport(TargetRuntimeStatus horizont
 	horizontal.transportMessage = QStringLiteral("16:9: %1 / 9:16: %2")
 					      .arg(describeSide(first, horizontal.lastUserMessage),
 						   describeSide(second, vertical.lastUserMessage));
+	if (bothSending && hasStudioBroadcastStatus(horizontal))
+		return horizontal;
 	horizontal.platformMessage = horizontal.transportMessage;
 	// The two transport sessions do not determine whether YouTube has gone live.
 	horizontal.platform = bothSending ? PlatformLiveState::RtmpSignalOnly : PlatformLiveState::Unknown;
@@ -244,6 +285,9 @@ inline QString runtimeStatusLabel(const OutputTarget &target, const TargetRuntim
 
 inline QString runtimeStatusDetail(const OutputTarget &target, const TargetRuntimeStatus &status)
 {
+	if (target.youtubeDualOutput && status.transport == TransportState::Active && !status.dualOutputHasFailure &&
+	    hasStudioBroadcastStatus(status))
+		return status.platformMessage;
 	if (target.youtubeDualOutput && status.transport != TransportState::Idle &&
 	    !status.transportMessage.trimmed().isEmpty())
 		return status.transportMessage;

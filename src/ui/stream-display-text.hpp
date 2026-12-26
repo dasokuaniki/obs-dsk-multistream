@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ui/localized-text.hpp"
+#include "core/youtube-api-warning.hpp"
 
 namespace dsk {
 
@@ -18,8 +19,17 @@ inline QString validationMessageForDisplay(const QString &message)
 	if (message == QStringLiteral("The legacy generic RTMP URL cannot be used. Paste the server URL issued for this stream."))
 		return localizedText("TargetEdit.ValidationLegacyUrl",
 			    "The legacy generic RTMP URL cannot be used. Paste the server URL issued for this stream.");
+	if (message == QStringLiteral("Server URL needs its hidden part again."))
+		return localizedText("TargetEdit.ValidationServerParams",
+			    "To change the stream key, paste the complete server URL again as well.");
+	if (message == QStringLiteral("Check the provider ingest server. Enter credentials separately from the server URL."))
+		return localizedText("TargetEdit.ValidationServerEndpoint",
+			    "Check the server URL. Paste the one issued by the service, without a user name, password or #.");
 	if (message == QStringLiteral("Stream key is empty."))
 		return localizedText("TargetEdit.ValidationStreamKey", "Enter a stream key.");
+	if (message == QStringLiteral("Stream key is needed for the new server."))
+		return localizedText("TargetEdit.ValidationNewServerKey",
+			    "The server URL has changed, so the saved stream key is not used. Paste the stream key for the new server as well.");
 	if (message == QStringLiteral("Reconnect settings are invalid."))
 		return localizedText("TargetEdit.ValidationReconnect", "Check the reconnect settings.");
 	if (message == QStringLiteral("Encoder settings are outside the supported range."))
@@ -46,6 +56,24 @@ inline QString validationMessageForDisplay(const QString &message)
 
 inline QString streamStatusForDisplay(const QString &message)
 {
+	if (message == QStringLiteral("The OBS native stream is already using this YouTube key."))
+		return localizedText("Controls.ObsYouTubeKeyInUse", "OBS is already using this YouTube stream key. Choose a different key.");
+	if (message == youtubeConflictText(YouTubeStreamConflict::AutoStart))
+		return localizedText("Controls.BroadcastSharedAuto", "Turn off Auto-start on the other broadcast using the horizontal key, then retry.");
+	if (message == youtubeConflictText(YouTubeStreamConflict::Live))
+		return localizedText("Controls.BroadcastLiveKey", "Another broadcast is live or starting on the horizontal key.");
+	if (message == youtubeConflictText(YouTubeStreamConflict::VerticalAutoStart))
+		return localizedText("Controls.BroadcastVerticalAuto", "Turn off Auto-start on the other broadcast using the vertical key, then retry.");
+	if (message == youtubeConflictText(YouTubeStreamConflict::VerticalLive))
+		return localizedText("Controls.BroadcastVerticalLive", "Another broadcast is live or starting on the vertical key.");
+	if (message == youtubeConflictText(YouTubeStreamConflict::WrongVertical))
+		return localizedText("Controls.BroadcastWrongVertical", "Choose a broadcast assigned to the saved vertical key or its paired horizontal key.");
+	if (message == youtubeConflictText(YouTubeStreamConflict::VerticalUnverified))
+		return localizedText("Controls.BroadcastVerticalUnverified", "Check the vertical key and Auto-start settings in Studio, then retry.");
+	if (message == youtubeConflictText(YouTubeStreamConflict::WrongHorizontal))
+		return localizedText("Controls.BroadcastWrongHorizontal", "Choose the configured horizontal key in Studio, then retry.");
+	if (message == youtubeConflictText(YouTubeStreamConflict::Unverified))
+		return localizedText("Controls.BroadcastUnverified", "Check the stream key and broadcast settings in Studio, then retry.");
 	if (message == QStringLiteral("Partial output failure"))
 		return localizedText("Status.PartialFailure", "Partial output failure");
 	if (message == QStringLiteral("Idle"))
@@ -119,6 +147,12 @@ inline QString streamStatusForDisplay(const QString &message)
 		return localizedText("Status.YouTubeStarting", "YouTube starting");
 	if (message == QStringLiteral("YouTube monitor is testing"))
 		return localizedText("Status.YouTubeTestingDetail", "YouTube monitor is testing");
+	if (message == youtubeEndedText())
+		return localizedText("Status.YouTubeEnded", "YouTube broadcast ended or was revoked. Output stopped.");
+	if (message == youtubeStudioCheckText())
+		return localizedText("Status.YouTubeStudioCheck", "Unable to verify YouTube broadcast status. Check YouTube Studio.");
+	if (message == youtubeAutoStartEnabledText())
+		return localizedText("Status.YouTubeAutoEnabled", "Auto-start enabled - check the broadcast in YouTube Studio");
 	if (message == QStringLiteral("YouTube is switching to live"))
 		return localizedText("Status.YouTubeLiveStarting", "YouTube is switching to live");
 	if (message == QStringLiteral("RTMP connected - checking YouTube Live"))
@@ -203,7 +237,7 @@ inline QString streamDetailForDisplay(const QString &message)
 	const auto describeSide = [](const QString &side) {
 		const QString failure = QStringLiteral("Failed: ");
 		if (side.startsWith(failure))
-			return streamErrorForDisplay(side.mid(failure.size()));
+			return streamStatusForDisplay(streamErrorForDisplay(side.mid(failure.size())));
 		return streamStatusForDisplay(side);
 	};
 	if (message.startsWith(horizontalPrefix) && vertical >= horizontalPrefix.size())

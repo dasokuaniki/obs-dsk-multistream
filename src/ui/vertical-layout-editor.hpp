@@ -57,7 +57,8 @@ protected:
 private slots:
 	void refreshSourceList();
 	void refreshSceneList();
-	void addItem();
+	void addItem(const QString &name);
+	void refreshUsers();
 	void removeItem();
 	void moveItemUp();
 	void moveItemDown();
@@ -103,6 +104,7 @@ private:
 	QListWidget *verticalScenes_ = nullptr;
 	QListWidget *sceneLinks_ = nullptr;
 	QLabel *activeSceneStatus_ = nullptr;
+	QLabel *users_ = nullptr;
 	QLabel *sourcesHeader_ = nullptr;
 	QComboBox *source_ = nullptr;
 	QListWidget *items_ = nullptr;

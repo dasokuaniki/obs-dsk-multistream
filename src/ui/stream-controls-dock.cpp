@@ -1,30 +1,42 @@
 #include "ui/stream-controls-dock.hpp"
 #include "ui/localized-text.hpp"
 #include "ui/stream-display-text.hpp"
+#include "ui/youtube-thumbnail-image.hpp"
+#include "core/http-client.hpp"
 
 #include "ui/stream-control-visuals.hpp"
+#include "ui/button-height-style.hpp"
 #include "ui/stream-control-assets.hpp"
 #include "ui/stream-controls-state.hpp"
 
 #include "core/diagnostics.hpp"
 #include "core/oauth-provider.hpp"
 #include "core/youtube-api-warning.hpp"
+#include "core/youtube-broadcast-selector.hpp"
+#include "core/youtube-start-reservation.hpp"
 
 #include <obs.h>
 #include <obs-frontend-api.h>
 #include <util/config-file.h>
 
 #include <QDateTime>
+#include <QComboBox>
+#include <QDesktopServices>
+#include <QFormLayout>
 #include <QFrame>
 #include <QGraphicsDropShadowEffect>
 #include <QGridLayout>
 #include <QHBoxLayout>
-#include <QInputDialog>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QListWidget>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
 #include <QMenu>
+#include <QMessageBox>
 #include <QPushButton>
+#include <QPixmap>
 #include <QScrollArea>
 #include <QSizePolicy>
 #include <QSet>
@@ -33,10 +45,36 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <limits>
 
 namespace dsk {
 namespace {
+
+class StreamRowsScrollArea final : public QScrollArea {
+public:
+	explicit StreamRowsScrollArea(QWidget *parent) : QScrollArea(parent)
+	{
+		viewport()->installEventFilter(this);
+	}
+
+protected:
+	bool eventFilter(QObject *watched, QEvent *event) override
+	{
+		if ((watched == viewport() && event->type() == QEvent::Resize) ||
+		    (watched == widget() && event->type() == QEvent::LayoutRequest)) {
+			if (auto *rows = widget(); rows && rows->layout()) {
+				auto *layout = rows->layout();
+				const int height = layout->hasHeightForWidth()
+							 ? layout->heightForWidth(viewport()->width())
+							 : layout->minimumSize().height();
+				if (height >= 0 && rows->minimumHeight() != height)
+					rows->setMinimumHeight(height);
+			}
+		}
+		return QScrollArea::eventFilter(watched, event);
+	}
+};
 
 struct ObsNativeStreamInfo {
 	bool available = false;
@@ -76,7 +114,7 @@ QString rowDetailText(const OutputTarget &target, const TargetRuntimeStatus &run
 	if (runtime.dualOutputHasFailure)
 		return streamDetailForDisplay(runtimeStatusDetail(target, runtime));
 	if (runtimeHasSession(runtime) || runtimeTransportIsRunning(runtime)) {
-		if (target.youtubeDualOutput && runtime.platform == PlatformLiveState::RtmpSignalOnly)
+		if (target.youtubeDualOutput && runtime.platform == PlatformLiveState::RtmpSignalOnly && !hasStudioBroadcastStatus(runtime))
 			return localizedText("Stream.YouTubeDualSending", "Sending both feeds · Check YouTube Studio");
 		if (target.youtubeDualOutput || runtime.transport == TransportState::Starting ||
 		    runtime.transport == TransportState::Stopping || runtime.transport == TransportState::Reconnecting)
@@ -101,6 +139,9 @@ QString rowDetailText(const OutputTarget &target, const TargetRuntimeStatus &run
 			case PlatformLiveState::Preparing:
 				return localizedText("Controls.YoutubePreparing", "YouTube preparing");
 			case PlatformLiveState::RtmpSignalOnly:
+				if (hasStudioBroadcastStatus(runtime))
+					return streamDetailForDisplay(runtime.platformMessage);
+				[[fallthrough]];
 			case PlatformLiveState::Unknown:
 				return localizedText("Controls.YoutubeChecking", "Checking YouTube Live");
 			case PlatformLiveState::NotApplicable:
@@ -170,6 +211,23 @@ QString youtubePrivacyLabel(const QString &privacy)
 	return privacy;
 }
 
+QUrl youtubeBroadcastThumbnailUrl(const QJsonObject &broadcast)
+{
+	const auto id = broadcast.value(QStringLiteral("id")).toString();
+	if (!validYouTubeBroadcastId(id))
+		return {};
+	const auto thumbnails = broadcast.value(QStringLiteral("snippet")).toObject().value(QStringLiteral("thumbnails")).toObject();
+	const auto pathPrefix = QStringLiteral("/vi/") + id + QLatin1Char('/');
+	for (const auto &size : {QStringLiteral("medium"), QStringLiteral("default"), QStringLiteral("high")}) {
+		const QUrl url(thumbnails.value(size).toObject().value(QStringLiteral("url")).toString(), QUrl::StrictMode);
+		if (url.isValid() && url.scheme() == QStringLiteral("https") && url.host() == QStringLiteral("i.ytimg.com") &&
+		    url.port(443) == 443 && url.userInfo().isEmpty() && !url.hasQuery() && !url.hasFragment() &&
+		    url.path().startsWith(pathPrefix) && !url.path().mid(pathPrefix.size()).contains(QLatin1Char('/')))
+			return url;
+	}
+	return {};
+}
+
 QString youtubeBroadcastChoiceLabel(const QJsonObject &broadcast)
 {
 	const QJsonObject snippet = broadcast.value(QStringLiteral("snippet")).toObject();
@@ -209,17 +267,19 @@ QString buttonStyle(const OutputTarget &target, const TargetRuntimeStatus &runti
 				     : transitioning ? QStringLiteral("#8e979f")
 				     : (isRunning(target, runtime) ? QStringLiteral("#ff6c72")
 								   : QStringLiteral("#e6e9ec"));
-	return QStringLiteral("QPushButton#dskTargetPrimaryAction { color: %1; background: transparent; border: 0; padding: 0; }")
-		.arg(color);
+	return QStringLiteral("QPushButton#dskTargetPrimaryAction { color: %1; background: transparent; border: 0; padding: 0; %2 }")
+		.arg(color, fixedButtonHeightStyle(30));
 }
 
 QString allControlStyle(bool stopMode)
 {
 	if (stopMode)
 		return QStringLiteral("QPushButton#dskAllStreamsToggle { padding: 0; font-family: 'Bahnschrift SemiBold Condensed'; "
-				      "font-size: 12px; font-weight: 800; letter-spacing: 1px; background: transparent; border: 0; }");
+				      "font-size: 12px; font-weight: 800; letter-spacing: 1px; background: transparent; border: 0; %1 }")
+			.arg(fixedButtonHeightStyle(28));
 	return QStringLiteral("QPushButton#dskAllStreamsToggle { padding: 0 7px; font-family: 'Bahnschrift SemiBold Condensed'; "
-			      "font-size: 12px; font-weight: 800; letter-spacing: 1px; background: transparent; border: 0; }");
+			      "font-size: 12px; font-weight: 800; letter-spacing: 1px; background: transparent; border: 0; %1 }")
+		.arg(fixedButtonHeightStyle(28));
 }
 
 QColor statusColor(const OutputTarget &target, const TargetRuntimeStatus &runtime)
@@ -289,17 +349,37 @@ QString twitchDualFormatRowStatus(TwitchDualFormatState state)
 {
 	switch (state) {
 	case TwitchDualFormatState::NotTwitch:
+	case TwitchDualFormatState::EnhancedBroadcastingDisabled:
 		return localizedText("Status.Ready", "Ready");
 	case TwitchDualFormatState::VerticalCanvasUnavailable:
 		return localizedText("Controls.TwitchVerticalUnavailable", "DSK Vertical unavailable");
-	case TwitchDualFormatState::EnhancedBroadcastingDisabled:
-		return localizedText("Controls.TwitchEnhanced", "Enable Enhanced Broadcasting");
 	case TwitchDualFormatState::VerticalCanvasNotSelected:
 		return localizedText("Controls.TwitchSelectCanvas", "Select DSK Vertical canvas");
 	case TwitchDualFormatState::Ready:
 		return localizedText("Controls.TwitchReady", "Dual Format ready");
 	}
 	return localizedText("Status.Ready", "Ready");
+}
+
+constexpr const char *StartAllConfigSection = "DSKStreamControls";
+constexpr const char *StartAllIncludesObsKey = "StartAllIncludesObs";
+
+bool obsNativeIncludedInStartAll()
+{
+	config_t *config = obs_frontend_get_profile_config();
+	if (!config)
+		return true;
+	config_set_default_bool(config, StartAllConfigSection, StartAllIncludesObsKey, true);
+	return config_get_bool(config, StartAllConfigSection, StartAllIncludesObsKey);
+}
+
+void saveObsNativeIncludedInStartAll(bool included)
+{
+	config_t *config = obs_frontend_get_profile_config();
+	if (!config)
+		return;
+	config_set_bool(config, StartAllConfigSection, StartAllIncludesObsKey, included);
+	config_save_safe(config, "tmp", "bak");
 }
 
 } // namespace
@@ -314,7 +394,7 @@ StreamControlsDock::StreamControlsDock(OutputManager *manager, QWidget *parent)
 	layout->setContentsMargins(0, 0, 0, 0);
 	layout->setSpacing(0);
 
-	auto *scrollArea = new QScrollArea(this);
+	auto *scrollArea = new StreamRowsScrollArea(this);
 	scrollArea->setObjectName(QStringLiteral("dskStreamingRowsViewport"));
 	scrollArea->setWidgetResizable(true);
 	scrollArea->setFrameShape(QFrame::NoFrame);
@@ -359,6 +439,15 @@ StreamControlsDock::StreamControlsDock(OutputManager *manager, QWidget *parent)
 		"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"));
 
 	if (manager_) {
+		connect(manager_, &OutputManager::obsYouTubeStartBlocked, this, [this](const char *localeKey, const QString &message) {
+			const QByteArray fallback = message.toUtf8();
+			QMessageBox::warning(this, QStringLiteral("YouTube"), localizedText(localeKey, fallback.constData()));
+		});
+		connect(manager_, &OutputManager::obsYouTubeStartApproved, this, [this](const QVector<QString> &peers) {
+			beginObsNativeTransition(true);
+			manager_->suppressNextObsAutoStart(peers);
+			obs_frontend_streaming_start();
+		});
 		connect(manager_, &OutputManager::targetsChanged, this, &StreamControlsDock::scheduleRefresh,
 			Qt::QueuedConnection);
 		connect(manager_, &OutputManager::targetRuntimeChanged, this, &StreamControlsDock::scheduleRefresh,
@@ -438,12 +527,41 @@ void StreamControlsDock::refreshYouTubeBroadcastDialog(const YouTubeBroadcastSel
 {
 	if (!youtubeBroadcastDialog_ || request.labels.isEmpty())
 		return;
-	const QString selected = youtubeBroadcastDialog_->textValue();
+	auto *list = youtubeBroadcastDialog_->findChild<QListWidget *>();
+	auto *buttons = youtubeBroadcastDialog_->findChild<QDialogButtonBox *>();
+	auto *help = youtubeBroadcastDialog_->findChild<QLabel *>(QStringLiteral("broadcastHelp"));
+	const bool linked = manager_ && manager_->obsYouTubePreflightTarget() == request.targetId;
+	const auto targets = manager_ && linked ? manager_->targets() : QVector<OutputTarget>{};
+	const bool paired = std::any_of(targets.cbegin(), targets.cend(), [&](const OutputTarget &target) {
+		return target.id == request.targetId && target.youtubeDualOutput;
+	});
+	if (request.ids.count(QString()) == request.ids.size())
+		help->setText(localizedText("Controls.BroadcastBlocked", "No broadcast can start. Check the reasons below, then cancel and retry."));
+	else if (paired)
+		help->setText(localizedText("Controls.BroadcastObsPaired", "OBS sends horizontal video. Before starting, verify the vertical key in YouTube Studio."));
+	else if (linked)
+		help->setText(localizedText("Controls.BroadcastObsHorizontal", "OBS will send horizontal video to the selected broadcast."));
+	else
+		help->setText(localizedText("Controls.BroadcastHelp", "Select the broadcast to start."));
 	activeYouTubeBroadcastSelection_ = request;
-	youtubeBroadcastDialog_->setComboBoxItems(request.labels);
-	youtubeBroadcastDialog_->setTextValue(request.labels.contains(selected) ? selected : request.labels.first());
-	youtubeBroadcastDialog_->raise();
-	youtubeBroadcastDialog_->activateWindow();
+	list->clear();
+	buttons->button(QDialogButtonBox::Ok)->setEnabled(false);
+	for (int row = 0; row < request.labels.size(); ++row) {
+		new QListWidgetItem(request.labels.at(row), list);
+	}
+	if (request.ids.size() - request.ids.count(QString()) == 1) {
+		for (int row = 0; row < request.ids.size(); ++row) {
+			if (!request.ids.at(row).isEmpty()) {
+				list->setCurrentRow(row);
+				break;
+			}
+		}
+	}
+	list->setFocus();
+	if (youtubeBroadcastDialog_->isVisible()) {
+		youtubeBroadcastDialog_->raise();
+		youtubeBroadcastDialog_->activateWindow();
+	}
 }
 
 void StreamControlsDock::showNextYouTubeBroadcastSelection()
@@ -457,36 +575,146 @@ void StreamControlsDock::showNextYouTubeBroadcastSelection()
 		if (!isYouTubeBroadcastRequestCurrent(request))
 			continue;
 
-		activeYouTubeBroadcastSelection_ = request;
-		auto *dialog = new QInputDialog(this);
+		auto *dialog = new QDialog(this);
 		dialog->setAttribute(Qt::WA_DeleteOnClose);
 		dialog->setWindowTitle(localizedText("Controls.BroadcastTitle", "Select a YouTube broadcast"));
-		dialog->setLabelText(localizedText("Controls.BroadcastHelp", "Select the broadcast to start."));
-		dialog->setComboBoxItems(request.labels);
-		dialog->setComboBoxEditable(false);
-		dialog->setOkButtonText(localizedText("Controls.SelectBroadcast", "Select"));
-		dialog->setCancelButtonText(localizedText("TargetEdit.Cancel", "Cancel"));
-		dialog->setTextValue(request.labels.first());
+		auto *layout = new QVBoxLayout(dialog);
+		auto *help = new QLabel(dialog);
+		help->setObjectName(QStringLiteral("broadcastHelp"));
+		help->setWordWrap(true);
+		layout->addWidget(help);
+		auto *list = new QListWidget(dialog);
+		list->setWordWrap(true);
+		list->setResizeMode(QListView::Adjust);
+		list->setTextElideMode(Qt::ElideNone);
+		list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+		layout->addWidget(list);
+		auto *thumbnail = new QLabel(dialog);
+		thumbnail->setAlignment(Qt::AlignCenter);
+		thumbnail->setAccessibleName(localizedText("YouTubeThumbnail.Preview", "Thumbnail preview"));
+		thumbnail->hide();
+		layout->addWidget(thumbnail);
+		if (!thumbnailHttp_)
+			thumbnailHttp_ = new HttpClient(this);
+		auto *thumbnailHttp = thumbnailHttp_;
+		auto *thumbnailTimer = new QTimer(dialog);
+		thumbnailTimer->setSingleShot(true);
+		thumbnailTimer->setInterval(250);
+		connect(thumbnailTimer, &QTimer::timeout, dialog, [thumbnail, thumbnailHttp, thumbnailTimer]() {
+			const QUrl url = thumbnailTimer->property("thumbnailUrl").toUrl();
+			HttpRequest request;
+			request.url = url;
+			request.timeoutMs = 4000;
+			request.maxResponseBytes = 512 * 1024;
+			thumbnailHttp->send(std::move(request), [thumbnail = QPointer<QLabel>(thumbnail),
+				timer = QPointer<QTimer>(thumbnailTimer), url](HttpResponse response) {
+				if (!thumbnail || !timer || !response.isSuccess() || timer->property("thumbnailUrl").toUrl() != url)
+					return;
+				const auto image = readYouTubeThumbnailImage(response.body);
+				if (image.isNull())
+					return;
+				thumbnail->setPixmap(QPixmap::fromImage(image.scaled(QSize(160, 90), Qt::KeepAspectRatio, Qt::SmoothTransformation)));
+				thumbnail->show();
+			});
+		});
+		auto *settings = new QFormLayout;
+		auto *privacy = new QComboBox(dialog);
+		privacy->addItem(localizedText("Controls.PrivacyPublic", "Public"), QStringLiteral("public"));
+		privacy->addItem(localizedText("Controls.PrivacyUnlisted", "Unlisted"), QStringLiteral("unlisted"));
+		privacy->addItem(localizedText("Controls.PrivacyPrivate", "Private"), QStringLiteral("private"));
+		auto *automatic = new QComboBox(dialog);
+		automatic->addItem(localizedText("Controls.AutoStartOff", "Off"), false);
+		automatic->addItem(localizedText("Controls.AutoStartOn", "On"), true);
+		settings->addRow(localizedText("Controls.BroadcastPrivacy", "Visibility"), privacy);
+		settings->addRow(localizedText("Controls.BroadcastAutoStart", "YouTube Auto-start"), automatic);
+		layout->addLayout(settings);
+		auto *warning = new QLabel(localizedText("Controls.BroadcastAutoStartWarning",
+			"YouTube may go live as soon as it receives video."), dialog);
+		warning->setWordWrap(true);
+		warning->hide();
+		layout->addWidget(warning);
+		auto *studio = new QPushButton(localizedText("Controls.BroadcastStudio", "Open in YouTube Studio"), dialog);
+		studio->setEnabled(false);
+		layout->addWidget(studio);
+		auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog);
+		auto *select = buttons->button(QDialogButtonBox::Ok);
+		select->setText(localizedText("Controls.BroadcastStartSelected", "Start selected broadcast"));
+		select->setAutoDefault(false);
+		select->setDefault(false);
+		layout->addWidget(buttons);
+		privacy->setCurrentIndex(-1);
+		automatic->setCurrentIndex(-1);
+		privacy->setEnabled(false);
+		automatic->setEnabled(false);
+		connect(automatic, &QComboBox::currentIndexChanged, dialog, [automatic, warning]() {
+			warning->setVisible(automatic->currentData().toBool());
+		});
+		connect(list, &QListWidget::itemSelectionChanged, dialog, [this, list, select, privacy, automatic, studio, thumbnail, thumbnailHttp, thumbnailTimer]() {
+			const auto selected = list->selectedItems();
+			const int row = selected.isEmpty() ? -1 : list->row(selected.first());
+			const auto &broadcasts = activeYouTubeBroadcastSelection_.broadcasts;
+			const auto broadcast = row >= 0 && row < broadcasts.size() ? broadcasts.at(row).toObject() : QJsonObject{};
+			thumbnailTimer->stop();
+			thumbnailHttp->abortAll();
+			thumbnail->clear();
+			thumbnail->hide();
+			const QUrl thumbnailUrl = youtubeBroadcastThumbnailUrl(broadcast);
+			thumbnailTimer->setProperty("thumbnailUrl", thumbnailUrl);
+			if (!thumbnailUrl.isEmpty())
+				thumbnailTimer->start();
+			const auto savedPrivacy = broadcast.value("status").toObject().value("privacyStatus").toString();
+			const auto savedAuto = broadcast.value("contentDetails").toObject().value("enableAutoStart");
+			privacy->setCurrentIndex(privacy->findData(savedPrivacy));
+			automatic->setCurrentIndex(savedAuto.isBool() ? automatic->findData(savedAuto.toBool()) : -1);
+			const bool editable = broadcast.value("dskEditable").toBool();
+			privacy->setEnabled(editable && privacy->currentIndex() >= 0);
+			automatic->setEnabled(broadcast.value("dskAutoStartEditable").toBool() && automatic->currentIndex() >= 0);
+			const auto &ids = activeYouTubeBroadcastSelection_.ids;
+			select->setEnabled(row >= 0 && row < ids.size() && !ids.at(row).isEmpty());
+			studio->setEnabled(validYouTubeBroadcastId(broadcast.value("id").toString()));
+		});
+		connect(studio, &QPushButton::clicked, dialog, [this, list]() {
+			const auto selected = list->selectedItems();
+			const int row = selected.isEmpty() ? -1 : list->row(selected.first());
+			const auto &broadcasts = activeYouTubeBroadcastSelection_.broadcasts;
+			if (row < 0 || row >= broadcasts.size())
+				return;
+			const auto id = broadcasts.at(row).toObject().value("id").toString();
+			if (validYouTubeBroadcastId(id))
+				QDesktopServices::openUrl(QUrl(QStringLiteral("https://studio.youtube.com/video/%1/livestreaming").arg(id)));
+		});
+		connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+		connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+		dialog->resize(610, 340);
 		youtubeBroadcastDialog_ = dialog;
+		refreshYouTubeBroadcastDialog(request);
 
-		connect(dialog, &QInputDialog::finished, this, [this, dialog](int result) {
+		connect(dialog, &QDialog::finished, this, [this, dialog, list, privacy, automatic, thumbnailTimer](int result) {
 			if (youtubeBroadcastDialog_ != dialog)
 				return;
 
+			thumbnailTimer->stop();
+			thumbnailTimer->setProperty("thumbnailUrl", QUrl{});
+			thumbnailHttp_->abortAll();
 			const YouTubeBroadcastSelectionRequest request = activeYouTubeBroadcastSelection_;
-			const QString selected = dialog->textValue();
+			const auto selected = list->selectedItems();
+			const int index = selected.isEmpty() ? -1 : list->row(selected.first());
 			youtubeBroadcastDialog_.clear();
 			activeYouTubeBroadcastSelection_ = {};
 
-			if (result == QDialog::Accepted && isYouTubeBroadcastRequestCurrent(request)) {
-				const int index = request.labels.indexOf(selected);
-				if (index >= 0 && index < request.ids.size()) {
-					manager_->applyYouTubeBroadcastSelection(request.targetId,
-									 request.sessionSerial,
-									 request.selectionGeneration,
-									 request.ids.at(index));
-				}
-			} else if (result != QDialog::Accepted && isYouTubeBroadcastRequestCurrent(request)) {
+			if (result == QDialog::Accepted && index >= 0 && index < request.ids.size() &&
+			    !request.ids.at(index).isEmpty() && isYouTubeBroadcastRequestCurrent(request)) {
+				QJsonObject changes;
+				const auto broadcast = request.broadcasts.at(index).toObject();
+				const auto savedPrivacy = broadcast.value("status").toObject().value("privacyStatus").toString();
+				const auto savedAuto = broadcast.value("contentDetails").toObject().value("enableAutoStart");
+				if (privacy->isEnabled() && privacy->currentData().toString() != savedPrivacy)
+					changes.insert("privacyStatus", privacy->currentData().toString());
+				if (automatic->isEnabled() && automatic->currentData().toBool() != savedAuto.toBool())
+					changes.insert("enableAutoStart", automatic->currentData().toBool());
+				manager_->applyYouTubeBroadcastSelection(request.targetId, request.sessionSerial,
+								  request.selectionGeneration, request.ids.at(index), changes);
+			} else if (isYouTubeBroadcastRequestCurrent(request)) {
 				manager_->cancelYouTubeBroadcastSelection(request.targetId,
 									  request.sessionSerial,
 									  request.selectionGeneration);
@@ -525,10 +753,18 @@ void StreamControlsDock::handleYouTubeBroadcastSelection(const QString &targetId
 		if (id.isEmpty())
 			continue;
 		QString label = youtubeBroadcastChoiceLabel(broadcast);
+		if (broadcast.value("dskArchiveRecovery").toBool())
+			label += QStringLiteral("\n") + localizedText("Controls.ArchiveInherited", "Archive continuation uses the previous broadcast settings.");
+		else if (broadcast.value("dskEditable").toBool() && !broadcast.value("dskAutoStartEditable").toBool())
+			label += QStringLiteral("\n") + localizedText("Controls.AutoStartInputIdle", "YouTube Auto-start can only be changed while the input is idle.");
 		if (request.labels.contains(label))
 			label += QStringLiteral(" [%1]").arg(id);
+		const auto reason = broadcast.value(QStringLiteral("dskBlockReason"));
+		if (!reason.isUndefined())
+			label += QStringLiteral("\n") + streamStatusForDisplay(youtubeConflictText(static_cast<YouTubeStreamConflict>(reason.toInt())));
+		request.broadcasts.append(broadcast);
 		request.labels.push_back(label);
-		request.ids.push_back(id);
+		request.ids.push_back(reason.isUndefined() ? id : QString());
 	}
 	if (request.labels.isEmpty() || !isYouTubeBroadcastSessionCurrent(request)) {
 		showNextYouTubeBroadcastSelection();
@@ -586,7 +822,7 @@ void StreamControlsDock::refresh()
 
 	refreshing_ = true;
 
-	int eligibleStartAllCount = 0;
+	QVector<QString> eligibleStartAll;
 	bool startAllBlockedByTransition = false;
 
 	const QVector<OutputTarget> targets = manager_ ? manager_->targets() : QVector<OutputTarget>{};
@@ -597,7 +833,8 @@ void StreamControlsDock::refresh()
 								     : TwitchDualFormatState::NotTwitch;
 	const bool dualFormatActive = twitchDualFormatActive(dualFormatState);
 	const bool hasObsNative =
-		obsNativeRowAvailable(obsNativeProbeReady_, nativeInfo.available, obsNativeActive, obsNativeTransitioning_);
+		obsNativeRowAvailable(obsNativeProbeReady_, nativeInfo.available, obsNativeActive, obsNativeTransitioning_,
+				      OutputManager::obsNativeShown());
 	removeStaleTargetRows(targets);
 	if (!hasObsNative)
 		removeRow(obsNativeRow_);
@@ -633,7 +870,7 @@ void StreamControlsDock::refresh()
 		hasDelayedStop |= delayedStop;
 		runtimes.insert(target.id, runtime);
 		if (targetCanStartWithAll(target, runtime, dualFormatActive))
-			++eligibleStartAllCount;
+			eligibleStartAll.push_back(target.id);
 		if (targetBlocksStartAll(target, runtime, dualFormatActive))
 			startAllBlockedByTransition = true;
 		auto row = targetRows_.find(target.id);
@@ -655,7 +892,14 @@ void StreamControlsDock::refresh()
 		}
 	}
 	const bool startObsNative =
-		obsNativeCanStartWithAll(nativeInfo.available, obsNativeActive, obsNativeTransitioning_);
+		obsNativeCanStartWithAll(nativeInfo.available, obsNativeActive, obsNativeTransitioning_,
+					 OutputManager::obsNativeShown() && obsNativeIncludedInStartAll());
+	const bool startLinkedYouTube = startObsNative && manager_ && nativeInfo.platformId == QStringLiteral("youtube") &&
+					!manager_->obsYouTubeLinkedTarget().isEmpty();
+	const auto eligibleStartAllCount =
+		startLinkedYouTube ? manager_->obsYouTubePeerIds(eligibleStartAll).size()
+		: startObsNative && manager_ ? manager_->withoutObsYouTubeKey(eligibleStartAll).size()
+					     : eligibleStartAll.size();
 	const AllControlState state = allControlState(eligibleStartAllCount, startAllBlockedByTransition,
 						      startObsNative, obsNativeActive, obsNativeTransitioning_,
 						      obsNativeExpectedActive_, hasRunningTarget, hasStoppingTarget);
@@ -668,12 +912,25 @@ void StreamControlsDock::refresh()
 	allToggle_->setEnabled(state.enabled);
 	allToggle_->setToolTip(state.stopMode
 				       ? localizedText("Controls.AllStopHelp", "Stop OBS native streaming and all running DSK targets.")
-				       : (startObsNative
+				       : (startLinkedYouTube
+						  ? localizedText("Controls.StartAllWithObsYouTube", "Review the YouTube broadcast, then start OBS and %1 other destination(s).")
+						  : startObsNative
 						  ? localizedText("Controls.StartAllWithObs", "Start OBS and %1 selected DSK destination(s).")
 						  : localizedText("Controls.StartAllDsk", "Start %1 selected DSK destination(s)."))
 						 .arg(eligibleStartAllCount));
 	delayedStopNotice_->setVisible(hasDelayedStop);
 	refreshing_ = false;
+}
+
+void StreamControlsDock::handleObsNativeShownChanged()
+{
+	scheduleRefresh();
+}
+
+void StreamControlsDock::handleObsNativeStreamingStarting()
+{
+	if (!obsNativeTransitioning_)
+		beginObsNativeTransition(true);
 }
 
 void StreamControlsDock::handleObsNativeStreamingStateChanged(bool active)
@@ -714,10 +971,9 @@ void StreamControlsDock::beginObsNativeTransition(bool expectedActive)
 		if (!obsNativeTransitioning_ || obsNativeTransitionGeneration_ != generation)
 			return;
 		if (manager_) {
-			if (obsNativeExpectedActive_)
-				manager_->clearNextObsAutoStartSuppression();
-			else
+			if (!obsNativeExpectedActive_)
 				manager_->clearNextObsAutoStopSuppression();
+			manager_->expireUnconfirmedObsStart();
 		}
 		obsNativeTransitioning_ = false;
 		obsNativeStopDelaySeconds_ = 0;
@@ -730,11 +986,19 @@ void StreamControlsDock::handleObsNativeClicked()
 	if (obsNativeTransitioning_)
 		return;
 
+	const QString pending = manager_ ? manager_->obsYouTubePreflightTarget() : QString();
+	if (!obs_frontend_streaming_active() && !pending.isEmpty()) {
+		manager_->stopTarget(pending);
+		return;
+	}
+
 	if (obs_frontend_streaming_active()) {
 		beginObsNativeTransition(false);
 		if (manager_)
 			manager_->suppressNextObsAutoStop();
 		obs_frontend_streaming_stop();
+	} else if (manager_ && obsNativeStreamInfo().platformId == QStringLiteral("youtube") && !manager_->obsYouTubeLinkedTarget().isEmpty()) {
+		manager_->startObsYouTube({});
 	} else {
 		beginObsNativeTransition(true);
 		if (manager_)
@@ -797,7 +1061,8 @@ void StreamControlsDock::handleStartEnabled()
 
 	const bool hasObsNative = obsNativeProbeReady_ && obsNativeStreamInfo().available;
 	const bool startObsNative =
-		obsNativeCanStartWithAll(hasObsNative, obs_frontend_streaming_active(), obsNativeTransitioning_);
+		obsNativeCanStartWithAll(hasObsNative, obs_frontend_streaming_active(), obsNativeTransitioning_,
+					 OutputManager::obsNativeShown() && obsNativeIncludedInStartAll());
 	if (startAllBlockedByTransition || (ids.isEmpty() && !startObsNative))
 		return;
 
@@ -806,6 +1071,19 @@ void StreamControlsDock::handleStartEnabled()
 		return;
 	}
 
+	if (manager_ && obsNativeStreamInfo().platformId == QStringLiteral("youtube") && !manager_->obsYouTubeLinkedTarget().isEmpty()) {
+		manager_->startObsYouTube(ids);
+		return;
+	}
+	const auto others = manager_ ? manager_->withoutObsYouTubeKey(ids) : ids;
+	if (others.size() != ids.size())
+		logInfo(QStringLiteral("Start All left out a YouTube destination because OBS is sending to the same stream key."));
+	startObsNativeWithTargets(others);
+}
+
+void StreamControlsDock::startObsNativeWithTargets(QVector<QString> ids)
+{
+	const auto targets = manager_ ? manager_->targets() : QVector<OutputTarget>{};
 	// A delayed native stream reports STARTED after its delay. Waiting for it
 	// would apply the delay twice. Keep those starts simultaneous as before.
 	auto *config = obs_frontend_get_profile_config();
@@ -831,8 +1109,9 @@ void StreamControlsDock::handleStopAll()
 		allToggle_->setEnabled(false);
 	if (manager_)
 		manager_->stopAll();
+	const bool cancelStart = manager_ && manager_->cancelPendingObsStart();
 	const bool obsStopAlreadyPending = obsNativeTransitioning_ && !obsNativeExpectedActive_;
-	if (obs_frontend_streaming_active() && !obsStopAlreadyPending) {
+	if ((obs_frontend_streaming_active() || cancelStart) && !obsStopAlreadyPending) {
 		beginObsNativeTransition(false);
 		if (manager_)
 			manager_->suppressNextObsAutoStop();
@@ -924,8 +1203,8 @@ StreamControlsDock::RowWidgets StreamControlsDock::createVisualRow(const QString
 {
 	auto *row = new QWidget(this);
 	row->setObjectName(QStringLiteral("dskTargetRow"));
-	row->setFixedHeight(50);
-	row->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+	row->setMinimumHeight(50);
+	row->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 	row->setStyleSheet(QStringLiteral(
 		"QWidget#dskTargetRow { background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
 		"stop:0 #1a202b, stop:0.5 #141a24, stop:1 #1b212c); border: 1px solid #2d3541; "
@@ -970,13 +1249,14 @@ StreamControlsDock::RowWidgets StreamControlsDock::createVisualRow(const QString
 	details->setObjectName(QStringLiteral("dskTargetState"));
 	details->setMinimumWidth(0);
 	details->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	details->setWordWrap(true);
 	details->setTextInteractionFlags(Qt::TextSelectableByMouse);
 	details->setStyleSheet(QStringLiteral(
 		"QLabel#dskTargetState { color: #aeb7c1; font-family: 'Bahnschrift Light Condensed'; "
 		"font-size: 12px; font-weight: 350; letter-spacing: 0.5px; border: 0; background: transparent; }"));
 	statusLayout->addWidget(statusLight);
 	statusLayout->addWidget(details, 1);
-	layout->addWidget(statusLine, 1, 2, Qt::AlignLeft | Qt::AlignTop);
+	layout->addWidget(statusLine, 1, 2);
 
 	auto *button = new ReferenceActionButton(row);
 	button->setObjectName(QStringLiteral("dskTargetPrimaryAction"));
@@ -1028,13 +1308,22 @@ void StreamControlsDock::updateTargetRow(const OutputTarget &target, const Targe
 	static_cast<PlatformBadge *>(widgets.badge)->setIdentity(target.platformId, target.name);
 	widgets.name->setText(target.name.isEmpty() ? localizedText("Controls.Untitled", "Untitled") : target.name);
 	widgets.name->setToolTip(target.name);
-	const QString detail = delayedStop
+	const QString originalDetail = delayedStop
 		? localizedText("Stream.DelayStopping", "Sending buffered video")
 		: rowDetailText(target, runtime, startSuppressed);
-	const QString compactDetail = runtime.dualOutputHasFailure ? detail : compactRowDetail(target, detail);
-	widgets.details->setText(compactDetail);
+	QString displayDetail = runtime.dualOutputHasFailure ? originalDetail : compactRowDetail(target, originalDetail);
+	if (target.youtubeDualOutput && runtime.transportMessage.startsWith(QStringLiteral("16:9: ")) &&
+	    runtime.transport != TransportState::Idle && !delayedStop) {
+		displayDetail = streamDetailForDisplay(runtime.transportMessage);
+		if (hasStudioBroadcastStatus(runtime))
+			displayDetail += QStringLiteral("\n") + streamDetailForDisplay(runtime.platformMessage);
+	}
+	widgets.details->setText(displayDetail);
+	const QString detail = displayDetail.contains(originalDetail)
+				       ? displayDetail
+				       : displayDetail + QStringLiteral("\n") + originalDetail;
 	widgets.details->setToolTip(detail.isEmpty() ? QString()
-						    : QStringLiteral("<p>%1</p>").arg(detail.toHtmlEscaped()));
+						    : QStringLiteral("<p>%1</p>").arg(detail.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>"))));
 	widgets.details->setAccessibleDescription(detail);
 	const bool liveWarning = isYouTubeTarget(target) && runtimePlatformIsWarning(runtime.platform) &&
 				 runtimeTransportIsRunning(runtime);
@@ -1079,6 +1368,15 @@ StreamControlsDock::RowWidgets StreamControlsDock::createObsNativeRow()
 	auto *actionMenu = new QMenu(widgets.actionMenu);
 	auto *settingsNotice = actionMenu->addAction(settingsHelp);
 	settingsNotice->setEnabled(false);
+	auto *include = actionMenu->addAction(localizedText("Controls.ObsIncludeInStartAll", "Include OBS in Start All"));
+	include->setObjectName(QStringLiteral("dskObsIncludeInStartAll"));
+	include->setCheckable(true);
+	// The choice belongs to the OBS profile, so read it again each time the menu opens.
+	connect(actionMenu, &QMenu::aboutToShow, include, [include] { include->setChecked(obsNativeIncludedInStartAll()); });
+	connect(include, &QAction::triggered, this, [this](bool checked) {
+		saveObsNativeIncludedInStartAll(checked);
+		scheduleRefresh();
+	});
 	widgets.actionMenu->setMenu(actionMenu);
 	return widgets;
 }
@@ -1090,43 +1388,83 @@ void StreamControlsDock::updateObsNativeRow(RowWidgets &widgets, const QString &
 	if (!widgets.row)
 		return;
 	const bool active = obs_frontend_streaming_active();
+	const bool linked = !active && manager_ && platformId == QStringLiteral("youtube") &&
+			    !manager_->obsYouTubeLinkedTarget().isEmpty();
+	const bool preparing = linked && !active && !obsNativeTransitioning_ && !manager_->obsYouTubePreflightTarget().isEmpty();
 	static_cast<PlatformBadge *>(widgets.badge)->setIdentity(platformId, serviceName);
 	widgets.name->setText(serviceName);
-	widgets.details->setText(obsNativeTransitioning_ && !obsNativeExpectedActive_ && obsNativeStopDelaySeconds_ > 0
+	const auto youtubeRuntime = manager_ && active && platformId == QStringLiteral("youtube")
+					    ? manager_->obsYouTubeRuntimeStatus()
+					    : TargetRuntimeStatus{};
+	QString youtubeDetail;
+	if (active && platformId == QStringLiteral("youtube")) {
+		if (youtubeRuntime.transport == TransportState::Stopping)
+			youtubeDetail = localizedText("Controls.ObsStopping", "Stopping OBS native stream");
+		else if (youtubeRuntime.transport == TransportState::Reconnecting)
+			youtubeDetail = localizedText("Controls.ObsYouTubeReconnecting", "Reconnecting the horizontal feed");
+		else if (youtubeRuntime.platform == PlatformLiveState::Live)
+			youtubeDetail = localizedText("Controls.ObsYouTubeLive", "Horizontal feed sending · YouTube is live");
+		else if (hasStudioBroadcastStatus(youtubeRuntime) && !youtubeRuntime.platformMessage.isEmpty())
+			youtubeDetail = streamDetailForDisplay(youtubeRuntime.platformMessage);
+		else if (youtubeRuntime.platform == PlatformLiveState::NeedsManualStart)
+			youtubeDetail = localizedText("Controls.ObsYouTubeManual", "Horizontal feed sending · Start in YouTube Studio");
+		else if (youtubeRuntime.platform == PlatformLiveState::Testing)
+			youtubeDetail = localizedText("Controls.ObsYouTubeTesting", "Horizontal feed sending · YouTube preview");
+		else if (youtubeRuntime.sessionSerial)
+			youtubeDetail = localizedText("Controls.ObsYouTubeSending", "Horizontal feed sending · Checking YouTube");
+		else
+			youtubeDetail = localizedText("Controls.ObsYouTubeTransport", "OBS sending to YouTube");
+	}
+	widgets.details->setText(preparing ? localizedText("Controls.ObsYouTubePreparing", "Checking YouTube broadcast")
+				 : obsNativeTransitioning_ && !obsNativeExpectedActive_ && obsNativeStopDelaySeconds_ > 0
 				 ? localizedText("Stream.DelayStopping", "Sending buffered video")
 				 : obsNativeTransitioning_
 				 ? (obsNativeExpectedActive_ ? localizedText("Controls.ObsStarting", "Starting OBS native stream")
 							     : localizedText("Controls.ObsStopping", "Stopping OBS native stream"))
+				 : !youtubeDetail.isEmpty() ? youtubeDetail
 				 : (active ? (twitchDualFormatActive(formatState)
 					      ? localizedText("Controls.ObsTwitchLive", "Live - Twitch Dual Format")
 					      : localizedText("Controls.ObsLive", "Live - OBS native stream"))
 					   : twitchDualFormatRowStatus(formatState)));
-	widgets.details->setToolTip(detail);
+	widgets.details->setToolTip(QStringLiteral("<p>%1</p>").arg(widgets.details->text().toHtmlEscaped()));
+	widgets.details->setAccessibleDescription(widgets.details->text());
+	widgets.row->setToolTip(detail);
+	widgets.button->setProperty("cancelMode", preparing);
 	widgets.button->setProperty("transitioning", obsNativeTransitioning_);
+	widgets.button->update();
 	widgets.button->setProperty("stopMode", active);
-	const QString action = obsNativeTransitioning_ ? (obsNativeExpectedActive_ ? localizedText("Status.Starting", "Starting")
+	const QString action = preparing ? localizedText("Controls.ObsYouTubeCancel", "Cancel")
+			     : obsNativeTransitioning_ ? (obsNativeExpectedActive_ ? localizedText("Status.Starting", "Starting")
 									     : localizedText("Status.Stopping", "Stopping"))
 						      : (active ? localizedText("Controls.Stop", "Stop") : localizedText("Controls.Start", "Start"));
 	widgets.button->setText(action);
 	widgets.button->setAccessibleName(QString("%1 OBS native streaming").arg(action));
-	widgets.button->setToolTip(obsNativeTransitioning_
+	widgets.button->setToolTip(preparing
+				   ? localizedText("Controls.ObsYouTubeCancelHelp", "Cancel before OBS sends video.")
+				   : linked && !active && !obsNativeTransitioning_
+				   ? localizedText("Controls.ObsYouTubeReviewHelp", "Review the YouTube broadcast before starting OBS.")
+				   : obsNativeTransitioning_
 				   ? localizedText("Controls.ObsTransition", "OBS native streaming is changing state.")
 				   : (active ? localizedText("Controls.ObsStop", "Stop OBS native streaming.")
 					     : localizedText("Controls.ObsStart", "Start OBS native streaming with the OBS account/settings.")));
 	widgets.button->setEnabled(!obsNativeTransitioning_);
 	if (widgets.statusLight) {
-		const QColor color = obsNativeTransitioning_ ? QColor(QStringLiteral("#e8bd59"))
-							      : (active ? QColor(QStringLiteral("#58e58a"))
-									: QColor(QStringLiteral("#2ed47a")));
+		const bool youtubePending = !youtubeDetail.isEmpty() &&
+					    (youtubeRuntime.platform != PlatformLiveState::Live ||
+					     !youtubeFeedSending(youtubeRuntime.transport));
+		const QColor color = preparing || obsNativeTransitioning_ || youtubePending
+					     ? QColor(QStringLiteral("#e8bd59"))
+					     : (active ? QColor(QStringLiteral("#58e58a"))
+						       : QColor(QStringLiteral("#2ed47a")));
 		static_cast<StatusLight *>(widgets.statusLight)->setColor(color);
 	}
 	const QString nativeColor = obsNativeTransitioning_ ? QStringLiteral("#8e979f")
 						     : (active ? QStringLiteral("#ff6c72") : QStringLiteral("#e6e9ec"));
 	const QString style = QStringLiteral(
-		"QPushButton#dskTargetPrimaryAction { color: %1; background: transparent; border: 0; "
+		"QPushButton#dskTargetPrimaryAction { color: %1; background: transparent; border: 0; padding: 0; %2 "
 		"font-family: 'Bahnschrift SemiBold Condensed'; font-size: 12px; font-weight: 700; }"
 		"QPushButton#dskTargetPrimaryAction:hover { color: white; }")
-		.arg(nativeColor);
+		.arg(nativeColor, fixedButtonHeightStyle(30));
 	if (widgets.button->styleSheet() != style)
 		widgets.button->setStyleSheet(style);
 }

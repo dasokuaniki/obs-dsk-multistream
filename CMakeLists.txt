@@ -146,8 +146,15 @@ target_sources(
     src/ui/stream-controls-dock.hpp
     src/ui/stream-controls-state.hpp
     src/ui/visible-refresh-gate.hpp
+    src/core/title-access.cpp
+    src/core/title-access.hpp
+    src/core/title-session.cpp
+    src/core/title-session.hpp
+    src/ui/stream-title-dialog.cpp
+    src/ui/stream-title-dialog.hpp
     src/ui/target-edit-dialog.cpp
     src/ui/target-edit-dialog.hpp
+    src/ui/youtube-thumbnail-image.hpp
     src/ui/vertical-layout-editor.cpp
     src/ui/vertical-layout-editor.hpp
     src/core/stable-id-order.hpp
@@ -278,6 +285,7 @@ if(DSK_BUILD_TESTS)
   add_executable(
     dsk-smoke-tests
     tests/smoke-tests.cpp
+    src/core/youtube-start-reservation.cpp
     src/core/encoder-profile-manager.cpp
     src/core/encoder-profile-manager.hpp
     src/core/experimental-features.hpp
@@ -303,6 +311,7 @@ if(DSK_BUILD_TESTS)
   )
 
   target_include_directories(dsk-smoke-tests PRIVATE src "${DSK_GENERATED_INCLUDE_DIR}")
+  target_compile_definitions(dsk-smoke-tests PRIVATE DSK_DIAGNOSTICS_QT_FALLBACK)
   target_link_libraries(dsk-smoke-tests PRIVATE Qt6::Core)
   if(WIN32)
     target_compile_definitions(dsk-smoke-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -572,8 +581,15 @@ if(DSK_BUILD_TESTS)
     src/core/secret-store.hpp
     src/core/youtube-stream-options.cpp
     src/core/youtube-stream-options.hpp
+    src/core/title-access.cpp
+    src/core/title-access.hpp
+    src/core/title-session.cpp
+    src/core/title-session.hpp
+    src/ui/stream-title-dialog.cpp
+    src/ui/stream-title-dialog.hpp
     src/ui/target-edit-dialog.cpp
     src/ui/target-edit-dialog.hpp
+    src/ui/youtube-thumbnail-image.hpp
   )
 
   target_include_directories(dsk-ui-smoke-tests PRIVATE src "${DSK_GENERATED_INCLUDE_DIR}")
@@ -683,4 +699,44 @@ if(DSK_BUILD_TESTS)
       LABELS "unit;settings;no-obs"
   )
   dsk_configure_test_runtime(dsk-settings-store-tests Qt6::Core)
+
+  add_executable(
+    dsk-profile-credentials-tests
+    tests/profile-credentials-tests.cpp
+    src/core/layout-manager.cpp
+    src/core/layout-manager.hpp
+    src/core/output-target.cpp
+    src/core/output-target.hpp
+    src/core/settings-codec.cpp
+    src/core/settings-codec.hpp
+    src/core/settings-store.cpp
+    src/core/settings-store.hpp
+    src/core/secret-store.hpp
+  )
+
+  target_include_directories(dsk-profile-credentials-tests PRIVATE src)
+  target_link_libraries(
+    dsk-profile-credentials-tests
+    PRIVATE
+      Qt6::Core
+  )
+  target_compile_definitions(
+    dsk-profile-credentials-tests
+    PRIVATE
+      DSK_DIAGNOSTICS_QT_FALLBACK
+      DSK_SETTINGS_STORE_STANDALONE
+  )
+  if(WIN32)
+    target_compile_definitions(dsk-profile-credentials-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(dsk-profile-credentials-tests PRIVATE Advapi32)
+  endif()
+
+  add_test(NAME dsk-profile-credentials-tests COMMAND dsk-profile-credentials-tests)
+  set_tests_properties(
+    dsk-profile-credentials-tests
+    PROPERTIES
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+      LABELS "unit;settings;no-obs"
+  )
+  dsk_configure_test_runtime(dsk-profile-credentials-tests Qt6::Core)
 endif()

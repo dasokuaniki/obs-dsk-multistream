@@ -44,12 +44,15 @@ private slots:
 	void applyPlatformDefaults(int index);
 	void usePresetServer();
 	void updateAuthModes();
+	void updateKeyHint();
+	bool matchesSavedEndpoint(const QString &server, const QString &platform) const;
+	bool matchesSavedAddress(const QString &server, const QString &platform) const;
 	void updatePlatformHint();
 	void updateStreamKeyVisibility(bool show);
 	void toggleOAuthConnection();
 	void connectOAuthAccount();
 	void disconnectOAuthAccount();
-	void refreshSavedYouTubeStreams();
+	void refreshSavedYouTubeStreams(bool revealSelection = false);
 	void prepareYouTubeTemplate();
 	void confirmYouTubeTemplate(const dsk::YouTubeTemplatePreview &preview);
 	void showYouTubeTemplateResult(dsk::YouTubeTemplateOutcome outcome, const QString &broadcastId,
@@ -58,6 +61,7 @@ private slots:
 	void applySelectedYouTubeStream(int index);
 
 private:
+	bool needsTitleReconnect(TargetAuthMode authMode) const;
 	bool hasConnectedOAuthAccount(TargetAuthMode authMode) const;
 	const YouTubeStreamOption *selectedYouTubeVerticalStream() const;
 	QString verticalSelectionWarning(const OutputTarget &target) const;
@@ -83,6 +87,8 @@ private:
 	QString loadedOAuthClientId_;
 	QString oauthClientSecretValue_;
 	QString serverUrlValue_;
+	QString loadedServerParams_;
+	QString savedKeyServer_, savedKeyPlatform_, loadedStreamKey_;
 	QString streamKeyValue_;
 	QString encoderGroupValue_ = encoderGroupToString(EncoderGroup::DskHorizontal);
 	QString sceneModeValue_ = targetSceneModeToString(TargetSceneMode::FollowObs);
@@ -93,7 +99,9 @@ private:
 	TargetAuthMode loadedAuthMode_ = TargetAuthMode::ManualRtmp;
 	TargetAuthMode connectedAuthMode_ = TargetAuthMode::ManualRtmp;
 	bool oauthConnectedThisEdit_ = false;
+	TargetAuthMode disconnectedMode_ = TargetAuthMode::ManualRtmp;
 	bool youtubeReselectKey_ = false;
+	bool loadedInactiveYouTube_ = false;
 	bool youtubeReselectVertical_ = false;
 	bool useSharedEncoderValue_ = true;
 	bool autoStartWithObsValue_ = false;
@@ -109,6 +117,7 @@ private:
 	bool serverFollowsPlatform_ = false;
 	bool loading_ = false;
 	bool refreshStreamsOnShow_ = false;
+	bool revealRefreshedStreamSelection_ = false;
 	QLineEdit *name_ = nullptr;
 	QComboBox *platform_ = nullptr;
 	QComboBox *authMode_ = nullptr;

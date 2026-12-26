@@ -5,6 +5,7 @@
 #include "core/oauth-provider.hpp"
 #include "ui/localized-text.hpp"
 #include "ui/stream-display-text.hpp"
+#include "ui/youtube-thumbnail-image.hpp"
 
 #include <QCheckBox>
 #include <QDateTimeEdit>
@@ -12,6 +13,9 @@
 #include <QDesktopServices>
 #include <QComboBox>
 #include <QDialogButtonBox>
+#include <QFileDialog>
+#include <QFile>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGuiApplication>
@@ -23,6 +27,7 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QPixmap>
 #include <QScreen>
 #include <QScrollArea>
 #include <QShowEvent>
@@ -40,10 +45,86 @@ namespace dsk {
 
 namespace {
 
+// Stands for the saved, hidden "?..." part of a server URL.
+constexpr QLatin1StringView ServerParamsMark("?***");
 constexpr int WindowsCredentialValueLimitBytes = 2560;
 constexpr int TargetFormHorizontalSpacing = 12;
 constexpr int TargetFormVerticalSpacing = 8;
 constexpr int TargetDialogPreferredHeight = 680;
+
+QWidget *youtubeThumbnailPicker(QWidget *parent, YouTubeThumbnail &selection, QPushButton *save = nullptr)
+{
+	auto *picker = new QWidget(parent);
+	auto *layout = new QVBoxLayout(picker);
+	layout->setContentsMargins(0, 0, 0, 0);
+	auto *preview = new QLabel(picker);
+	preview->setObjectName(QStringLiteral("dskYouTubeThumbnailPreview"));
+	preview->setAlignment(Qt::AlignCenter);
+	preview->setAccessibleName(localizedText("YouTubeThumbnail.Preview", "Thumbnail preview"));
+	preview->hide();
+	layout->addWidget(preview);
+	auto *controls = new QHBoxLayout;
+	auto *choose = new QPushButton(localizedText("YouTubeThumbnail.Choose", "Choose image"), picker);
+	auto *clear = new QPushButton(localizedText("YouTubeThumbnail.Clear", "Remove selection"), picker);
+	choose->setObjectName(QStringLiteral("dskYouTubeThumbnailChoose"));
+	choose->setAutoDefault(false);
+	clear->setObjectName(QStringLiteral("dskYouTubeThumbnailClear"));
+	clear->setAutoDefault(false);
+	clear->hide();
+	controls->addWidget(choose);
+	controls->addWidget(clear);
+	controls->addStretch();
+	layout->addLayout(controls);
+	auto *error = new QLabel(picker);
+	error->setObjectName(QStringLiteral("dskYouTubeThumbnailError"));
+	error->setWordWrap(true);
+	error->hide();
+	layout->addWidget(error);
+	if (save)
+		save->setEnabled(false);
+	QObject::connect(choose, &QPushButton::clicked, picker, [picker, preview, clear, error, save, &selection]() {
+		const auto path = QFileDialog::getOpenFileName(picker,
+			localizedText("YouTubeThumbnail.Choose", "Choose image"), {}, QStringLiteral("JPEG / PNG (*.jpg *.jpeg *.png)"));
+		if (path.isEmpty())
+			return;
+		QFile file(path);
+		YouTubeThumbnail candidate;
+		if (QFileInfo(file).isFile() && file.open(QIODevice::ReadOnly) && !file.isSequential()) {
+			const auto size = file.size();
+			if (size > 0 && size <= MaxYouTubeThumbnailBytes) {
+				auto bytes = file.read(MaxYouTubeThumbnailBytes + 1);
+				if (file.error() == QFileDevice::NoError && bytes.size() == size && file.size() == size)
+					candidate.bytes = std::move(bytes);
+			}
+		}
+		const auto image = candidate.bytes.isEmpty() ? QImage{} : readYouTubeThumbnailImage(candidate.bytes, &candidate.mimeType);
+		if (image.isNull() || !candidate.valid()) {
+			QString message = localizedText("YouTubeThumbnail.Invalid", "Choose a readable JPEG or PNG image up to 2 MiB.");
+			if (selection.valid())
+				message += QLatin1Char('\n') + localizedText("YouTubeThumbnail.Kept", "The previous image shown in the preview will be used.");
+			error->setText(message);
+			error->show();
+			return;
+		}
+		selection = std::move(candidate);
+		preview->setPixmap(QPixmap::fromImage(image));
+		preview->show();
+		clear->show();
+		error->hide();
+		if (save)
+			save->setEnabled(true);
+	});
+	QObject::connect(clear, &QPushButton::clicked, picker, [preview, clear, error, save, &selection]() {
+		selection = {};
+		preview->clear();
+		preview->hide();
+		clear->hide();
+		error->hide();
+		if (save)
+			save->setEnabled(false);
+	});
+	return picker;
+}
 
 void configureTargetForm(QFormLayout *form)
 {
@@ -317,9 +398,9 @@ TargetEditDialog::TargetEditDialog(const PlatformPresetRegistry &platforms, QWid
 	connectOAuthButton_->setObjectName(QStringLiteral("dskConnectOAuth"));
 	connect(connectOAuthButton_, &QPushButton::clicked, this, &TargetEditDialog::toggleOAuthConnection);
 	refreshYouTubeStreamsButton_ =
-		new QPushButton(text("TargetEdit.YouTubeRefreshStreams", "Refresh YouTube streams"), this);
+		new QPushButton(text("TargetEdit.YouTubeRefreshStreams", "Refresh YouTube stream keys"), this);
 	refreshYouTubeStreamsButton_->setObjectName(QStringLiteral("dskRefreshYouTubeStreams"));
-	connect(refreshYouTubeStreamsButton_, &QPushButton::clicked, this, &TargetEditDialog::refreshSavedYouTubeStreams);
+	connect(refreshYouTubeStreamsButton_, &QPushButton::clicked, this, [this]() { refreshSavedYouTubeStreams(true); });
 	reuseYouTubeTemplateButton_ = new QPushButton(text("TargetEdit.YouTubeReuse", "Prepare a reservation"), this);
 	reuseYouTubeTemplateButton_->setObjectName(QStringLiteral("dskYouTubeReuseTemplate"));
 	connect(reuseYouTubeTemplateButton_, &QPushButton::clicked, this, &TargetEditDialog::prepareYouTubeTemplate);
@@ -425,6 +506,7 @@ TargetEditDialog::TargetEditDialog(const PlatformPresetRegistry &platforms, QWid
 
 	enabled_ =
 		new QCheckBox(text("TargetEdit.AllowBulk", "Allow automatic and bulk starts"), this);
+	enabled_->setObjectName(QStringLiteral("dskAllowBulk"));
 	enabled_->setToolTip(text(
 		"TargetEdit.AllowBulkTooltip",
 		"Controls Start All and OBS-linked automatic starts. Individual Start remains available."));
@@ -482,6 +564,7 @@ TargetEditDialog::TargetEditDialog(const PlatformPresetRegistry &platforms, QWid
 	});
 	connect(server_, &QLineEdit::textChanged, this, [this](const QString &text) {
 		serverUrlValue_ = text.trimmed();
+		updateKeyHint();
 	});
 	connect(server_, &QLineEdit::textEdited, this, [this]() {
 		serverFollowsPlatform_ = false;
@@ -632,7 +715,7 @@ TargetEditDialog::TargetEditDialog(const PlatformPresetRegistry &platforms, QWid
 void TargetEditDialog::setTarget(const OutputTarget &target)
 {
 	loading_ = true;
-	savedVerticalServer_ = target.youtubeVerticalServer;
+	savedVerticalServer_ = target.youtubeVerticalServer.isEmpty() ? target.recoveryVerticalServer : target.youtubeVerticalServer;
 	savedVerticalKey_ = target.youtubeVerticalKey;
 	savedVerticalKeyRef_ = target.youtubeVerticalKeyRef;
 	resetYouTubeStreamOptions();
@@ -640,6 +723,12 @@ void TargetEditDialog::setTarget(const OutputTarget &target)
 	targetId_ = target.id;
 	authAccountName_ = target.authAccountName;
 	authCredentialRef_ = target.authCredentialRef;
+	// Never show the secret part of a server URL again. The mark means "keep the saved one".
+	savedKeyServer_ = target.serverUrl.trimmed();
+	if (target.serverParams && !savedKeyServer_.isEmpty())
+		savedKeyServer_ += ServerParamsMark;
+	loadedServerParams_ = serverParamsOnly(target.streamKey);
+	loadedStreamKey_ = streamKeyOnly(target.streamKey).trimmed();
 	oauthClientSecretRef_ = target.oauthClientSecretRef;
 	oauthRefreshToken_ = target.oauthRefreshToken;
 	oauthRefreshTokenRef_ = target.oauthRefreshTokenRef;
@@ -670,22 +759,22 @@ void TargetEditDialog::setTarget(const OutputTarget &target)
 	sceneRoutesValue_ = target.sceneRoutes;
 	targetState_ = target.state;
 	loadedAuthMode_ = target.authMode;
+	loadedInactiveYouTube_ = !target.enabled && target.authMode == TargetAuthMode::YouTubeOAuth;
 	connectedAuthMode_ = TargetAuthMode::ManualRtmp;
 	oauthConnectedThisEdit_ = false;
+	disconnectedMode_ = TargetAuthMode::ManualRtmp;
 	lastError_ = target.lastError;
 	nameValue_ = target.name.trimmed();
 	name_->setText(target.name);
-	serverUrlValue_ = target.serverUrl.trimmed();
-	server_->setText(target.serverUrl);
+	serverUrlValue_ = target.serverUrl.isEmpty() ? target.recoveryServerUrl : savedKeyServer_;
+	server_->setText(serverUrlValue_);
 	const PlatformPreset loadedPreset = platforms_.presetById(target.platformId);
 	serverFollowsPlatform_ = serverUrlValue_.isEmpty() || serverUrlValue_ == loadedPreset.defaultServer;
-	streamKeyValue_ = target.streamKey;
-	streamKey_->setText(target.streamKey);
-	streamKey_->setPlaceholderText(target.streamKey.trimmed().isEmpty() && !target.authCredentialRef.trimmed().isEmpty()
-					       ? text("TargetEdit.SavedStreamKeyPlaceholder",
-						      "Saved stream key exists - leave blank to keep")
-					       : text("TargetEdit.StreamKeyPlaceholder",
-						      "Enter stream key"));
+	// A recovery URL is only a draft. No active endpoint binds the previous key to it.
+	if (savedKeyServer_.isEmpty() && !target.recoveryServerUrl.isEmpty())
+		loadedStreamKey_.clear();
+	streamKey_->setText(loadedStreamKey_);
+	streamKeyValue_ = streamKey_->text();
 	useSharedEncoder_->setChecked(target.useSharedEncoder);
 	useSharedEncoderValue_ = target.useSharedEncoder;
 	autoStartWithObs_->setChecked(target.autoStartWithObs);
@@ -711,6 +800,7 @@ void TargetEditDialog::setTarget(const OutputTarget &target)
 
 	const int platformIndex = platform_->findData(target.platformId);
 	platform_->setCurrentIndex(platformIndex >= 0 ? platformIndex : platform_->findData("custom"));
+	savedKeyPlatform_ = comboDataOr(platform_, QStringLiteral("custom"));
 	platformIdValue_ = comboDataOr(platform_, QStringLiteral("custom"));
 	updateAuthModes();
 	const int authIndex = authMode_->findData(targetAuthModeToString(target.authMode));
@@ -745,6 +835,7 @@ void TargetEditDialog::showEvent(QShowEvent *event)
 
 void TargetEditDialog::setNewTargetDefaults(const QString &targetId)
 {
+	loadedInactiveYouTube_ = false;
 	refreshStreamsOnShow_ = false;
 	loading_ = true;
 	youtubeDualHorizontalSource_->setCurrentIndex(0);
@@ -756,6 +847,9 @@ void TargetEditDialog::setNewTargetDefaults(const QString &targetId)
 	targetId_ = targetId;
 	authAccountName_.clear();
 	authCredentialRef_.clear();
+	savedKeyServer_.clear();
+	savedKeyPlatform_.clear();
+	loadedStreamKey_.clear();
 	oauthClientSecretRef_.clear();
 	oauthRefreshToken_.clear();
 	oauthRefreshTokenRef_.clear();
@@ -781,6 +875,7 @@ void TargetEditDialog::setNewTargetDefaults(const QString &targetId)
 	loadedAuthMode_ = TargetAuthMode::ManualRtmp;
 	connectedAuthMode_ = TargetAuthMode::ManualRtmp;
 	oauthConnectedThisEdit_ = false;
+	disconnectedMode_ = TargetAuthMode::ManualRtmp;
 	youtubeBroadcastModeValue_ = youtubeBroadcastModeToString(YouTubeBroadcastMode::Normal);
 	youtubeBroadcastMode_->setCurrentIndex(
 		youtubeBroadcastMode_->findData(youtubeBroadcastModeValue_));
@@ -856,7 +951,10 @@ void TargetEditDialog::fillTarget(OutputTarget &copy) const
 	const QString sceneModeText = detachedString(comboDataOr(sceneMode_, targetSceneModeToString(TargetSceneMode::FollowObs)));
 	const QString sceneNameText = detachedString(lineTextOrEmpty(sceneName_).trimmed());
 
+	copy.recoveryServerUrl.clear();
+	copy.recoveryVerticalServer.clear();
 	copy.serverUrl = serverText;
+	copy.serverParams = false;
 	copy.streamKey = keepSavedStreamKey ? QString() : streamKeyText;
 	copy.id = detachedString(targetId_);
 	copy.name = nameText;
@@ -870,7 +968,33 @@ void TargetEditDialog::fillTarget(OutputTarget &copy) const
 					      youtubeBroadcastMode_, youtubeBroadcastModeValue_)))
 				    : YouTubeBroadcastMode::Normal;
 	copy.authAccountName = detachedString(authAccountName_);
-	copy.authCredentialRef = detachedString(authCredentialRef_);
+	if (matchesSavedEndpoint(serverText, copy.platformId)) {
+		copy.authCredentialRef = detachedString(authCredentialRef_);
+	} else {
+		copy.authCredentialRef.clear();
+		if (copy.authMode == TargetAuthMode::ManualRtmp) {
+			// Pasting the issued URL again changes only the part after "?". The saved key still belongs to that server.
+			const bool sameAddress = matchesSavedAddress(serverText, copy.platformId);
+			if (sameAddress && copy.streamKey.trimmed().isEmpty())
+				copy.streamKey = loadedStreamKey_;
+			else if (!sameAddress && copy.streamKey.trimmed() == loadedStreamKey_)
+				copy.streamKey.clear();
+		}
+	}
+	// Some services (TwitCasting) issue "rtmp://host/live?key=...". That part is a credential:
+	// save it with the stream key instead of in the profile file.
+	const int params = serverText.indexOf(QLatin1Char('?'));
+	if (copy.authMode == TargetAuthMode::ManualRtmp && params > 0 && !serverText.contains(QLatin1Char('#'))) {
+		const bool keep = serverText == savedKeyServer_ && serverText.endsWith(ServerParamsMark);
+		const QString value = keep ? loadedServerParams_ : serverText.mid(params);
+		// A new key next to an unreadable saved part cannot be joined; validateForSave asks for the full URL.
+		if (!serverText.endsWith(ServerParamsMark) || (keep && (copy.streamKey.trimmed().isEmpty() || !value.isEmpty()))) {
+			copy.serverUrl = serverText.left(params);
+			copy.serverParams = value.size() > 1 || keep;
+			if (value.size() > 1)
+				copy.streamKey = joinServerParams(copy.streamKey, value);
+		}
+	}
 	copy.oauthClientId = oauthFields.clientId;
 	copy.oauthClientSecret = oauthFields.clientSecret;
 	copy.oauthClientSecretRef = customYouTubeOAuth ? detachedString(oauthClientSecretRef_) : QString();
@@ -892,6 +1016,10 @@ void TargetEditDialog::fillTarget(OutputTarget &copy) const
 		copy.oauthRefreshTokenRef.clear();
 	} else if (isPublisherManagedAuth(copy.authMode)) {
 		migratePublisherManagedOAuthCredentials(copy);
+		if (needsTitleReconnect(copy.authMode) || (!authMatchesLoadedAccount && !authConnectedNow)) {
+			copy.oauthRefreshToken.clear();
+			copy.oauthRefreshTokenRef.clear();
+		}
 	} else if (!authMatchesLoadedAccount && !authConnectedNow) {
 		copy.oauthRefreshToken.clear();
 		copy.oauthRefreshTokenRef.clear();
@@ -936,6 +1064,11 @@ void TargetEditDialog::fillTarget(OutputTarget &copy) const
 	copy.audioEncoderId = detachedString(audioEncoderId_);
 	copy.enabled = enabledValue_;
 	copy.startWithAll = startWithAllValue_;
+	// Keep the checkboxes intact for a reconnect within the same edit.
+	if (disconnectedMode_ != TargetAuthMode::ManualRtmp && copy.authMode == disconnectedMode_ &&
+	    copy.streamKey.trimmed().isEmpty() && copy.authCredentialRef.isEmpty()) {
+		copy.enabled = copy.startWithAll = copy.autoStartWithObs = false;
+	}
 	copy.state = targetState_;
 	copy.lastError = detachedString(lastError_);
 	if (copy.name.isEmpty())
@@ -976,7 +1109,21 @@ bool TargetEditDialog::validateForSave(QString *errorMessage) const
 			*errorMessage = QStringLiteral("Stream key is empty.");
 		return false;
 	}
-	return validateOutputTargetConfig(candidate, errorMessage, false);
+	if (candidate.serverUrl.endsWith(ServerParamsMark)) {
+		if (errorMessage)
+			*errorMessage = QStringLiteral("Server URL needs its hidden part again.");
+		return false;
+	}
+	const bool disconnect = disconnectedMode_ != TargetAuthMode::ManualRtmp && candidate.authMode == disconnectedMode_;
+	QString error;
+	if (validateOutputTargetConfig(candidate, &error, false, disconnect))
+		return true;
+	if (error == QStringLiteral("Stream key is empty.") && candidate.authMode == TargetAuthMode::ManualRtmp &&
+	    !loadedStreamKey_.isEmpty() && candidate.authCredentialRef.isEmpty() && !authCredentialRef_.isEmpty())
+		error = QStringLiteral("Stream key is needed for the new server.");
+	if (errorMessage)
+		*errorMessage = error;
+	return false;
 }
 
 void TargetEditDialog::accept()
@@ -991,8 +1138,10 @@ void TargetEditDialog::accept()
 		     errorMessage.startsWith(QStringLiteral("The legacy generic RTMP URL"))) &&
 		    server_)
 			server_->setFocus();
-		else if (errorMessage == QStringLiteral("Stream key is empty.") && streamKey_)
+		else if (errorMessage.startsWith(QStringLiteral("Stream key is")) && streamKey_) {
 			streamKey_->setFocus();
+			streamKey_->selectAll();
+		}
 		else if (errorMessage == QStringLiteral("Fixed scene mode needs an OBS scene.") && sceneName_)
 			sceneName_->setFocus();
 		QMessageBox::warning(this, text("TargetEdit.ValidationTitle", "Check destination settings"),
@@ -1042,6 +1191,33 @@ void TargetEditDialog::usePresetServer()
 	}
 }
 
+bool TargetEditDialog::matchesSavedEndpoint(const QString &server, const QString &platform) const
+{
+	return !savedKeyServer_.isEmpty() && server == savedKeyServer_ && platform == savedKeyPlatform_;
+}
+
+bool TargetEditDialog::matchesSavedAddress(const QString &server, const QString &platform) const
+{
+	const auto address = [](const QString &value) { return value.section(QLatin1Char('?'), 0, 0); };
+	return !savedKeyServer_.isEmpty() && address(server) == address(savedKeyServer_) && platform == savedKeyPlatform_;
+}
+
+void TargetEditDialog::updateKeyHint()
+{
+	if (!streamKey_)
+		return;
+	if (authCredentialRef_.trimmed().isEmpty()) {
+		streamKey_->setPlaceholderText(text("TargetEdit.StreamKeyPlaceholder", "Enter stream key"));
+		return;
+	}
+	const QString server = lineTextOrEmpty(server_).trimmed();
+	const QString platform = comboDataOr(platform_, QStringLiteral("custom"));
+	const bool keep = matchesSavedEndpoint(server, platform) ||
+			  (!loadedStreamKey_.isEmpty() && matchesSavedAddress(server, platform));
+	streamKey_->setPlaceholderText(keep ? text("TargetEdit.SavedStreamKeyPlaceholder", "Saved stream key exists - leave blank to keep")
+					   : text("TargetEdit.ReenterStreamKey", "Confirm the server and select or enter the stream key again"));
+}
+
 void TargetEditDialog::updateAuthModes()
 {
 	if (!authMode_)
@@ -1080,7 +1256,7 @@ void TargetEditDialog::updatePlatformHint()
 	const QString dualMode = QStringLiteral("youtube-dual");
 	const int dualIndex = encoderGroup_->findData(dualMode);
 	if (showYouTubeBroadcastMode && dualIndex < 0) {
-		encoderGroup_->addItem(text("TargetEdit.YouTubeDualOutput", "Horizontal + vertical"), dualMode);
+		encoderGroup_->addItem(text("TargetEdit.YouTubeDualOutput", "Horizontal + vertical (16:9 + 9:16)"), dualMode);
 	} else if (!showYouTubeBroadcastMode && dualIndex >= 0) {
 		const QSignalBlocker blocker(encoderGroup_);
 		if (encoderGroup_->currentIndex() == dualIndex)
@@ -1090,12 +1266,6 @@ void TargetEditDialog::updatePlatformHint()
 	const bool dual = showYouTubeBroadcastMode && encoderGroup_->currentData().toString() == dualMode;
 	const int horizontal = encoderGroup_->findData(encoderGroupToString(EncoderGroup::DskHorizontalCanvas));
 	const int vertical = encoderGroup_->findData(encoderGroupToString(EncoderGroup::DskVertical));
-	encoderGroup_->setItemText(horizontal, showYouTubeBroadcastMode
-		? text("TargetEdit.YouTubeHorizontalOnly", "Horizontal only (DSK Horizontal)")
-		: text("TargetEdit.OutputHorizontalCanvas", "DSK Horizontal (16:9)"));
-	encoderGroup_->setItemText(vertical, showYouTubeBroadcastMode
-		? text("TargetEdit.YouTubeVerticalOnly", "Vertical only (DSK Vertical)")
-		: text("TargetEdit.OutputVertical", "Vertical (9:16)"));
 	const bool hasVertical = selectedYouTubeVerticalStream() || !savedVerticalKey_.isEmpty() || !savedVerticalKeyRef_.isEmpty();
 	const bool pairedVertical = showYouTubeBroadcastMode && encoderGroup_->currentIndex() == vertical && hasVertical;
 	const bool pairedHorizontal = showYouTubeBroadcastMode && encoderGroup_->currentIndex() == horizontal && hasVertical;
@@ -1145,15 +1315,7 @@ void TargetEditDialog::updatePlatformHint()
 	if (reserving || pairedVertical)
 		showStreamKey_->setChecked(false);
 	showStreamKey_->setEnabled(!reserving && !pairedVertical);
-	if (streamKey_) {
-		if (streamKey_->text().trimmed().isEmpty() && !authCredentialRef_.trimmed().isEmpty())
-			streamKey_->setPlaceholderText(text(
-				"TargetEdit.SavedStreamKeyPlaceholder",
-				"Saved stream key exists - leave blank to keep"));
-		else
-			streamKey_->setPlaceholderText(
-				text("TargetEdit.StreamKeyPlaceholder", "Enter stream key"));
-	}
+	updateKeyHint();
 
 	if (!authStatus_)
 		return;
@@ -1164,7 +1326,9 @@ void TargetEditDialog::updatePlatformHint()
 	const bool hasBundledYouTubeOAuth = oauthHasBundledClientCredentials(TargetAuthMode::YouTubeOAuth);
 	const bool useCustomYouTubeOAuth = authMode == TargetAuthMode::YouTubeOAuth &&
 		(!hasBundledYouTubeOAuth || checkedOr(useCustomOAuthApp_, false));
-	if (oauthConnector_->isCreatingYouTubeTemplate()) {
+	if (oauthConnector_->isUploadingYouTubeThumbnail()) {
+		authStatus_->setText(text("YouTubeThumbnail.Uploading", "Uploading the YouTube thumbnail…"));
+	} else if (oauthConnector_->isCreatingYouTubeTemplate()) {
 		authStatus_->setText(text("TargetEdit.YouTubeReuseCreating", "Creating the YouTube broadcast. Please wait..."));
 	} else if (oauthConnector_->isPreparingYouTubeTemplate()) {
 		authStatus_->setText(text("TargetEdit.YouTubeReuseSearching", "Looking for the last broadcast that used this horizontal key..."));
@@ -1183,7 +1347,12 @@ void TargetEditDialog::updatePlatformHint()
 			"TargetEdit.AuthWaitingKick",
 			"Waiting for Kick login. The saved connection remains unchanged until this login succeeds and you press Save."));
 	} else if (authMode == TargetAuthMode::TwitchOAuth) {
-		if (connected)
+		if (connected && needsTitleReconnect(authMode))
+			authStatus_->setText(text(
+						     "TargetEdit.AuthReconnectForTitles",
+						     "Connected as %1. Streaming works as is. To change titles and categories, press Reconnect once, then Save.")
+					     .arg(authAccountName_.isEmpty() ? QStringLiteral("Twitch") : authAccountName_));
+		else if (connected)
 			authStatus_->setText(text(
 						     "TargetEdit.AuthConnectedTwitch",
 						     "Connected as %1. Use Disconnect to remove this connection.")
@@ -1207,7 +1376,12 @@ void TargetEditDialog::updatePlatformHint()
 				"TargetEdit.AuthCustomYouTubeHelp",
 				"Enter a Google OAuth Client ID and Client Secret, then press Connect. DSK retrieves reusable saved streams and uses this login to start YouTube Live. Redirect URI: http://localhost:17371/callback"));
 	} else if (authMode == TargetAuthMode::KickOAuth) {
-		if (connected)
+		if (connected && needsTitleReconnect(authMode))
+			authStatus_->setText(text(
+						     "TargetEdit.AuthReconnectForTitles",
+						     "Connected as %1. Streaming works as is. To change titles and categories, press Reconnect once, then Save.")
+					     .arg(authAccountName_.isEmpty() ? QStringLiteral("Kick") : authAccountName_));
+		else if (connected)
 			authStatus_->setText(text(
 						     "TargetEdit.AuthConnectedKick",
 						     "Connected as %1. Use Disconnect to remove this connection.")
@@ -1216,10 +1390,13 @@ void TargetEditDialog::updatePlatformHint()
 			authStatus_->setText(text(
 				"TargetEdit.AuthConnectKickHelp",
 				"Press Connect. DSK signs in to Kick through its publisher service and retrieves this account's stream URL and key automatically."));
-	} else
+	} else if (preset.id == QStringLiteral("youtube")) {
 		authStatus_->setText(text(
 			"TargetEdit.AuthManualHelp",
-			"Manual RTMP uses the server URL and stream key entered below. YouTube manual RTMP sends signal only; start the broadcast in YouTube Studio or switch to Login with YouTube."));
+			"Enter the server URL and stream key below. Start the broadcast in YouTube Studio."));
+	} else {
+		authStatus_->setText(text("TargetEdit.AuthManualDestination", "Check the server URL and enter your stream key."));
+	}
 
 	const bool oauthMode = authMode == TargetAuthMode::TwitchOAuth || authMode == TargetAuthMode::YouTubeOAuth ||
 			       authMode == TargetAuthMode::KickOAuth;
@@ -1259,8 +1436,10 @@ void TargetEditDialog::updatePlatformHint()
 		if (loginRunning)
 			connectOAuthButton_->setText(text("TargetEdit.Waiting", "Waiting..."));
 		else
-			connectOAuthButton_->setText(connected ? text("TargetEdit.Disconnect", "Disconnect")
-							       : text("TargetEdit.Connect", "Connect"));
+			connectOAuthButton_->setText(!connected ? text("TargetEdit.Connect", "Connect")
+						       : needsTitleReconnect(authMode)
+							       ? text("TargetEdit.Reconnect", "Reconnect")
+							       : text("TargetEdit.Disconnect", "Disconnect"));
 	}
 }
 
@@ -1275,7 +1454,7 @@ void TargetEditDialog::toggleOAuthConnection()
 		return;
 
 	const TargetAuthMode authMode = targetAuthModeFromString(authMode_->currentData().toString());
-	if (hasConnectedOAuthAccount(authMode))
+	if (hasConnectedOAuthAccount(authMode) && !needsTitleReconnect(authMode))
 		disconnectOAuthAccount();
 	else
 		connectOAuthAccount();
@@ -1365,8 +1544,13 @@ void TargetEditDialog::disconnectOAuthAccount()
 	savedVerticalKeyRef_.clear();
 	oauthConnectedThisEdit_ = false;
 	connectedAuthMode_ = TargetAuthMode::ManualRtmp;
-	if (authMode == TargetAuthMode::YouTubeOAuth)
+	disconnectedMode_ = authMode;
+	if (authMode == TargetAuthMode::YouTubeOAuth) {
 		resetYouTubeStreamOptions();
+		youtubeReselectKey_ = false;
+		authCredentialRef_.clear();
+		streamKey_->clear();
+	}
 	if (isPublisherManagedAuth(authMode)) {
 		authCredentialRef_.clear();
 		oauthClientIdValue_.clear();
@@ -1387,26 +1571,31 @@ void TargetEditDialog::disconnectOAuthAccount()
 	if (authMode == TargetAuthMode::TwitchOAuth)
 		authStatus_->setText(text(
 			"TargetEdit.AuthDisconnectedTwitch",
-			"Twitch was disconnected in this editor. Press Save to remove the saved key, or Cancel to keep it."));
+			"Save to disconnect Twitch, clear the saved key selection and disable automatic starts. Cancel keeps the original settings."));
 	else if (authMode == TargetAuthMode::KickOAuth)
 		authStatus_->setText(text(
 			"TargetEdit.AuthDisconnectedKick",
-			"Kick was disconnected in this editor. Press Save to remove the saved key, or Cancel to keep it."));
+			"Save to disconnect Kick, clear the saved key selection and disable automatic starts. Cancel keeps the original settings."));
 	else
 		authStatus_->setText(text(
 			"TargetEdit.AuthDisconnectedYouTube",
-			"YouTube was disconnected in this editor. Press Save to remove the saved authorization, or Cancel to keep it."));
+			"Save to disconnect YouTube, clear the saved key selection and disable automatic starts. Cancel keeps the original settings."));
 }
 
-void TargetEditDialog::refreshSavedYouTubeStreams()
+void TargetEditDialog::refreshSavedYouTubeStreams(bool revealSelection)
 {
 	if (oauthConnector_->isRunning() || authModeValue_ != targetAuthModeToString(TargetAuthMode::YouTubeOAuth) ||
 	    (oauthRefreshToken_.isEmpty() && oauthRefreshTokenRef_.isEmpty()))
 		return;
 
 	const OutputTarget target = acceptedTarget();
-	if (oauthConnector_->refreshYouTubeStreams(target))
-		updatePlatformHint();
+	revealRefreshedStreamSelection_ = revealSelection;
+	if (oauthConnector_->refreshYouTubeStreams(target)) {
+		if (oauthConnector_->isRunning())
+			updatePlatformHint();
+	} else {
+		revealRefreshedStreamSelection_ = false;
+	}
 }
 
 
@@ -1425,6 +1614,7 @@ void TargetEditDialog::prepareYouTubeTemplate()
 
 void TargetEditDialog::confirmYouTubeTemplate(const YouTubeTemplatePreview &preview)
 {
+	YouTubeThumbnail thumbnail;
 	QDialog confirmation(this);
 	confirmation.setWindowTitle(text("TargetEdit.YouTubeReuse", "Prepare a reservation"));
 	auto *layout = new QVBoxLayout(&confirmation);
@@ -1473,6 +1663,8 @@ void TargetEditDialog::confirmYouTubeTemplate(const YouTubeTemplatePreview &prev
 	schedule->setMinimumDateTime(minute.addSecs(now == minute ? 60 : 120));
 	schedule->setCalendarPopup(true);
 	form->addRow(text("TargetEdit.YouTubeReuseScheduled", "Scheduled start (local time)"), schedule);
+	form->addRow(text("YouTubeThumbnail.Optional", "Thumbnail (optional)"),
+		     youtubeThumbnailPicker(&confirmation, thumbnail));
 
 	auto *note = new QLabel(dual ? text("TargetEdit.YouTubeReuseConfirmHelp",
 						"The horizontal key is assigned automatically. Open the reservation in Studio and select the vertical key shown above before sending.")
@@ -1499,8 +1691,8 @@ void TargetEditDialog::confirmYouTubeTemplate(const YouTubeTemplatePreview &prev
 		return;
 	}
 	oauthConnector_->createYouTubeTemplate(youtubeReservationMinute(schedule->dateTime()),
-					       {title->text(), visibility->currentData().toString(), autoStart->isChecked()});
-	if (oauthConnector_->isCreatingYouTubeTemplate())
+					       {title->text(), visibility->currentData().toString(), autoStart->isChecked(), std::move(thumbnail)});
+	if (oauthConnector_->isCreatingYouTubeTemplate() || oauthConnector_->isUploadingYouTubeThumbnail())
 		updatePlatformHint();
 }
 
@@ -1643,6 +1835,11 @@ void TargetEditDialog::showYouTubeTemplateResult(YouTubeTemplateOutcome outcome,
 	const bool configurationAvailable = created || outcome == YouTubeTemplateOutcome::RecoveredReservation ||
 		outcome == YouTubeTemplateOutcome::BindingUnconfirmed || outcome == YouTubeTemplateOutcome::AutoStartUnconfirmed;
 	QStringList nextSteps;
+	const auto thumbnailStatus = oauthConnector_->youtubeThumbnailStatus(broadcastId);
+	if (thumbnailStatus == YouTubeThumbnailStatus::Uploaded)
+		nextSteps.append(text("YouTubeThumbnail.Uploaded", "Thumbnail saved."));
+	else if (thumbnailStatus == YouTubeThumbnailStatus::Failed)
+		nextSteps.append(text("YouTubeThumbnail.Failed", "Thumbnail upload could not be confirmed. The reservation is available. Retry just the image or check it in Studio."));
 	if (configurationAvailable && !verticalStreamLabel.isEmpty()) {
 		nextSteps.append(text("TargetEdit.YouTubeVerticalName", "Vertical stream key name: %1").arg(verticalStreamLabel));
 		nextSteps.append(text("TargetEdit.YouTubeReuseVerticalNext",
@@ -1681,11 +1878,50 @@ void TargetEditDialog::showYouTubeTemplateResult(YouTubeTemplateOutcome outcome,
 		clear = result.addButton(text("TargetEdit.YouTubeReuseAmbiguousClear", "I checked the matches in Studio"), QMessageBox::ActionRole);
 	auto *acknowledge = recovered ? result.addButton(text("TargetEdit.YouTubeReuseAcknowledge", "I checked this reservation in Studio"),
 							 QMessageBox::ActionRole) : nullptr;
+	QPushButton *retryThumbnail = nullptr;
+	QPushButton *replaceThumbnail = nullptr;
+	if (thumbnailStatus == YouTubeThumbnailStatus::Failed)
+		retryThumbnail = result.addButton(text("YouTubeThumbnail.Retry", "Retry thumbnail"), QMessageBox::ActionRole);
+	if (oauthConnector_->canUploadYouTubeThumbnail(broadcastId) &&
+	    (!created || thumbnailStatus == YouTubeThumbnailStatus::Failed))
+		replaceThumbnail = result.addButton(text("YouTubeThumbnail.Replace", "Replace thumbnail…"), QMessageBox::ActionRole);
 	auto *close = result.addButton(QMessageBox::Close);
 	if (created)
 		close->setText(text("TargetEdit.YouTubeReuseDone", "Done"));
 	result.setDefaultButton(close);
-	result.exec();
+	for (;;) {
+		result.exec();
+		if (retryThumbnail && result.clickedButton() == retryThumbnail &&
+		    oauthConnector_->uploadYouTubeThumbnail(broadcastId)) {
+			updatePlatformHint();
+			return;
+		}
+		if (!replaceThumbnail || result.clickedButton() != replaceThumbnail)
+			break;
+		YouTubeThumbnail image;
+		QDialog replacement(this);
+		replacement.setWindowTitle(text("YouTubeThumbnail.Replace", "Replace thumbnail…"));
+		auto *layout = new QVBoxLayout(&replacement);
+		auto *notice = new QLabel(text("YouTubeThumbnail.ReplaceHelp",
+					       "This replaces the thumbnail of the reservation you just reviewed."), &replacement);
+		notice->setWordWrap(true);
+		layout->addWidget(notice);
+		auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &replacement);
+		auto *save = buttons->button(QDialogButtonBox::Save);
+		save->setText(text("YouTubeThumbnail.Save", "Save thumbnail"));
+		layout->addWidget(youtubeThumbnailPicker(&replacement, image, save));
+		connect(buttons, &QDialogButtonBox::accepted, &replacement, [&replacement, &image]() {
+			if (image.valid())
+				replacement.accept();
+		});
+		connect(buttons, &QDialogButtonBox::rejected, &replacement, &QDialog::reject);
+		layout->addWidget(buttons);
+		if (replacement.exec() == QDialog::Accepted && oauthConnector_->uploadYouTubeThumbnail(broadcastId, image)) {
+			updatePlatformHint();
+			return;
+		}
+	}
+	oauthConnector_->discardYouTubeThumbnail(broadcastId);
 	if (acknowledge && result.clickedButton() == acknowledge) {
 		oauthConnector_->acknowledgeYouTubeReservation(broadcastId);
 	} else if (clear && result.clickedButton() == clear) {
@@ -1725,6 +1961,7 @@ void TargetEditDialog::showYouTubeTemplateResult(YouTubeTemplateOutcome outcome,
 
 void TargetEditDialog::handleOAuthFinished(const OAuthConnectionResult &result)
 {
+	const bool revealSelection = result.youtubeStreamRefresh && std::exchange(revealRefreshedStreamSelection_, false);
 	const TargetAuthMode currentAuthMode = targetAuthModeFromString(authMode_->currentData().toString());
 	const QString currentPlatformId = platform_->currentData().toString();
 	if (result.authMode != currentAuthMode || !platformSupportsAuthMode(currentPlatformId, result.authMode)) {
@@ -1742,17 +1979,28 @@ void TargetEditDialog::handleOAuthFinished(const OAuthConnectionResult &result)
 				"YouTube authorization has expired or been revoked. Reconnect your YouTube account to load streams."));
 		} else if (!result.errorMessage.isEmpty() || !result.youtubeStreamLookupWarning.isEmpty()) {
 			authStatus_->setText(text("TargetEdit.YouTubeRefreshIncomplete",
-				"The YouTube stream list could not be fully loaded. Use Refresh YouTube streams to retry."));
+				"The YouTube stream key list could not be fully loaded. Use Refresh YouTube stream keys to retry."));
 		} else {
 			setYouTubeStreamOptions(result.youtubeStreams, true, false);
 			const auto warning = verticalSelectionWarning(acceptedTarget());
-			if (!warning.isEmpty())
+			if (!warning.isEmpty()) {
 				authStatus_->setText(warning);
-			else if (result.youtubeStreams.isEmpty())
-				authStatus_->setText(text("TargetEdit.YouTubeRefreshEmpty", "No reusable YouTube RTMP streams were found."));
-			else
-				authStatus_->setText(text("TargetEdit.YouTubeRefreshLoaded", "Loaded %1 YouTube stream(s) using the saved login.")
+			} else if (result.youtubeStreams.isEmpty()) {
+				authStatus_->setText(text("TargetEdit.YouTubeRefreshEmpty", "No reusable YouTube stream keys were found."));
+			} else {
+				authStatus_->setText(text("TargetEdit.YouTubeRefreshLoaded",
+					"Found %1 reusable YouTube stream keys. Select by name and press Save to keep your choice.")
 					.arg(result.youtubeStreams.size()));
+			}
+			if (revealSelection && !result.youtubeStreams.isEmpty()) {
+				auto *selector = !youtubeVerticalStream_->isHidden() &&
+						 (!warning.isEmpty() || youtubeStream_->isHidden())
+						 ? youtubeVerticalStream_ : youtubeStream_;
+				if (isActiveWindow() && selector->isVisible() && selector->isEnabled()) {
+					selector->setFocus();
+					selector->showPopup();
+				}
+			}
 		}
 		return;
 	}
@@ -1768,11 +2016,20 @@ void TargetEditDialog::handleOAuthFinished(const OAuthConnectionResult &result)
 		return;
 	}
 
+	const bool reconnectYouTube = disconnectedMode_ == TargetAuthMode::YouTubeOAuth || loadedInactiveYouTube_;
 	authAccountName_ = result.accountName;
 	oauthConnectedThisEdit_ = true;
+	disconnectedMode_ = TargetAuthMode::ManualRtmp;
 	connectedAuthMode_ = result.authMode;
-	if (result.authMode == TargetAuthMode::YouTubeOAuth)
-		oauthRefreshToken_ = result.refreshToken;
+	oauthRefreshToken_ = result.refreshToken;
+	if (isPublisherManagedAuth(result.authMode)) {
+		// A login without a refresh token must not keep the previous account's one.
+		if (oauthRefreshToken_.trimmed().isEmpty())
+			oauthRefreshTokenRef_.clear();
+		oauthClientIdValue_.clear();
+		oauthClientSecretValue_.clear();
+		oauthClientSecretRef_.clear();
+	}
 	if (!result.serverUrl.isEmpty()) {
 		serverFollowsPlatform_ = true;
 		server_->setText(result.serverUrl);
@@ -1780,7 +2037,7 @@ void TargetEditDialog::handleOAuthFinished(const OAuthConnectionResult &result)
 	if (!result.streamKey.isEmpty())
 		streamKey_->setText(result.streamKey);
 	if (result.authMode == TargetAuthMode::YouTubeOAuth) {
-		const bool preserveExistingKey = !lineTextOrEmpty(streamKey_).trimmed().isEmpty() ||
+		const bool preserveExistingKey = reconnectYouTube || !lineTextOrEmpty(streamKey_).trimmed().isEmpty() ||
 						 !authCredentialRef_.trimmed().isEmpty();
 		// Interactive login may have switched channels. A reference alone is not proof
 		// of membership. Only edit local fields here, leaving Cancel and the vault intact.
@@ -1808,12 +2065,11 @@ void TargetEditDialog::handleOAuthFinished(const OAuthConnectionResult &result)
 				       ? platformDisplayName(
 						 platforms_.presetById(platform_->currentData().toString()))
 				       : result.accountName);
-	if (enabled_)
-		enabled_->setChecked(true);
-	if (startWithAll_)
-		startWithAll_->setChecked(true);
+	// Login changes credentials only. Keep both automatic start policies.
 	updatePlatformHint();
-	const bool hasStreamKey = !lineTextOrEmpty(streamKey_).trimmed().isEmpty() || !authCredentialRef_.trimmed().isEmpty();
+	const bool hasStreamKey = !lineTextOrEmpty(streamKey_).trimmed().isEmpty() ||
+				  (!authCredentialRef_.trimmed().isEmpty() &&
+				   matchesSavedEndpoint(lineTextOrEmpty(server_).trimmed(), comboDataOr(platform_, QStringLiteral("custom"))));
 	if (result.authMode == TargetAuthMode::YouTubeOAuth && !hasStreamKey) {
 		QString message = result.youtubeStreams.isEmpty()
 				  ? text("TargetEdit.AuthConnectedNoStreams",
@@ -1915,6 +2171,14 @@ void TargetEditDialog::applySelectedYouTubeStream(int index)
 	serverFollowsPlatform_ = true;
 	server_->setText(stream.serverUrl);
 	streamKey_->setText(stream.streamKey);
+}
+
+bool TargetEditDialog::needsTitleReconnect(TargetAuthMode authMode) const
+{
+	// Connections made before titles used them saved only the stream key.
+	return isPublisherManagedAuth(authMode) && hasConnectedOAuthAccount(authMode) &&
+	       (!oauthClientIdValue_.isEmpty() ||
+		(oauthRefreshToken_.trimmed().isEmpty() && oauthRefreshTokenRef_.trimmed().isEmpty()));
 }
 
 bool TargetEditDialog::hasConnectedOAuthAccount(TargetAuthMode authMode) const

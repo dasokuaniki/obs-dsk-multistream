@@ -10,6 +10,16 @@
 #endif
 
 #include <QDir>
+#include <QCryptographicHash>
+#include <QUrl>
+#include <QUuid>
+#include <QLockFile>
+#include <QRegularExpression>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <aclapi.h>
+#endif
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
@@ -17,6 +27,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
+#include <QSet>
 
 #include <cmath>
 #include <initializer_list>
@@ -25,9 +36,150 @@
 namespace dsk {
 namespace {
 
+constexpr int MaxSettingsBytes = 8 * 1024 * 1024;
+constexpr int MaxTargets = 512;
+
+bool protectRecoveryFile(const QString &path)
+{
+#ifdef _WIN32
+	auto nativePath = QDir::toNativeSeparators(path).toStdWString();
+	PSID owner = nullptr;
+	PSECURITY_DESCRIPTOR descriptor = nullptr;
+	if (GetNamedSecurityInfoW(nativePath.data(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+				  &owner, nullptr, nullptr, nullptr, &descriptor) != ERROR_SUCCESS)
+		return false;
+	EXPLICIT_ACCESSW entry{};
+	entry.grfAccessPermissions = FILE_ALL_ACCESS;
+	entry.grfAccessMode = SET_ACCESS;
+	BuildTrusteeWithSidW(&entry.Trustee, owner);
+	PACL acl = nullptr;
+	const auto result = SetEntriesInAclW(1, &entry, nullptr, &acl);
+	const bool protectedFile = result == ERROR_SUCCESS &&
+		SetNamedSecurityInfoW(nativePath.data(), SE_FILE_OBJECT,
+				      DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+				      nullptr, nullptr, acl, nullptr) == ERROR_SUCCESS;
+	if (acl)
+		LocalFree(acl);
+	LocalFree(descriptor);
+	return protectedFile;
+#else
+	return QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+#endif
+}
+
+bool sensitiveUrl(const QString &text)
+{
+	const QUrl url(text);
+	return !url.userInfo().isEmpty() || text.contains('?') || text.contains('#') || text.contains('@');
+}
+
+QString recoveryEndpoint(const QString &text)
+{
+	const QUrl url(text, QUrl::StrictMode);
+	if (sensitiveUrl(text) || !url.isValid() || url.host().isEmpty() ||
+	    (url.scheme() != "rtmp" && url.scheme() != "rtmps"))
+		return {};
+	return text;
+}
+
+bool validModes(const QJsonObject &row)
+{
+	for (const auto &key : {"encoderGroup", "sceneMode", "authMode", "youtubeBroadcastMode"}) {
+		if (!row.contains(key))
+			continue;
+		const auto value = row.value(key).toString();
+		const auto canonical = key == QLatin1String("encoderGroup") ? encoderGroupToString(encoderGroupFromString(value))
+			: key == QLatin1String("sceneMode") ? targetSceneModeToString(targetSceneModeFromString(value))
+			: key == QLatin1String("authMode") ? targetAuthModeToString(targetAuthModeFromString(value))
+			: youtubeBroadcastModeToString(youtubeBroadcastModeFromString(value));
+		if (value != canonical)
+			return false;
+	}
+	return true;
+}
+
+bool englishOnly(const QJsonObject &row)
+{
+	// Presence matters even for disabled or partially damaged English rows.
+	return row.contains("englishReturn") || row.contains("englishEnabled");
+}
+
+QByteArray safeBackup(const QByteArray &bytes)
+{
+	auto root = QJsonDocument::fromJson(bytes).object();
+	auto rows = root.value("targets").toArray();
+	bool changed = false;
+	for (int i = 0; i < rows.size(); ++i) {
+		auto row = rows.at(i).toObject();
+		for (const auto &key : {"recoveryServerUrl", "recoveryVerticalServer", "streamKey", "youtubeVerticalKey", "oauthClientSecret", "oauthRefreshToken",
+					"serverUrl", "youtubeVerticalServer"}) {
+			const auto value = row.value(key).toString();
+			if ((key == QLatin1String("recoveryServerUrl") || key == QLatin1String("recoveryVerticalServer")) &&
+			    !recoveryEndpoint(value).isEmpty())
+				continue;
+			if (value.isEmpty() || ((key == QLatin1String("serverUrl") || key == QLatin1String("youtubeVerticalServer")) &&
+						!sensitiveUrl(value)))
+				continue;
+			row.remove(key);
+			row.insert("enabled", false);
+			if (row.contains("englishEnabled"))
+				row.insert("englishEnabled", false);
+			changed = true;
+		}
+		rows[i] = row;
+	}
+	if (!changed)
+		return bytes;
+	root.insert("targets", rows);
+	return QJsonDocument(root).toJson();
+}
+
 // Schema 2 adds an independent landscape canvas. Older readers must fail closed
 // rather than interpret its unknown output ID as the OBS main output.
 constexpr int SupportedSchemaVersion = 3;
+
+void cleanUnusedCredentialGenerations(const QString &path, const QString &profilePrefix, const QJsonObject &root)
+{
+	if (!SecretStore::isAvailable())
+		return;
+	const QFileInfo settings(path);
+	if (!settings.dir().entryList({settings.fileName() + ".corrupt-*.json"},
+				      QDir::Files | QDir::Hidden).isEmpty())
+		return;
+
+	QSet<QString> retained;
+	const auto retain = [&retained](const QJsonObject &document) {
+		if (!document.value("targets").isArray() ||
+		    document.value("schemaVersion").toInt() > SupportedSchemaVersion)
+			return false;
+		for (const auto &value : document.value("targets").toArray()) {
+			if (!value.isObject())
+				return false;
+			const auto target = value.toObject();
+			for (const auto &field : {"authCredentialRef", "youtubeVerticalKeyRef",
+						  "oauthClientSecretRef", "oauthRefreshTokenRef"})
+				retained.insert(target.value(field).toString());
+		}
+		return true;
+	};
+	if (!retain(root))
+		return;
+	QFile backup(path + ".bak");
+	if (backup.exists()) {
+		if (!backup.open(QIODevice::ReadOnly))
+			return;
+		const auto bytes = backup.read(MaxSettingsBytes + 1);
+		if (backup.error() != QFileDevice::NoError || bytes.size() > MaxSettingsBytes ||
+		    !retain(QJsonDocument::fromJson(bytes).object()))
+			return;
+	}
+
+	SecretStore secrets;
+	for (const auto &ref : secrets.versionedProfileRefs(profilePrefix)) {
+		if (!retained.contains(ref) && !secrets.deleteSecret(ref))
+			logWarning(QStringLiteral("An obsolete profile credential could not be removed."));
+	}
+}
 
 struct PendingSecretWrite {
 	QString credentialRef;
@@ -71,8 +223,12 @@ bool applySecretWrites(QVector<PendingSecretWrite> &writes, QString *errorMessag
 			return false;
 		}
 		write.hadPreviousSecret = readResult == SecretReadResult::Found;
-		if (write.hadPreviousSecret && write.previousSecret == write.secret)
-			continue;
+		if (write.hadPreviousSecret) {
+			rollbackSecretWrites(writes);
+			if (errorMessage)
+				*errorMessage = "The new credential reference already exists.";
+			return false;
+		}
 
 		QString writeError;
 		if (!secrets.writeSecret(write.credentialRef, write.secret, &writeError)) {
@@ -170,6 +326,109 @@ QString SettingsStore::settingsPath() const
 #endif
 }
 
+QString SettingsStore::credentialId(const QString &id) const
+{
+	const auto path = QDir::cleanPath(QFileInfo(settingsPath()).absoluteFilePath()).toCaseFolded();
+	return QStringLiteral("profiles/") + QString::fromLatin1(QCryptographicHash::hash(
+		path.toUtf8(), QCryptographicHash::Sha256).toHex()) + "/" + QString::fromLatin1(id.toUtf8().toHex());
+}
+
+bool SettingsStore::validReferences(const OutputTarget &t, bool allowLegacy) const
+{
+	if (t.id.size() > 256 || t.id.contains(QChar::Null))
+		return false;
+	const auto scoped = credentialId(t.id);
+	const auto match = [&](const QString &ref, auto make, const QString &suffix = {}) {
+		const auto base = make(scoped + suffix);
+		static const QRegularExpression generation(QStringLiteral("\\A[0-9a-f]{32}\\z"));
+		return ref.isEmpty() || ref == base ||
+			(ref.startsWith(base + "/") && generation.match(ref.mid(base.size() + 1)).hasMatch()) ||
+			(allowLegacy && !t.id.isEmpty() && !t.id.contains('/') && !t.id.contains('\\') &&
+			 !t.id.contains(QChar::Null) && !t.id.endsWith("-youtube-vertical") && ref == make(t.id + suffix));
+	};
+	return match(t.authCredentialRef, SecretStore::streamKeyCredentialRef) &&
+	       match(t.youtubeVerticalKeyRef, SecretStore::streamKeyCredentialRef, "-youtube-vertical") &&
+	       match(t.oauthClientSecretRef, SecretStore::oauthClientSecretCredentialRef) &&
+	       match(t.oauthRefreshTokenRef, SecretStore::oauthRefreshTokenCredentialRef);
+}
+
+bool SettingsStore::adoptCopiedReferences(OutputTarget &t) const
+{
+	if (t.id.trimmed().isEmpty() || validReferences(t))
+		return false;
+	// OBS copies the profile folder when a profile is renamed or duplicated. Only
+	// references with an unguessable generation, for this row and field, qualify.
+	static const QRegularExpression scope(QStringLiteral("\\Aprofiles/([0-9a-f]{64})/\\z"));
+	const QString idHex = QString::fromLatin1(t.id.toUtf8().toHex());
+	const QString own = credentialId({});
+	struct Item {
+		QString &ref;
+		QString &secret;
+		QString prefix;
+		QString suffix;
+	};
+	Item items[] = {
+		{t.authCredentialRef, t.streamKey, SecretStore::streamKeyCredentialRef({}), {}},
+		{t.youtubeVerticalKeyRef, t.youtubeVerticalKey, SecretStore::streamKeyCredentialRef({}), "-youtube-vertical"},
+		{t.oauthClientSecretRef, t.oauthClientSecret, SecretStore::oauthClientSecretCredentialRef({}), {}},
+		{t.oauthRefreshTokenRef, t.oauthRefreshToken, SecretStore::oauthRefreshTokenCredentialRef({}), {}},
+	};
+	// An upgraded row can mix older shared references, which stay valid, with newer ones.
+	const auto keep = [&t](const Item &item) {
+		return item.ref.isEmpty() || item.ref == item.prefix + t.id + item.suffix;
+	};
+	QString source;
+	for (const auto &item : items) {
+		if (keep(item))
+			continue;
+		const QString tail = idHex + item.suffix + "/";
+		static const QRegularExpression generation(QStringLiteral("\\A[0-9a-f]{32}\\z"));
+		const qsizetype scopeSize = own.size();
+		if (!item.ref.startsWith(item.prefix) || item.ref.size() != item.prefix.size() + scopeSize + tail.size() + 32)
+			return false;
+		const QString profile = item.ref.mid(item.prefix.size(), scopeSize);
+		if (!scope.match(profile).hasMatch() || item.ref.mid(item.prefix.size() + scopeSize, tail.size()) != tail ||
+		    !generation.match(item.ref.right(32)).hasMatch() || (!source.isEmpty() && source != profile))
+			return false;
+		source = profile;
+	}
+
+	bool missing = false;
+	for (auto &item : items) {
+		if (keep(item))
+			continue;
+		QString secret;
+		if (item.secret.isEmpty()) {
+			if (SecretStore().readSecretResult(item.ref, &secret) == SecretReadResult::Found && !secret.isEmpty())
+				item.secret = secret;
+			else
+				missing = true;
+		}
+		item.ref.clear();
+	}
+	return missing;
+}
+
+void SettingsStore::prepareReferences(OutputTarget &t) const
+{
+	const auto scoped = credentialId(t.id);
+	const auto stage = [](QString &ref, QString &secret, const QString &base) {
+		if (secret.isEmpty())
+			return;
+		QString existing;
+		if ((ref == base || ref.startsWith(base + "/")) &&
+		    SecretStore().readSecretResult(ref, &existing) == SecretReadResult::Found && existing == secret) {
+			secret.clear();
+			return;
+		}
+		ref = base + "/" + QUuid::createUuid().toString(QUuid::Id128);
+	};
+	stage(t.authCredentialRef, t.streamKey, SecretStore::streamKeyCredentialRef(scoped));
+	stage(t.youtubeVerticalKeyRef, t.youtubeVerticalKey, SecretStore::streamKeyCredentialRef(scoped + "-youtube-vertical"));
+	stage(t.oauthClientSecretRef, t.oauthClientSecret, SecretStore::oauthClientSecretCredentialRef(scoped));
+	stage(t.oauthRefreshTokenRef, t.oauthRefreshToken, SecretStore::oauthRefreshTokenCredentialRef(scoped));
+}
+
 PluginSettings SettingsStore::load()
 {
 	PluginSettings settings;
@@ -177,6 +436,8 @@ PluginSettings SettingsStore::load()
 	lastLoadWarning_.clear();
 
 	const QString path = settingsPath();
+	revisionPath_ = path;
+	settingsRevision_.clear();
 	const auto quarantineInvalidSettings = [this, &path](const QString &detail) {
 		const QString stamp = QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd-HHmmss-zzz"));
 		QString backupPath = QStringLiteral("%1.corrupt-%2.json").arg(path, stamp);
@@ -184,8 +445,15 @@ PluginSettings SettingsStore::load()
 			backupPath = QStringLiteral("%1.corrupt-%2-%3.json").arg(path, stamp).arg(suffix);
 
 		PluginSettings empty;
-		if (QFile::rename(path, backupPath)) {
-			lastLoadWarning_ = QStringLiteral("Invalid DSK settings (%1) were preserved at %2. DSK started with empty settings.")
+		QLockFile lock(path + ".lock");
+		QFile original(path);
+		const bool sameRevision = lock.tryLock() && original.open(QIODevice::ReadOnly) &&
+			QCryptographicHash::hash(original.read(MaxSettingsBytes + 1), QCryptographicHash::Sha256) ==
+				settingsRevision_ && original.error() == QFileDevice::NoError;
+		original.close();
+		if (sameRevision && !QFileInfo(path).isSymLink() && protectRecoveryFile(path) && QFile::rename(path, backupPath)) {
+			settingsRevision_.clear();
+			lastLoadWarning_ = QStringLiteral("Invalid DSK settings (%1) were preserved at %2. Keep this recovery file private. DSK started with empty settings.")
 						   .arg(detail, backupPath);
 			logWarning(lastLoadWarning_);
 		} else {
@@ -209,7 +477,14 @@ PluginSettings SettingsStore::load()
 	}
 
 	QJsonParseError parseError{};
-	const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+	const auto bytes = file.read(MaxSettingsBytes + 1);
+	if (bytes.size() > MaxSettingsBytes || file.error() != QFileDevice::NoError) {
+		saveBlocked_ = true;
+		lastLoadWarning_ = "Settings exceed the size limit or could not be read. Saving is disabled.";
+		return settings;
+	}
+	settingsRevision_ = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
+	const QJsonDocument document = QJsonDocument::fromJson(bytes, &parseError);
 	file.close();
 	if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
 		const QString detail = parseError.error == QJsonParseError::NoError
@@ -259,6 +534,12 @@ PluginSettings SettingsStore::load()
 	const QJsonArray sceneLinkValues = root.value(QStringLiteral("sceneLinks")).toArray();
 	const QJsonArray horizontalSceneValues = root.value("horizontalScenes").toArray();
 	const QJsonArray horizontalLinkValues = root.value("horizontalSceneLinks").toArray();
+	if (targetValues.size() > MaxTargets || verticalSceneValues.size() > 4096 || horizontalSceneValues.size() > 4096 ||
+	    sceneLinkValues.size() > 4096 || horizontalLinkValues.size() > 4096) {
+		saveBlocked_ = true;
+		lastLoadWarning_ = "Settings contain too many outputs, scenes or links. Saving is disabled.";
+		return settings;
+	}
 	if (arrayHasNonObject(targetValues) || arrayHasNonObject(verticalSceneValues) || arrayHasNonObject(sceneLinkValues) ||
 	    arrayHasNonObject(horizontalSceneValues) || arrayHasNonObject(horizontalLinkValues))
 		return quarantineInvalidSettings(QStringLiteral("settings arrays contain non-object values"));
@@ -319,14 +600,86 @@ PluginSettings SettingsStore::load()
 				 {"sceneName", "sceneUuid", "verticalSceneId", "templateId"}))
 			return quarantineInvalidSettings(QStringLiteral("scene link fields have invalid types"));
 	}
+	// Reserve IDs before filtering foreign rows or hydrating any credentials.
+	QSet<QString> ids, duplicates;
+	bool invalidId = false;
+	const auto invalid = [](const QString &id) {
+		return id.trimmed().isEmpty() || id.size() > 256 || id.contains(QChar::Null);
+	};
+	for (const auto &value : targetValues) {
+		const auto id = value.toObject().value("id").toString();
+		if (!value.toObject().contains("id"))
+			continue; // Legacy records are imported disabled with a fresh ID.
+		if (invalid(id)) {
+			invalidId = true;
+			continue;
+		}
+		if (ids.contains(id))
+			duplicates.insert(id);
+		ids.insert(id);
+	}
+	const auto warn = [this](const QString &message) {
+		if (!lastLoadWarning_.contains(message)) {
+			if (!lastLoadWarning_.isEmpty())
+				lastLoadWarning_ += QLatin1Char('\n');
+			lastLoadWarning_ += message;
+		}
+	};
+	if (invalidId) {
+		saveBlocked_ = true;
+		warn(QStringLiteral("Missing or invalid destination IDs. Matching rows are blocked. Restore a valid profile before saving."));
+	}
+	if (!duplicates.isEmpty()) {
+		saveBlocked_ = true;
+		warn(QStringLiteral("Duplicate destination IDs. Matching rows are blocked. Restore a valid profile before saving."));
+	}
 	const QJsonArray targets = targetValues;
 	settings.targets.reserve(targets.size());
 	for (const QJsonValue &value : targets) {
+		const auto id = value.toObject().value("id").toString();
+		if ((value.toObject().contains("id") && invalid(id)) || duplicates.contains(id))
+			continue;
 		if (!value.isObject())
 			continue;
 
+		if (englishOnly(value.toObject())) {
+			warn(QStringLiteral("English destinations are preserved and hidden. Use the English edition to manage them."));
+			continue;
+		}
 		settings.targets.resize(settings.targets.size() + 1);
-		outputTargetFromJsonInto(value.toObject(), settings.targets.last());
+		auto &row = settings.targets.last();
+		outputTargetFromJsonInto(value.toObject(), row);
+		if (row.serverUrl.isEmpty())
+			row.recoveryServerUrl = recoveryEndpoint(value.toObject().value("recoveryServerUrl").toString());
+		if (row.youtubeVerticalServer.isEmpty())
+			row.recoveryVerticalServer = recoveryEndpoint(value.toObject().value("recoveryVerticalServer").toString());
+		if (!value.toObject().contains("id")) {
+			row.recoveryServerUrl = recoveryEndpoint(row.serverUrl);
+			row.recoveryVerticalServer = recoveryEndpoint(row.youtubeVerticalServer);
+			row.enabled = row.autoStartWithObs = row.startWithAll = false;
+			row.serverUrl.clear();
+			row.youtubeVerticalServer.clear();
+			warn(QStringLiteral("Legacy destination without ID disabled. Review the server and login before enabling."));
+		}
+		if (adoptCopiedReferences(row)) {
+			row.enabled = row.autoStartWithObs = row.startWithAll = false;
+			row.lastError = "Log in or enter the stream key again.";
+			warn(QStringLiteral("Some logins or stream keys were not found for this OBS profile. Log in or enter them again before enabling those destinations."));
+		}
+		const bool refsOk = validReferences(row);
+		if (!validModes(value.toObject()) || !refsOk || sensitiveUrl(row.serverUrl) || sensitiveUrl(row.youtubeVerticalServer)) {
+			row.enabled = row.autoStartWithObs = row.startWithAll = false;
+			row.serverUrl.clear();
+			row.youtubeVerticalServer.clear();
+			row.lastError = "Review the video source, server and login before enabling.";
+			if (!refsOk) {
+				row.authCredentialRef.clear();
+				row.youtubeVerticalKeyRef.clear();
+				row.oauthRefreshTokenRef.clear();
+				row.oauthClientSecretRef.clear();
+			}
+			warn(QStringLiteral("Unsafe output settings disabled. Review the video source, server and login before enabling."));
+		}
 	}
 
 	const QJsonValue layout = root.value("verticalLayout");
@@ -369,7 +722,7 @@ bool SettingsStore::saveBlocked() const
 	return saveBlocked_;
 }
 
-bool SettingsStore::save(const PluginSettings &settings, QString *errorMessage) const
+bool SettingsStore::save(const PluginSettings &settings, QString *errorMessage, QVector<OutputTarget> *savedTargets) const
 {
 	const auto &sourceTargets = settings.targets;
 	const auto &verticalLayout = settings.verticalLayout;
@@ -386,6 +739,19 @@ bool SettingsStore::save(const PluginSettings &settings, QString *errorMessage) 
 		return false;
 	}
 
+	const QString path = settingsPath();
+	if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
+		if (errorMessage)
+			*errorMessage = "Could not create the settings directory.";
+		return false;
+	}
+	QLockFile saveLock(path + ".lock");
+	if (!saveLock.tryLock()) {
+		if (errorMessage)
+			*errorMessage = "Another settings save is in progress.";
+		return false;
+	}
+	QVector<OutputTarget> stored;
 	QJsonObject root;
 	bool hasDualOutput = false;
 	for (const auto &target : sourceTargets)
@@ -395,13 +761,34 @@ bool SettingsStore::save(const PluginSettings &settings, QString *errorMessage) 
 
 	QJsonArray targets;
 	QVector<PendingSecretWrite> pendingSecrets;
+	if (sourceTargets.size() > MaxTargets || verticalScenes.size() > 4096 || settings.horizontalScenes.size() > 4096 ||
+	    sceneLinks.size() > 4096 || settings.horizontalSceneLinks.size() > 4096) {
+		if (errorMessage)
+			*errorMessage = "Too many outputs, scenes or links.";
+		return false;
+	}
+	QSet<QString> outputIds;
 	for (const auto &target : sourceTargets) {
+		if (target.id.trimmed().isEmpty() || outputIds.contains(target.id)) {
+			if (errorMessage)
+				*errorMessage = "Each destination must have a distinct, non-empty ID.";
+			return false;
+		}
+		outputIds.insert(target.id);
+	}
+	for (auto target : sourceTargets) {
+		if (!validReferences(target) || sensitiveUrl(target.serverUrl) || sensitiveUrl(target.youtubeVerticalServer)) {
+			if (errorMessage)
+				*errorMessage = "Unsafe credential reference or server URL. Review this output before saving.";
+			return false;
+		}
+		prepareReferences(target);
+		if (savedTargets)
+			stored.push_back(target);
 		QString credentialRef = target.authCredentialRef;
 		QString streamKey = target.streamKey;
 		QString verticalKeyRef = target.youtubeVerticalKeyRef;
 		if (!target.youtubeVerticalKey.isEmpty()) {
-			if (verticalKeyRef.isEmpty())
-				verticalKeyRef = SecretStore::streamKeyCredentialRef(target.id + QStringLiteral("-youtube-vertical"));
 			pendingSecrets.push_back({verticalKeyRef, target.youtubeVerticalKey});
 		}
 		QString oauthClientSecretRef = target.oauthClientSecretRef;
@@ -409,23 +796,14 @@ bool SettingsStore::save(const PluginSettings &settings, QString *errorMessage) 
 		QString oauthRefreshTokenRef = target.oauthRefreshTokenRef;
 		QString oauthRefreshToken = target.oauthRefreshToken;
 		if (!streamKey.isEmpty()) {
-			if (credentialRef.isEmpty())
-				credentialRef = SecretStore::streamKeyCredentialRef(target.id);
-
 			pendingSecrets.push_back({credentialRef, streamKey});
 			streamKey.clear();
 		}
 		if (!oauthClientSecret.isEmpty()) {
-			if (oauthClientSecretRef.isEmpty())
-				oauthClientSecretRef = SecretStore::oauthClientSecretCredentialRef(target.id);
-
 			pendingSecrets.push_back({oauthClientSecretRef, oauthClientSecret});
 			oauthClientSecret.clear();
 		}
 		if (!oauthRefreshToken.isEmpty()) {
-			if (oauthRefreshTokenRef.isEmpty())
-				oauthRefreshTokenRef = SecretStore::oauthRefreshTokenCredentialRef(target.id);
-
 			pendingSecrets.push_back({oauthRefreshTokenRef, oauthRefreshToken});
 			oauthRefreshToken.clear();
 		}
@@ -449,6 +827,12 @@ bool SettingsStore::save(const PluginSettings &settings, QString *errorMessage) 
 		object.insert("oauthClientSecret", oauthClientSecret);
 		object.insert("oauthRefreshToken", oauthRefreshToken);
 		object.insert("serverUrl", target.serverUrl);
+		if (target.serverParams)
+			object.insert("serverParams", true);
+		if (target.serverUrl.isEmpty() && !recoveryEndpoint(target.recoveryServerUrl).isEmpty())
+			object.insert("recoveryServerUrl", target.recoveryServerUrl);
+		if (target.youtubeVerticalServer.isEmpty() && !recoveryEndpoint(target.recoveryVerticalServer).isEmpty())
+			object.insert("recoveryVerticalServer", target.recoveryVerticalServer);
 		object.insert("streamKey", streamKey);
 		if (target.youtubeDualOutput)
 			object.insert("youtubeDualOutput", true);
@@ -515,15 +899,73 @@ bool SettingsStore::save(const PluginSettings &settings, QString *errorMessage) 
 		horizontalLinks.append(sceneLayoutLinkToJson(link));
 	root.insert("horizontalSceneLinks", horizontalLinks);
 
-	const QString path = settingsPath();
-	QDir().mkpath(QFileInfo(path).absolutePath());
-	if (QFileInfo::exists(path)) {
-		const QString backupPath = path + QStringLiteral(".bak");
+	QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
+	if (payload.size() > MaxSettingsBytes) {
+		if (errorMessage)
+			*errorMessage = "Settings exceed the size limit.";
+		return false;
+	}
+
+	const bool hasCurrentFile = QFileInfo::exists(path);
+	const auto outdated = [errorMessage]() {
+		if (errorMessage)
+			*errorMessage = QStringLiteral("DSK settings changed on disk. Reload them before saving.");
+		return false;
+	};
+	if (!hasCurrentFile && revisionPath_ == path && !settingsRevision_.isEmpty())
+		return outdated();
+	const QString backupPath = path + QStringLiteral(".bak");
+	QSaveFile backup(backupPath);
+	if (hasCurrentFile) {
 		QFile source(path);
-		QSaveFile backup(backupPath);
 		if (source.open(QIODevice::ReadOnly) && backup.open(QIODevice::WriteOnly)) {
-			const QByteArray previousPayload = source.readAll();
-			if (backup.write(previousPayload) != previousPayload.size() || !backup.commit()) {
+			const auto previous = source.read(MaxSettingsBytes + 1);
+			if (previous.size() > MaxSettingsBytes || source.error() != QFileDevice::NoError) {
+				if (errorMessage)
+					*errorMessage = "Cannot safely back up the previous settings.";
+				return false;
+			}
+			if (revisionPath_ == path &&
+			    settingsRevision_ != QCryptographicHash::hash(previous, QCryptographicHash::Sha256))
+				return outdated();
+			// Merge under the same lock and revision check, even for a fresh store.
+			const auto original = QJsonDocument::fromJson(previous).object();
+			const auto rows = original.value("targets").toArray();
+			bool merged = false;
+			for (int i = 0; i < rows.size(); ++i) {
+				const auto row = rows.at(i).toObject();
+				if (!englishOnly(row))
+					continue;
+				const auto isolated = QJsonDocument(QJsonObject{{"targets", QJsonArray{row}}}).toJson(QJsonDocument::Compact);
+				if (safeBackup(isolated) != isolated) {
+					if (errorMessage)
+						*errorMessage = "Review sensitive English settings in the English edition before saving.";
+					return false;
+				}
+				const auto id = row.value("id").toString();
+				bool conflict = id.trimmed().isEmpty() || targets.size() >= MaxTargets;
+				for (const auto &other : targets)
+					conflict |= other.toObject().value("id").toString() == id;
+				if (conflict) {
+					if (errorMessage)
+						*errorMessage = "Cannot preserve English destinations. Check IDs and output count in the English edition.";
+					return false;
+				}
+				targets.insert(qMin(i, int(targets.size())), row);
+				merged = true;
+			}
+			if (merged) {
+				root.insert("targets", targets);
+				root.insert("schemaVersion", qMax(root.value("schemaVersion").toInt(), original.value("schemaVersion").toInt()));
+				payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
+				if (payload.size() > MaxSettingsBytes) {
+					if (errorMessage)
+						*errorMessage = "Settings including English destinations exceed the size limit.";
+					return false;
+				}
+			}
+			const QByteArray previousPayload = safeBackup(previous);
+			if (backup.write(previousPayload) != previousPayload.size()) {
 				backup.cancelWriting();
 				if (errorMessage)
 					*errorMessage = QStringLiteral("Could not preserve the previous DSK settings at %1: %2")
@@ -546,8 +988,6 @@ bool SettingsStore::save(const PluginSettings &settings, QString *errorMessage) 
 			*errorMessage = file.errorString();
 		return false;
 	}
-
-	const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
 	if (file.write(payload) != payload.size()) {
 		if (errorMessage)
 			*errorMessage = file.errorString();
@@ -567,6 +1007,17 @@ bool SettingsStore::save(const PluginSettings &settings, QString *errorMessage) 
 			*errorMessage = file.errorString();
 		return false;
 	}
+	revisionPath_ = path;
+	settingsRevision_ = QCryptographicHash::hash(payload, QCryptographicHash::Sha256);
+	// Rotate the backup only after the new settings and secrets are committed.
+	if (!hasCurrentFile || backup.commit()) {
+		cleanUnusedCredentialGenerations(path, credentialId({}), root);
+	} else {
+		logWarning(QStringLiteral("DSK settings were saved, but the safety backup could not be updated: %1")
+				   .arg(backup.errorString()));
+	}
+	if (savedTargets)
+		*savedTargets = std::move(stored);
 	return true;
 }
 

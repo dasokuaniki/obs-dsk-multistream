@@ -2,17 +2,47 @@
 
 DSK keeps account login separate from output start/stop. Editing a target does not replace its saved connection until the edit is saved successfully.
 
+## タイトル・ジャンルの変更（開発版）
+
+1. OBSのDSK Streamingドックから「タイトル・ジャンルの変更」を開きます。
+2. タイトルを変更する場合は100文字以内で入力します。接続は配信先の設定で保存したものを自動で使います。この画面でのログインは不要です。同じサービスに複数のアカウントがあるときは、使うものを選びます。
+3. Twitch、Kick、YouTubeから変更先を選択します。複数選択もできます。YouTubeは配信中・予約中の一覧から対象の枠を指定します。日時はPCの現地時刻です。
+4. 「ジャンル」でTwitchのゲーム名やカテゴリー名を検索し、候補から選びます。接続済みのKickに同名の候補が1件あれば自動で選びます。Twitchでゲームと確認できた場合は、YouTubeで「ゲーム」を選びます。複数の候補があるときは自分で選んでください。Kickの個別検索とYouTubeの一覧からの選択もできます。手動で選んだ内容は「選択をクリア」するまで優先します。
+5. ジャンルだけを変えるときはタイトルを空欄にし、チェックしたすべての変更先でジャンルを選んでください。タイトルだけを変える場合はジャンルを「変更しない」にします。
+6. 「変更内容を確認」でタイトル、ジャンル、アカウント名・ID、配信枠を確認し、「変更を反映」を押します。
+
+TwitchとKickは、配信先の設定で接続したアカウントをタイトルとジャンルの変更にも使います。以前のバージョンで接続した配信先にはタイトル変更の権限がないため、配信先の設定で「再接続」を1回押し、保存してください。配信キーを手動で入力した配信先では変更できません。
+
+アカウントを確認できない場合は「接続先を更新」を押してください。確認できるまで、そのサービスへの変更は送信しません。「要再接続」と表示された場合は、配信先の設定で「再接続」を押して保存してから、もう一度更新してください。
+
+複数の接続に問題がある場合は、サービスごとに原因を表示します。一時的に接続を確認できないときは、時間をおいて「接続先を更新」を押してください。認証切れと表示された場合は、該当する配信先の設定で再接続してください。
+
+YouTubeの「プレビュー開始中」「開始中」の枠は一覧に表示されますが、選択できません。開始処理が終わったら「接続先を更新」を押し、YouTubeを選び直してください。
+
+YouTubeで「予約中または配信中の枠はありません」と表示された場合は、選択したチャンネルを確認してください。取得失敗の場合は時間をおいて再試行してください。APIの利用上限に達した場合、タイトル変更画面を開き直しても、YouTubeへの再試行は上限検出から1分間停止します。上限の解除にはさらに時間がかかる場合があります。TwitchとKickは引き続き使用できます。
+
+「タイトルを反映」を押した後も、最初の送信が始まるまでは「キャンセル」で中止できます。配信枠の一覧取得と、反映時の確認から送信完了までの処理には、それぞれ45秒の制限があります。制限時間を過ぎると残りの送信を中止し、送信済みで応答がないものは、サービス側の現在の内容を読み直して判定します。反映を確認できなければ結果不明と表示します。結果が分からない変更は自動で再送しません。認証切れで拒否された変更だけは、接続を更新して1回送り直します。
+
+複数のYouTube登録がある場合、別の登録先を選択すると、接続と配信枠の選択が切り替わります。
+
+YouTubeの動画情報の版（ETag）を取得できない場合や、取得後に別の編集が入り更新が拒否された場合は、残りの配信先への送信も中止します。接続先を更新して内容を確認してください。
+
+確認中に枠が終了したり、タイトル・公開範囲・配信状態・予約日時の変更を再確認時に検出したりすると、送信前に一括変更を中止します。接続先を更新し、対象を選び直してください。送信後はサービスごとに結果が異なる場合があります。
+
+配信先ごとに結果が出ます。一部だけ失敗した場合はその配信先だけを選び直してください。結果不明の場合は各サービスの管理画面で確認してから再操作してください。タイトルを変更しても配信は開始されません。公開範囲、カテゴリー、配信キーは変更しません。
+
 ## Twitch
 
-`Login with Twitch` uses the DSK publisher OAuth relay at `https://auth.dasoku.org` with the dedicated `multistream` application profile. The desktop plugin opens the system browser, uses a loopback callback with PKCE, requests only `channel:read:stream_key`, and retrieves the authorized channel's stream key.
+`Login with Twitch` uses the DSK publisher OAuth relay at `https://auth.dasoku.org` with the dedicated `multistream-account` application profile. The desktop plugin opens the system browser, uses a loopback callback with PKCE, requests `channel:read:stream_key` and `channel:manage:broadcast` (title and category changes), and retrieves the authorized channel's stream key.
 
 - `Connect` creates a connection for a target that has no saved account.
+- The button reads `Reconnect` when a Twitch or Kick connection lacks title permission. The previous connection stays until the new login succeeds and `Save` is pressed.
 - The same button changes to `Disconnect` after login. Save the disconnected target, reopen it, and press `Connect` to choose another account.
 - `Disconnect` clears the account/key in the editor. `Save` commits the removal; `Cancel` keeps the previous saved connection.
 - Disconnecting in DSK does not revoke the DSK application's authorization on Twitch. Review or revoke connected applications in the Twitch account's Connections settings, then use DSK Disconnect or complete removal to delete the local key.
-- The relay is needed only during login. RTMP streaming uses the stream key stored in Windows Credential Manager.
+- The relay is needed for login and when the title window renews a saved Twitch or Kick connection. RTMP streaming uses the stream key stored in Windows Credential Manager.
 
-Legacy Twitch Client ID, Client Secret, and refresh-token fields are removed when publisher-managed Twitch targets are loaded or saved. They are not needed by distributed clients.
+Legacy Twitch Client ID and Client Secret fields, and refresh tokens issued to them, are removed when publisher-managed Twitch targets are loaded or saved. They are not needed by distributed clients.
 
 ## YouTube
 
@@ -80,30 +110,51 @@ Opening Studio or closing the confirmation keeps the start check in place
 across restarts. A newly confirmed reservation replaces the previous start
 choice for that destination.
 
-If several broadcasts are usable, DSK asks you to choose even when you
+If several broadcasts are listed, DSK asks you to choose even when you
 prepared one of them in Multistream or [DSK Comment Viewer](comment-viewer-integration.md).
 A single matching Multistream reservation can proceed directly. A single
 private Viewer event on the saved stream can also proceed if an older
 reservation is unavailable. A different key, an unconfirmed audience or
 an outstanding review requires your confirmation. Canceling the picker
-leaves the earlier reservation intact.
+leaves the earlier reservation intact. Disabled rows explain why sending is blocked.
+If another event uses the same key with Auto-start enabled, turn off Auto-start
+on that other event or assign separate keys, then retry. Paired outputs check
+both inputs before sending and again when either output connects or reconnects.
+If the approved binding changes, a conflict appears or verification fails after
+retries, DSK stops both outputs. Confirm the secondary input in Studio.
 
 If no upcoming or active event
 exists and there is no pending selection, DSK can reuse a completed broadcast
 only when it was private and used the same saved stream. To create an event with
 different settings, use **Prepare a reservation**.
 
-### 作成済みのYouTube配信枠を使う（0.5.6以降）
+### 作成済みのYouTube配信枠を使う（開発版）
 
 アーカイブ切替など、MultistreamがYouTube APIで開始する場合は、作成済みの枠を使うために「予約枠を準備」を押し直す必要はありません。配信先の編集画面にはキー名が表示され、配信枠は開始時に確認します。
 
-- 使用できる枠が複数あれば「YouTube配信枠を選択」でタイトル、開始予定日時、公開範囲を確認して選びます。
-- 準備した条件に一致する枠が1件ならそのまま進みます。以前の枠が使えなくても、コメントビューアーの枠が1件だけで、非公開かつ保存済みのキーと一致すればそのまま進みます。
-- キーの切り替えや未確認の公開範囲などは1件でも確認します。選択をキャンセルしても元の予約は残ります。横＋縦の配信は引き続きStudioで両方の映像を確認してください。
+- 開始できない枠を含めて複数の枠があれば「YouTube配信枠を選択」でタイトル、開始予定日時、公開範囲を確認して選びます。
+- 選べない枠には理由が表示されます。同じキーを使う別の枠で自動スタートがオンの場合は、その枠の自動スタートをオフにするかキーを分け、もう一度開始してください。
+- 横＋縦では送信前に登録済みの横キーとの一致と、縦キーを使う別の枠との競合を確認します。縦キーの割り当てはStudioで確認してください。横・縦どちらの接続時にも再確認し、再接続後も競合や設定変更を検出した場合、または再試行後も確認できない場合は両方の送信を停止します。
+- 縦のみでは、登録した縦キーを直接割り当てた枠と、ペアの横キーを割り当てた枠を選べます。後者はStudioで縦キーの割り当ても確認してください。
+- コメントビューアーが渡した枠が候補の中で唯一の1件で、登録済みの配信キーと一致し、非公開で安全確認も通れば、選択画面を開かずに送信を開始します。
+- それ以外の枠は1件でも確認画面が開き、タイトルや公開範囲などを確認できます。選択をキャンセルしても元の予約は残ります。横＋縦の配信は引き続きStudioで両方の映像を確認してください。
+
+「予約枠を準備」では、JPEGまたはPNG（2 MiB以下）のサムネイルを任意で選べます。新規枠を作成した後に画像を設定します。画像の反映を確認できない場合は、結果画面から画像だけ再試行できます。一致する既存枠が表示された場合は、「サムネイルを差し替える」を選んで保存したときだけ変更されます。配信開始時の枠選択画面では、YouTubeから取得できた画像を確認できます。
 
 <a id="obs-main-ja"></a>
 
-### 横配信のエンコーダーを共有する（0.5.6以降）
+### YouTubeをOBS標準の配信先にする
+
+1. OBSの「設定 → 配信」で「カスタム」を選び、YouTubeのRTMPSサーバーと横キーを設定します。OBS側の配信遅延はオフにします。
+2. Multistreamで同じ横キーを持つYouTubeログイン登録を1件有効にし、通常配信、横の映像元「OBSメイン」、共有エンコーダーを設定します。
+3. MultistreamのOBS標準行または「一括開始」を押し、確認画面が出た場合は、枠のタイトル・公開範囲・自動スタートを確認します。開始前の確認が通ると、OBS標準から横を送信します。「一括開始」で選んだ他サービスはOBSの開始後に続きます。
+4. 横＋縦では、事前にStudioで縦キーを割り当てます。OBS標準の横送信開始後にMultistreamが縦を別出力で開始します。
+
+この条件に合わない場合は、枠を確認せずにOBS標準と他の配信先をそのまま開始します。OBS標準と同じキーの登録は、二重送信を防ぐため開始しません。
+
+この連携の対象は手動キーを設定したカスタムRTMPSと通常配信です。OBS側でYouTubeアカウントにログインする方式や、Multistreamによるアーカイブ自動分割には、従来の開始方法を使ってください。
+
+### 横配信のエンコーダーを共有する（開発版）
 
 **個別に開始する場合は、必ずOBS標準の配信を先に開始してください。** OBSが「配信中」になってから、YouTube横、Kick、カスタム配信などを好きな順で開始できます。
 
@@ -149,6 +200,19 @@ only** or **Horizontal only** sends only the corresponding saved stream and stil
 uses Studio to start the broadcast. Archive splitting is unavailable when sending
 to these paired inputs.
 
+For single-output archive splitting, DSK checks the current event before creating
+the next part. It checks both events again before closing the current part. If
+creation is uncertain or the events disagree, automatic splitting pauses.
+Check both events in Studio before creating another one. DSK leaves any
+unconfirmed event in place for review. If OBS closes during the switch, select the
+verified next part when restarting the destination. DSK checks that the previous
+part is complete and that the next part still has the same stream and visibility
+before resuming the switch. The next part inherits the previous part’s visibility
+and uses the same stream. DSK keeps YouTube Auto-start off on the next part so it
+can switch only after verifying completion of the previous part. If OBS closed
+before the next part was bound, assign
+the same stream in Studio and select that part on restart.
+
 Before DSK starts YouTube OAuth, the editor displays the DSK privacy policy,
 YouTube Terms of Service, Google Privacy Policy, and Google permissions page.
 Google's own OAuth consent screen requests the actual account authorization. Disconnecting YouTube
@@ -161,7 +225,7 @@ does not replace removal of the local credential.
 
 ## Kick
 
-`Login with Kick` uses the DSK publisher OAuth relay and a dedicated `multistream` application profile. The desktop plugin opens the system browser, uses a loopback callback with PKCE, and requests `user:read`, `channel:read`, and `streamkey:read`.
+`Login with Kick` uses the DSK publisher OAuth relay and a dedicated `multistream-account` application profile. The desktop plugin opens the system browser, uses a loopback callback with PKCE, and requests `user:read`, `channel:read`, `streamkey:read`, and `channel:write` (title and category changes).
 
 The Kick developer application must enable all three matching permissions:
 user information, channel information, and stream-key access. Kick can accept
@@ -173,7 +237,7 @@ grant.
 
 Comment Viewer and Multistream use different Twitch and Kick provider applications. Multistream must never fall back to the Comment Viewer client registration, and a connection created before this separation may require one reconnect.
 
-After authorization, DSK reads the authenticated channel from Kick's official `GET /public/v1/channels` endpoint and stores the returned RTMP(S) URL and stream key locally. The OAuth access and refresh tokens are not retained by the OBS target. The Comment Viewer keeps its separate Kick profile and does not receive the stream-key permission.
+After authorization, DSK reads the authenticated channel from Kick's official `GET /public/v1/channels` endpoint and stores the returned RTMP(S) URL and stream key locally. The refresh token is stored in Windows Credential Manager for title and category changes. The access token is kept in memory only. The Comment Viewer keeps its separate Kick profile and does not receive the stream-key permission.
 
 Existing manual Kick targets remain supported. Reconnecting replaces the saved URL and key only after the new login completes successfully and the target is saved.
 

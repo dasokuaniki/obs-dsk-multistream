@@ -3,6 +3,8 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QJsonObject>
+#include <QFile>
+#include <QTemporaryDir>
 
 #include <iostream>
 
@@ -92,6 +94,28 @@ void simulateConsecutiveArchiveRotation()
 			       YouTubeArchiveRotationIntervalMs,
 		       "every new virtual archive is armed for another full 11 hours 30 minutes");
 	}
+}
+
+void verifyPersistedSplit()
+{
+	using namespace dsk;
+	QTemporaryDir directory;
+	verify(directory.isValid(), "a split directory can be created");
+	const auto path = claimYouTubeArchiveSplit(directory.path(), "current");
+	verify(!path.isEmpty(), "a split claim is acquired");
+	verify(claimYouTubeArchiveSplit(directory.path(), "current").isEmpty(), "a duplicate claim is refused");
+	verify(findYouTubeArchiveSplit(directory.path(), "next").path.isEmpty(), "an empty claim cannot drive recovery");
+	verify(!saveYouTubeArchiveSplit(path, "unrelated", "next", "stream", "private"),
+	       "a journal cannot overwrite an unrelated claim");
+	verify(saveYouTubeArchiveSplit(path, "current", "next", "stream", "private"), "the insert response is journaled before binding");
+	const auto split = findYouTubeArchiveSplit(directory.path(), "next");
+	verify(split.path == path && split.currentId == "current" && split.privacy == "private",
+	       "the verified successor can be recovered after restart");
+	verify(youtubeArchiveSplitMatchesStream(split, "stream") && !youtubeArchiveSplitMatchesStream(split, "other"),
+	       "recovery requires the same stream binding");
+	verify(findYouTubeArchiveSplit(directory.path(), "other").path.isEmpty(), "other broadcasts are unaffected");
+	verify(QFile::remove(path) && findYouTubeArchiveSplit(directory.path(), "next").path.isEmpty(),
+	       "clearing a confirmed split removes its recovery record");
 }
 
 void simulateRestartRecovery()
@@ -199,6 +223,7 @@ int main(int argc, char **argv)
 	       "production interval is 11 hours 30 minutes");
 	simulateConsecutiveArchiveRotation();
 	simulateRestartRecovery();
+	verifyPersistedSplit();
 	simulateFailureSafety();
 	verifyUserRequestedTemplateSettings();
 

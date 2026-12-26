@@ -168,14 +168,17 @@ bool migratePublisherManagedOAuthCredentials(OutputTarget &target)
 	if (target.authMode != TargetAuthMode::TwitchOAuth && target.authMode != TargetAuthMode::KickOAuth)
 		return false;
 
+	// Client values are left from versions that used the broadcaster's own app.
+	// Their refresh token cannot be renewed by the DSK relay.
 	const bool changed = !target.oauthClientId.isEmpty() || !target.oauthClientSecret.isEmpty() ||
-			     !target.oauthClientSecretRef.isEmpty() || !target.oauthRefreshToken.isEmpty() ||
-			     !target.oauthRefreshTokenRef.isEmpty();
-	target.oauthClientId.clear();
-	target.oauthClientSecret.clear();
-	target.oauthClientSecretRef.clear();
-	target.oauthRefreshToken.clear();
-	target.oauthRefreshTokenRef.clear();
+			     !target.oauthClientSecretRef.isEmpty();
+	if (changed) {
+		target.oauthClientId.clear();
+		target.oauthClientSecret.clear();
+		target.oauthClientSecretRef.clear();
+		target.oauthRefreshToken.clear();
+		target.oauthRefreshTokenRef.clear();
+	}
 	return changed;
 }
 
@@ -202,7 +205,7 @@ bool validYouTubeDualServer(const QString &server)
 		return true;
 #endif
 	return url.isValid() && url.scheme().compare(QStringLiteral("rtmps"), Qt::CaseInsensitive) == 0 &&
-	       host.endsWith(QStringLiteral(".youtube.com")) && url.userInfo().isEmpty() &&
+	       (host == "a.rtmps.youtube.com" || host == "b.rtmps.youtube.com") && url.userInfo().isEmpty() &&
 	       url.path() == QStringLiteral("/live2") && url.port(443) == 443 &&
 	       !url.hasQuery() && !url.hasFragment();
 }
@@ -229,7 +232,23 @@ bool usesSavedYouTubeHorizontalOutput(const OutputTarget &target)
 		 target.youtubeBroadcastMode == YouTubeBroadcastMode::Normal));
 }
 
-bool validateOutputTargetConfig(const OutputTarget &target, QString *errorMessage, bool requireEnabled)
+QString joinServerParams(const QString &streamKey, const QString &params)
+{
+	const QString key = streamKey.trimmed();
+	return key.isEmpty() || params.isEmpty() ? key : key + QLatin1Char('\n') + params;
+}
+
+QString streamKeyOnly(const QString &saved)
+{
+	return saved.section(QLatin1Char('\n'), 0, 0);
+}
+
+QString serverParamsOnly(const QString &saved)
+{
+	return saved.section(QLatin1Char('\n'), 1);
+}
+
+bool validateOutputTargetConfig(const OutputTarget &target, QString *errorMessage, bool requireEnabled, bool savingDisconnect)
 {
 	if (requireEnabled && !target.enabled) {
 		if (errorMessage)
@@ -250,6 +269,13 @@ bool validateOutputTargetConfig(const OutputTarget &target, QString *errorMessag
 		return false;
 	}
 
+	// Only the editor can persist a deliberately disconnected row. Runtime starts
+	// (including individual starts with requireEnabled=false) never get this exception.
+	const bool disconnected = savingDisconnect && !requireEnabled && !target.enabled && !target.startWithAll &&
+				  !target.autoStartWithObs && target.authMode != TargetAuthMode::ManualRtmp &&
+				  target.authAccountName.isEmpty() && target.streamKey.isEmpty() && target.authCredentialRef.isEmpty() &&
+				  target.youtubeVerticalKey.isEmpty() && target.youtubeVerticalKeyRef.isEmpty() &&
+				  target.oauthRefreshToken.isEmpty() && target.oauthRefreshTokenRef.isEmpty();
 	const bool savedVertical = usesSavedYouTubeVerticalOutput(target);
 	const bool savedHorizontal = usesSavedYouTubeHorizontalOutput(target);
 	if (savedVertical || savedHorizontal) {
@@ -274,25 +300,27 @@ bool validateOutputTargetConfig(const OutputTarget &target, QString *errorMessag
 				*errorMessage = QStringLiteral("Horizontal + vertical requires Login with YouTube and normal broadcast mode.");
 			return false;
 		}
-		if (target.oauthRefreshToken.isEmpty() && target.oauthRefreshTokenRef.isEmpty()) {
-			if (errorMessage)
-				*errorMessage = QStringLiteral("Connect YouTube before selecting horizontal + vertical.");
-			return false;
-		}
-		const QString horizontal = target.streamKey.trimmed();
-		const QString vertical = target.youtubeVerticalKey.trimmed();
-		const bool sameKey = !horizontal.isEmpty() && horizontal == vertical;
-		const bool sameRef = !target.authCredentialRef.isEmpty() && target.authCredentialRef == target.youtubeVerticalKeyRef;
-		if ((horizontal.isEmpty() && target.authCredentialRef.isEmpty()) ||
-		    (vertical.isEmpty() && target.youtubeVerticalKeyRef.isEmpty()) || sameKey || sameRef) {
-			if (errorMessage)
-				*errorMessage = QStringLiteral("Select two different YouTube stream keys for horizontal and vertical.");
-			return false;
-		}
-		if (!validYouTubeDualServer(target.serverUrl) || !validYouTubeDualServer(target.youtubeVerticalServer)) {
-			if (errorMessage)
-				*errorMessage = QStringLiteral("Horizontal + vertical requires YouTube RTMPS servers for both outputs.");
-			return false;
+		if (!disconnected) {
+			if (target.oauthRefreshToken.isEmpty() && target.oauthRefreshTokenRef.isEmpty()) {
+				if (errorMessage)
+					*errorMessage = QStringLiteral("Connect YouTube before selecting horizontal + vertical.");
+				return false;
+			}
+			const QString horizontal = target.streamKey.trimmed();
+			const QString vertical = target.youtubeVerticalKey.trimmed();
+			const bool sameKey = !horizontal.isEmpty() && horizontal == vertical;
+			const bool sameRef = !target.authCredentialRef.isEmpty() && target.authCredentialRef == target.youtubeVerticalKeyRef;
+			if ((horizontal.isEmpty() && target.authCredentialRef.isEmpty()) ||
+			    (vertical.isEmpty() && target.youtubeVerticalKeyRef.isEmpty()) || sameKey || sameRef) {
+				if (errorMessage)
+					*errorMessage = QStringLiteral("Select two different YouTube stream keys for horizontal and vertical.");
+				return false;
+			}
+			if (!validYouTubeDualServer(target.serverUrl) || !validYouTubeDualServer(target.youtubeVerticalServer)) {
+				if (errorMessage)
+					*errorMessage = QStringLiteral("Horizontal + vertical requires YouTube RTMPS servers for both outputs.");
+				return false;
+			}
 		}
 	}
 
@@ -303,7 +331,7 @@ bool validateOutputTargetConfig(const OutputTarget &target, QString *errorMessag
 		return false;
 	}
 
-	const QUrl url(serverUrl);
+	const QUrl url(serverUrl, QUrl::StrictMode);
 	const QString scheme = url.scheme().toLower();
 	if (!url.isValid() || (scheme != "rtmp" && scheme != "rtmps")) {
 		if (errorMessage)
@@ -313,6 +341,23 @@ bool validateOutputTargetConfig(const OutputTarget &target, QString *errorMessag
 	if (url.host().trimmed().isEmpty()) {
 		if (errorMessage)
 			*errorMessage = "Server URL must include a host name.";
+		return false;
+	}
+	const QString host = url.host().toLower();
+	const bool secure = scheme == "rtmps" && url.port(443) == 443;
+	const bool plain = scheme == "rtmp" && url.port(1935) == 1935;
+	const bool badEndpoint = !url.userInfo().isEmpty() || url.hasFragment() || url.hasQuery() ||
+		(target.authMode == TargetAuthMode::YouTubeOAuth && !validYouTubeDualServer(serverUrl) &&
+		 !(plain && (host == "a.rtmp.youtube.com" || host == "b.rtmp.youtube.com") && url.path() == "/live2")) ||
+		(target.authMode == TargetAuthMode::TwitchOAuth &&
+		 (!(secure || plain) || url.path() != "/app" ||
+		  !(host == "live.twitch.tv" || host.endsWith(".contribute.live-video.net") ||
+		    host.endsWith(".global-contribute.live-video.net")))) ||
+		(target.authMode == TargetAuthMode::KickOAuth &&
+		 (!secure || !(host.endsWith(".kick.com") || host.endsWith(".global-contribute.live-video.net"))));
+	if (badEndpoint) {
+		if (errorMessage)
+			*errorMessage = "Check the provider ingest server. Enter credentials separately from the server URL.";
 		return false;
 	}
 	if (target.platformId == QStringLiteral("tiktok") &&
@@ -325,7 +370,7 @@ bool validateOutputTargetConfig(const OutputTarget &target, QString *errorMessag
 
 	const bool resolvesStreamKeyAtStart =
 		target.platformId == QStringLiteral("youtube") && target.authMode == TargetAuthMode::YouTubeOAuth;
-	if (!resolvesStreamKeyAtStart && target.streamKey.trimmed().isEmpty() &&
+	if (!disconnected && !resolvesStreamKeyAtStart && target.streamKey.trimmed().isEmpty() &&
 	    target.authCredentialRef.trimmed().isEmpty()) {
 		if (errorMessage)
 			*errorMessage = "Stream key is empty.";

@@ -10,6 +10,7 @@
 #include "core/twitch-dual-format.hpp"
 #include "core/vertical-scene-builder.hpp"
 
+#include <QElapsedTimer>
 #include <QObject>
 #include <QHash>
 #include <QSet>
@@ -38,6 +39,8 @@ typedef struct obs_canvas obs_canvas_t;
 #endif
 
 namespace dsk {
+
+struct YouTubeBroadcastSelection;
 
 struct OutputStats {
 	bool active = false;
@@ -79,23 +82,45 @@ public:
 	bool startTarget(const QString &id);
 	void stopTarget(const QString &id);
 	void applyYouTubeBroadcastSelection(const QString &targetId, quint64 sessionSerial, quint64 selectionGeneration,
-					    const QString &broadcastId);
+					    const QString &broadcastId, const QJsonObject &changes);
 	void cancelYouTubeBroadcastSelection(const QString &targetId, quint64 sessionSerial,
 					     quint64 selectionGeneration);
 	void startAll();
 	void stopAll();
+	bool cancelPendingObsStart();
+	void expireUnconfirmedObsStart();
 	void suppressNextObsAutoStart(const QVector<QString> &waitForProgram = {});
 	void suppressNextObsAutoStop();
 	void clearNextObsAutoStartSuppression();
 	void clearNextObsAutoStopSuppression();
+	void handleObsStreamingStarting();
+	QString obsYouTubePreflightTarget() const;
+	// The destination whose broadcast is reviewed before OBS starts, or empty when
+	// OBS should start as usual.
+	QString obsYouTubeLinkedTarget() const;
+	// Leaves out destinations that would send to the key OBS itself is using.
+	QVector<QString> withoutObsYouTubeKey(const QVector<QString> &ids) const;
+	TargetRuntimeStatus obsYouTubeRuntimeStatus() const;
+	QVector<QString> obsYouTubePeerIds(const QVector<QString> &peers) const;
+	bool startObsYouTube(const QVector<QString> &peers);
 	void handleObsStreamingStarted();
+	void handleObsStreamingStopping();
 	void handleObsStreamingStopped();
 	void handleObsSceneChanged();
 	void refreshSceneIdentities();
 	void reloadForCurrentProfile();
+	quint64 titleContextRevision() const
+	{
+		return shuttingDown_ || unloadPrepared_ || obsContextReloadPending_ || !pendingPersistentRemovalIds_.isEmpty()
+			       ? 0 : titleContextRevision_;
+	}
 	bool prepareVerticalCanvas(QString *errorMessage = nullptr);
 	QString verticalCanvasUuid() const;
-	TwitchDualFormatState twitchDualFormatState() const;
+	// A hidden, idle OBS stream does not take over the DSK Twitch destination.
+	TwitchDualFormatState twitchDualFormatState(bool obsStarting = false) const;
+	// Saved per OBS profile. Hiding the OBS stream also leaves it out of Start All.
+	static bool obsNativeShown();
+	static void setObsNativeShown(bool shown);
 	void prepareForSceneCollectionChange();
 	void handleOutputSignal(obs_output_t *output, quint64 expectedSerial, const QString &signalName,
 				int reconnectDelaySeconds = 0);
@@ -119,6 +144,8 @@ public:
 	void releaseObsSceneReferences();
 
 signals:
+	void obsYouTubeStartBlocked(const char *localeKey, const QString &message);
+	void obsYouTubeStartApproved(const QVector<QString> &peers);
 	void targetsChanged();
 	void targetRuntimeChanged(const QString &targetId);
 	void statusMessage(const QString &message);
@@ -140,12 +167,14 @@ private:
 	void releaseSharedEncoders(const QString &key);
 	bool validateTarget(OutputTarget &target);
 	bool hydrateTargetSecrets(OutputTarget &target);
-	bool startSingleTarget(const QString &id);
+	bool startSingleTarget(const QString &id, const QVector<QString> *obsPeers = nullptr);
+	void cancelPendingTargetStart(const QString &id);
 	void stopSingleTarget(const QString &id);
 	QString youtubeVerticalOutputId(const QString &id) const;
 	QString youtubeDualParentId(const QString &childId) const;
 	TargetRuntimeStatus singleRuntimeStatus(const QString &id) const;
-	bool beginYouTubeStartPreflight(OutputTarget &target);
+	void handleObsYouTubeReconnect(const QString &id, quint64 serial, bool connected, quint64 epoch);
+	bool beginYouTubeStartPreflight(OutputTarget &target, const QVector<QString> *obsPeers);
 	bool startIndependentTarget(OutputTarget &target, Session *existingSession = nullptr);
 	bool setTargetError(OutputTarget &target, const QString &message);
 	Session *sessionForTarget(const QString &id) const;
@@ -189,11 +218,14 @@ private:
 	void setRuntimePlatform(const QString &targetId, quint64 sessionSerial, PlatformLiveState state, const QString &message = {},
 			       const QString &technicalError = {});
 	void notifyCommentViewerYouTubeStarted(const QString &targetId, quint64 sessionSerial,
-					       const QString &broadcastId);
+					       const QString &broadcastId, int attempt = 0);
 	void resolveCommentViewerYouTubeBroadcastSelection(const QString &targetId, quint64 sessionSerial);
 	void maybeStartYouTubeBroadcast(const QString &targetId, quint64 sessionSerial, int attempt = 0);
 	bool youtubeOperationMatches(const QString &targetId, quint64 sessionSerial, quint64 operationGeneration) const;
 	void completeYouTubeOperation(const QString &targetId, quint64 sessionSerial, quint64 operationGeneration);
+	bool stopForYouTubeApproval(const QString &targetId, Session &session, YouTubeApprovalCheck check);
+	void scheduleStudioStatusCheck(const QString &targetId, quint64 sessionSerial, quint64 operationGeneration,
+				       const QString &broadcastId, int remaining, bool immediate = false);
 	void scheduleYouTubePoll(const QString &targetId, quint64 sessionSerial, quint64 operationGeneration,
 				 int attempt, int delayMs);
 	bool stopYouTubeAutoStartIfTimedOut(const QString &targetId, quint64 sessionSerial,
@@ -203,6 +235,8 @@ private:
 	void refreshYouTubeAccessToken(const QString &targetId, quint64 sessionSerial, int attempt, quint64 operationGeneration);
 	void listYouTubeBroadcasts(const QString &targetId, quint64 sessionSerial, const QString &accessToken, int attempt,
 				   quint64 operationGeneration);
+	void updateSelectedYouTubeSettings(const QString &targetId, quint64 sessionSerial, quint64 operationGeneration,
+					   const QString &accessToken, YouTubeBroadcastSelection selection);
 	void listYouTubeBroadcastPage(const QString &targetId, quint64 sessionSerial, const QString &accessToken, int attempt,
 				      quint64 operationGeneration, const QString &broadcastStatus, const QString &pageToken, int pageNumber,
 				      const QJsonArray &broadcasts);
@@ -238,6 +272,8 @@ private:
 					quint64 timerGeneration);
 	void refreshYouTubeRotationAccessToken(const QString &targetId, quint64 sessionSerial,
 					      quint64 operationGeneration);
+	void verifyYouTubeRotationFrames(const QString &targetId, quint64 sessionSerial, quint64 operationGeneration,
+					 const QString &accessToken, bool beforeCompletion);
 	void createYouTubeRotationBroadcast(const QString &targetId, quint64 sessionSerial,
 					    quint64 operationGeneration, const QString &accessToken);
 	void bindYouTubeRotationBroadcast(const QString &targetId, quint64 sessionSerial,
@@ -249,15 +285,16 @@ private:
 	void pollYouTubeRotationBroadcast(const QString &targetId, quint64 sessionSerial,
 					 quint64 operationGeneration, const QString &accessToken,
 					 const QString &broadcastId, bool waitingForCurrentComplete);
+	void transitionVerifiedYouTubeArchive(const QString &targetId, quint64 sessionSerial,
+					      quint64 operationGeneration, const QString &accessToken);
 	void startNextYouTubeRotationBroadcast(const QString &targetId, quint64 sessionSerial,
 					       quint64 operationGeneration,
 					       const QString &accessToken);
 	void failYouTubeArchiveRotation(const QString &targetId, quint64 sessionSerial,
 					quint64 operationGeneration, const QString &message,
-					bool currentBroadcastMayBeComplete = false,
-					bool discardPreparedBroadcast = true);
+					bool currentBroadcastMayBeComplete = false);
 	void failYouTubeLookup(const QString &targetId, const QString &message, quint64 sessionSerial);
-	void setTargetApiWarning(const QString &targetId, const QString &message, quint64 sessionSerial = 0);
+	void setTargetApiWarning(const QString &targetId, const QString &message, quint64 sessionSerial);
 	void clearTargetApiWarning(const QString &targetId);
 	void recoverDeferredObsContext();
 
@@ -292,10 +329,16 @@ private:
 	HttpClient *http_ = nullptr;
 	QSet<QString> runtimeTargetIds_;
 	QHash<QString, OutputTarget> youtubeVerticalOutputs_;
+	quint64 titleContextRevision_ = 1;
 	QSet<QString> pendingPersistentRemovalIds_;
 	QSet<QString> pendingRuntimeRemovalIds_;
 	bool shuttingDown_ = false;
 	QVector<QString> pendingProgramStarts_;
+	quint64 obsStreamingGeneration_ = 0;
+	bool obsStartHandled_ = false;
+	bool obsStarting_ = false;
+	qint64 obsStartingAtMs_ = 0;
+	bool cancelPendingObsStart_ = false;
 	bool suppressNextObsAutoStart_ = false;
 	bool suppressNextObsAutoStop_ = false;
 	bool unloadPrepared_ = false;

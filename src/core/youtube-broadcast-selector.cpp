@@ -47,6 +47,11 @@ YouTubeBroadcastSelection selectedBroadcastResult(
 	return {YouTubeBroadcastSelectionState::Selected, selected, sameStreamCandidates, selectedKey};
 }
 
+bool knownPrivacy(const QString &value)
+{
+	return value == QStringLiteral("private") || value == QStringLiteral("unlisted") || value == QStringLiteral("public");
+}
+
 QByteArray approvalDigest(const QJsonObject &broadcast, const QString &streamKey)
 {
 	const auto id = broadcast.value(QStringLiteral("id")).toString();
@@ -55,7 +60,7 @@ QByteArray approvalDigest(const QJsonObject &broadcast, const QString &streamKey
 	const auto visibility = broadcast.value(QStringLiteral("status")).toObject().value(QStringLiteral("privacyStatus")).toString();
 	const auto automatic = details.value(QStringLiteral("enableAutoStart"));
 	if (id.isEmpty() || stream.isEmpty() || streamKey.isEmpty() ||
-	    (visibility != QStringLiteral("private") && visibility != QStringLiteral("unlisted") && visibility != QStringLiteral("public")) ||
+	    !knownPrivacy(visibility) ||
 	    !automatic.isBool())
 		return {};
 	QCryptographicHash hash(QCryptographicHash::Sha256);
@@ -65,6 +70,48 @@ QByteArray approvalDigest(const QJsonObject &broadcast, const QString &streamKey
 }
 
 } // namespace
+
+YouTubeApprovedSettings youtubeApprovedSettingsFor(const QJsonObject &event)
+{
+	const auto details = event.value(QStringLiteral("contentDetails")).toObject();
+	return {event.value(QStringLiteral("id")).toString(),
+		details.value(QStringLiteral("boundStreamId")).toString(),
+		event.value(QStringLiteral("status")).toObject().value(QStringLiteral("privacyStatus")).toString(),
+		details.value(QStringLiteral("enableAutoStart")).toBool()};
+}
+
+YouTubeApprovalCheck checkYouTubeApproval(const QJsonArray &events, const YouTubeApprovedSettings &approved)
+{
+	bool found = false;
+	bool incomplete = false;
+	bool changed = false;
+	for (const auto &value : events) {
+		const auto event = value.toObject();
+		if (approved.id.isEmpty() || event.value(QStringLiteral("id")).toString() != approved.id)
+			continue;
+		found = true;
+		const auto status = event.value(QStringLiteral("status")).toObject();
+		const auto lifecycle = status.value(QStringLiteral("lifeCycleStatus")).toString();
+		if (lifecycle == QStringLiteral("complete") || lifecycle == QStringLiteral("revoked"))
+			return YouTubeApprovalCheck::Ended;
+
+		const auto details = event.value(QStringLiteral("contentDetails")).toObject();
+		const auto stream = details.value(QStringLiteral("boundStreamId")).toString();
+		const auto privacy = status.value(QStringLiteral("privacyStatus")).toString();
+		const auto automatic = details.value(QStringLiteral("enableAutoStart"));
+		// A missing field is inconclusive, but must never hide a known change
+		// in another field or a second copy from the active page.
+		if ((!stream.isEmpty() && stream != approved.streamId) ||
+		    (knownPrivacy(privacy) && privacy != approved.privacy) ||
+		    (automatic.isBool() && automatic.toBool() != approved.automatic))
+			changed = true;
+		if (stream.isEmpty() || !knownPrivacy(privacy) || !automatic.isBool() || !isTransitionableLifecycle(lifecycle))
+			incomplete = true;
+	}
+	if (changed)
+		return YouTubeApprovalCheck::Changed;
+	return found && !incomplete ? YouTubeApprovalCheck::Verified : YouTubeApprovalCheck::Incomplete;
+}
 
 QHash<QString, QJsonObject> youtubeBroadcastStreamsById(const QJsonArray &streams)
 {
@@ -90,11 +137,18 @@ QJsonArray YouTubeBroadcastReview::offer(const QVector<QJsonObject> &candidates,
 	for (const auto &candidate : candidates) {
 		const auto key = streamKeyForBroadcast(candidate, streams);
 		const auto digest = approvalDigest(candidate, key);
-		if (digest.isEmpty())
+		const auto id = candidate.value("id").toString();
+		if (id.isEmpty())
 			continue;
-		offered_.insert(candidate.value(QStringLiteral("id")).toString(), digest);
-		// The dialog needs to warn about a key switch without receiving the key.
 		auto choice = candidate;
+		const auto lifecycle = candidate.value("status").toObject().value("lifeCycleStatus").toString();
+		if (!choice.contains(QStringLiteral("dskBlockReason"))) {
+			if (digest.isEmpty() || !isTransitionableLifecycle(lifecycle))
+				choice.insert(QStringLiteral("dskBlockReason"), static_cast<int>(YouTubeStreamConflict::Unverified));
+			else
+				offered_.insert(id, digest);
+		}
+		// The dialog needs to warn about a key switch without receiving the key.
 		choice.insert(QStringLiteral("dskUsesTargetStream"), key == targetStreamKey.trimmed());
 		choices.append(choice);
 	}
@@ -111,7 +165,19 @@ bool YouTubeBroadcastReview::approve(const QString &id)
 	return true;
 }
 
-bool YouTubeBroadcastReview::rememberPrivate(const YouTubeBroadcastSelection &selection)
+void YouTubeBroadcastReview::rememberUpdatedSelection(const YouTubeBroadcastSelection &selection)
+{
+	approved_ = approvalDigest(selection.broadcast, selection.streamKey);
+}
+
+bool canSkipYouTubeViewerBroadcastSelection(const YouTubeBroadcastSelection &selection, const QString &viewerId)
+{
+	return !viewerId.isEmpty() && selection.state == YouTubeBroadcastSelectionState::Selected &&
+	       selection.candidates.size() == 1 && youtubeBroadcastIsPrivate(selection.broadcast) &&
+	       selection.broadcast.value(QStringLiteral("id")).toString() == viewerId;
+}
+
+bool YouTubeBroadcastReview::rememberAutomaticSelection(const YouTubeBroadcastSelection &selection)
 {
 	automatic_.clear();
 	if (confirmed() || selection.state != YouTubeBroadcastSelectionState::Selected ||
@@ -126,6 +192,13 @@ bool YouTubeBroadcastReview::matches(const YouTubeBroadcastSelection &selection)
 	const auto &expected = confirmed() ? approved_ : automatic_;
 	return !expected.isEmpty() && selection.state == YouTubeBroadcastSelectionState::Selected &&
 	       expected == approvalDigest(selection.broadcast, selection.streamKey);
+}
+
+bool youtubeAutoStartInputIdle(const QJsonObject &broadcast, const QHash<QString, QJsonObject> &streamsById)
+{
+	const auto id = broadcast.value("contentDetails").toObject().value("boundStreamId").toString();
+	const auto state = streamsById.value(id).value("status").toObject().value("streamStatus").toString();
+	return !id.isEmpty() && (state == "inactive" || state == "ready");
 }
 
 bool youtubeBroadcastIsPrivate(const QJsonObject &broadcast)
@@ -160,7 +233,7 @@ YouTubeBroadcastSelection selectYouTubeBroadcast(const QJsonArray &broadcasts,
 						  .toObject()
 						  .value(QStringLiteral("lifeCycleStatus"))
 						  .toString();
-		if (!isTransitionableLifecycle(lifecycle))
+		if (!isTransitionableLifecycle(lifecycle) && mode != YouTubeBroadcastSelectionMode::Preflight)
 			continue;
 
 		const QString streamId = broadcast.value(QStringLiteral("contentDetails"))
@@ -193,7 +266,9 @@ YouTubeBroadcastSelection selectYouTubeBroadcast(const QJsonArray &broadcasts,
 			for (const QJsonObject &broadcast : activeBroadcasts) {
 				// Until the preferred binding is usable, keep all alternatives
 				// for explicit review. Never substitute one automatically.
+				const auto lifecycle = broadcast.value("status").toObject().value("lifeCycleStatus").toString();
 				if (broadcast.value(QStringLiteral("id")).toString() == cleanPreferredId &&
+				    isTransitionableLifecycle(lifecycle) &&
 				    !streamKeyForBroadcast(broadcast, streamsById).isEmpty())
 					return selectedBroadcastResult(broadcast, activeBroadcasts, streamsById);
 			}
@@ -202,7 +277,10 @@ YouTubeBroadcastSelection selectYouTubeBroadcast(const QJsonArray &broadcasts,
 		if (activeBroadcasts.size() == 1) {
 			// A lone result is not consent to switch keys or to start a public event.
 			// Use the existing explicit-choice flow, and do not expose a key until confirmed.
-			if (requireSelection || matchingBroadcasts.isEmpty() || !youtubeBroadcastIsPrivate(activeBroadcasts.first()))
+			const auto &only = activeBroadcasts.first();
+			const auto lifecycle = only.value("status").toObject().value("lifeCycleStatus").toString();
+			if (requireSelection || !isTransitionableLifecycle(lifecycle) ||
+			    matchingBroadcasts.isEmpty() || !youtubeBroadcastIsPrivate(only))
 				return {YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable, {}, activeBroadcasts, {}};
 			return selectedBroadcastResult(activeBroadcasts.first(), activeBroadcasts, streamsById);
 		}
@@ -237,40 +315,94 @@ YouTubeBroadcastSelection selectYouTubeBroadcast(const QJsonArray &broadcasts,
 	return {};
 }
 
+QByteArray youtubeBroadcastFingerprint(const YouTubeBroadcastSelection &selection)
+{
+	if (selection.state != YouTubeBroadcastSelectionState::Selected)
+		return {};
+	return approvalDigest(selection.broadcast, selection.streamKey);
+}
+
+YouTubeStreamConflict youtubeStartConflict(const QJsonArray &broadcasts, const QHash<QString, QJsonObject> &streams,
+					   const YouTubeBroadcastSelection &selection, const QString &targetStreamKey,
+					   const YouTubeStartPolicy &policy)
+{
+	if (policy.verticalOnly) {
+		// A vertical-only event may expose the vertical input directly, or
+		// expose the paired primary input while Studio manages the second one.
+		if (policy.verticalKey.isEmpty() ||
+		    (selection.streamKey != policy.verticalKey && selection.streamKey != targetStreamKey.trimmed()))
+			return YouTubeStreamConflict::WrongVertical;
+	} else {
+		if ((policy.studioManaged || policy.fixedHorizontal) && selection.streamKey != targetStreamKey.trimmed())
+			return YouTubeStreamConflict::WrongHorizontal;
+		const auto horizontal = youtubeStreamConflict(broadcasts, streams, selection);
+		if (horizontal != YouTubeStreamConflict::None || policy.verticalKey.isEmpty())
+			return horizontal;
+		if (policy.verticalKey == selection.streamKey)
+			return YouTubeStreamConflict::WrongHorizontal;
+	}
+
+	// Studio owns the secondary binding. Check other API-visible broadcasts on that input too.
+	auto vertical = selection;
+	vertical.streamKey = policy.verticalKey;
+	const auto conflict = youtubeStreamConflict(broadcasts, streams, vertical);
+	if (conflict == YouTubeStreamConflict::AutoStart)
+		return YouTubeStreamConflict::VerticalAutoStart;
+	if (conflict == YouTubeStreamConflict::Live)
+		return YouTubeStreamConflict::VerticalLive;
+	if (conflict == YouTubeStreamConflict::Unverified)
+		return YouTubeStreamConflict::VerticalUnverified;
+	return conflict;
+}
+
+YouTubeStreamConflict youtubeSendingConflict(const QJsonArray &broadcasts, const QHash<QString, QJsonObject> &streams,
+					    const QString &approvedId, const QString &sendingKey,
+					    const YouTubeStartPolicy &policy)
+{
+	// The approved event can temporarily disappear from the API. Check the
+	// actual ingest keys without choosing a replacement from the listing.
+	YouTubeBroadcastSelection sending;
+	sending.broadcast.insert(QStringLiteral("id"), approvedId);
+	sending.streamKey = policy.verticalOnly ? policy.verticalKey : sendingKey.trimmed();
+	return youtubeStartConflict(broadcasts, streams, sending, sendingKey, policy);
+}
+
 YouTubeBroadcastSelection selectYouTubeStartCandidate(
 	const QJsonArray &broadcasts, const QHash<QString, QJsonObject> &streamsById,
-	const QString &targetStreamKey, const QString &preparedId, const QString &viewerId, bool requireSelection)
+	const QString &targetStreamKey, const QString &preparedId, const QString &viewerId, bool requireSelection,
+	const YouTubeStartPolicy &policy)
 {
-	// Force enumeration before considering either application's preferred ID.
-	const auto listing = selectYouTubeBroadcast(broadcasts, streamsById, targetStreamKey, {},
-						    YouTubeBroadcastSelectionMode::Preflight, true);
-	QVector<QJsonObject> usable;
-	for (const auto &event : listing.candidates) {
+	auto listing = selectYouTubeBroadcast(broadcasts, streamsById, targetStreamKey, {},
+					      YouTubeBroadcastSelectionMode::Preflight, true);
+	// Count every distinct event before filtering. A blocked sibling must never turn
+	// an explicit choice into automatic consent to the remaining event.
+	for (auto &event : listing.candidates) {
 		const auto key = streamKeyForBroadcast(event, streamsById);
-		if (approvalDigest(event, key).isEmpty())
-			continue;
+		const auto lifecycle = event.value(QStringLiteral("status")).toObject()
+					       .value(QStringLiteral("lifeCycleStatus")).toString();
 		const YouTubeBroadcastSelection candidate{YouTubeBroadcastSelectionState::Selected, event, {}, key};
-		if (youtubeStreamConflict(broadcasts, streamsById, candidate) == YouTubeStreamConflict::None)
-			usable.push_back(event);
+		const auto reason = !isTransitionableLifecycle(lifecycle) || approvalDigest(event, key).isEmpty()
+					    ? YouTubeStreamConflict::Unverified
+					    : youtubeStartConflict(broadcasts, streamsById, candidate, targetStreamKey, policy);
+		if (reason != YouTubeStreamConflict::None)
+			event.insert(QStringLiteral("dskBlockReason"), static_cast<int>(reason));
 	}
-	if (usable.isEmpty())
-		return {listing.candidates.isEmpty() ? listing.state : YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable,
-			{}, {}, {}};
-	if (usable.size() > 1)
-		return {YouTubeBroadcastSelectionState::MultipleActiveBroadcasts, {}, usable, {}};
+	if (listing.candidates.size() != 1 || listing.candidates.first().contains(QStringLiteral("dskBlockReason")))
+		return listing;
 
-	const auto &event = usable.first();
+	const auto &event = listing.candidates.first();
 	const auto id = event.value(QStringLiteral("id")).toString();
 	const bool prepared = id == preparedId;
 	const bool viewer = id == viewerId;
 	// Never silently follow an unrelated event during API propagation, or
-	// switch credentials or audience based on the local Viewer hint alone.
+	// switch credentials based on the local Viewer hint alone.
 	const bool missingViewer = !viewerId.isEmpty() && !viewer;
 	const bool unrelated = !preparedId.isEmpty() && !prepared && !viewer;
-	const bool changedKey = streamKeyForBroadcast(event, streamsById) != targetStreamKey.trimmed();
+	const auto expectedKey = policy.verticalOnly ? policy.verticalKey : targetStreamKey.trimmed();
+	const bool changedKey = streamKeyForBroadcast(event, streamsById) != expectedKey;
 	if (requireSelection || missingViewer || unrelated || changedKey || (!prepared && !youtubeBroadcastIsPrivate(event)))
-		return {YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable, {}, usable, {}};
-	return selectedBroadcastResult(event, usable, streamsById);
+		return {YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable, {}, listing.candidates, {}};
+	return selectedBroadcastResult(event, listing.candidates, streamsById);
 }
 
 YouTubeStreamConflict youtubeStreamConflict(const QJsonArray &broadcasts,
@@ -288,24 +420,25 @@ YouTubeStreamConflict youtubeStreamConflict(const QJsonArray &broadcasts,
 			continue;
 		const auto lifecycle = other.value(QStringLiteral("status")).toObject()
 					       .value(QStringLiteral("lifeCycleStatus")).toString();
+		if (lifecycle == QStringLiteral("complete") || lifecycle == QStringLiteral("revoked"))
+			continue;
+		const auto details = other.value(QStringLiteral("contentDetails")).toObject();
+		const auto automatic = details.value(QStringLiteral("enableAutoStart"));
 		const auto key = streamKeyForBroadcast(other, streamsById);
+		const bool live = lifecycle == QStringLiteral("live") || lifecycle == QStringLiteral("liveStarting");
 		if (key.isEmpty()) {
-			// A new unbound event is normal. A live event with an unresolved
-			// input is not proof that a different key is in use.
-			if (lifecycle == QStringLiteral("live") || lifecycle == QStringLiteral("liveStarting"))
+			// An unbound draft cannot receive video. A missing lookup for a bound
+			// automatic event does not establish that its input is different.
+			const bool bound = !details.value(QStringLiteral("boundStreamId")).toString().isEmpty();
+			if (live || (bound && automatic.toBool(true)))
 				conflict = YouTubeStreamConflict::Unverified;
 			continue;
 		}
 		if (key != selection.streamKey)
 			continue;
-		// An already live event can receive the next frame even with Auto-start
-		// disabled and the ingest signal temporarily inactive.
-		if (lifecycle == QStringLiteral("live") || lifecycle == QStringLiteral("liveStarting"))
+		// A live event can receive the next frame even with Auto-start disabled.
+		if (live)
 			return YouTubeStreamConflict::Live;
-		if (lifecycle == QStringLiteral("complete") || lifecycle == QStringLiteral("revoked"))
-			continue;
-		const auto automatic = other.value(QStringLiteral("contentDetails")).toObject()
-					       .value(QStringLiteral("enableAutoStart"));
 		if ((!isTransitionableLifecycle(lifecycle) && lifecycle != QStringLiteral("created")) || !automatic.isBool())
 			conflict = YouTubeStreamConflict::Unverified;
 		else if (automatic.toBool() && conflict == YouTubeStreamConflict::None)

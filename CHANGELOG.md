@@ -2,13 +2,25 @@
 
 All notable user-facing changes are documented in this file.
 
-## [0.5.6] - Public beta - 2026-12-14
+## [0.5.6] - Unreleased
 
-- Reuse the active OBS streaming video encoder for compatible OBS Main destinations. Start OBS first or use Start All with stream delay off. Separate scenes and vertical video keep their own encoders.
-- Choose OBS Main or a dedicated horizontal canvas for the horizontal leg of a paired YouTube destination. Keep the selected horizontal stream when switching a pair to horizontal only.
-- Enable the preview for new manual-start YouTube reservations. Recheck the intended event before starting and preserve recovery information across OBS restarts.
-- Check usable YouTube events before starting, including reservations created in DSK Comment Viewer. When several are available, choose the event before sending video.
-- Improve stream controls, destination names and access to OBS streaming settings.
+- Accept custom server URLs with a `?key=...` part, such as the ones TwitCasting issues. That part is saved with the stream key in Windows Credential Manager, not in the profile, and is hidden when the destination is edited again and in the connection lines OBS writes to its log. If the saved part is missing, DSK asks for the full URL instead of connecting without it.
+- Keep the saved stream key when the same server URL is pasted again, and say so clearly when a different server needs its own key.
+- Show which destinations use the DSK Horizontal scenes, and add a whole OBS scene to them from the source list.
+- Change the title and categories together on one screen. Picking a category selects its destination.
+- Change titles and categories with the accounts connected in destination settings. The title window no longer has its own login. Reconnect existing Twitch and Kick destinations once to grant title permission.
+- Leave OBS out of Start All from the menu on the OBS row, for streaming only through DSK destinations. The choice is saved per OBS profile.
+- Hide the OBS stream from Controls with a checkbox under the destination list, so the same service is not listed twice. A running OBS stream is always shown.
+- Report a Kick title or category change as updated once Kick accepts it, because Kick can keep returning the old values.
+- Use the same output names for YouTube as for the other destinations.
+- Review the YouTube broadcast before the OBS stream starts when OBS is set to Custom with the same key as one enabled YouTube login destination. Otherwise OBS and the other destinations start as before, and a destination with the same key as OBS is left out.
+- Change a broadcast's visibility and Auto-start in the broadcast picker, and add a thumbnail when preparing a YouTube reservation.
+- Keep logins and stream keys when an OBS profile is renamed or duplicated.
+- Keep the start buttons level with the menu button and stop OBS themes from clipping their lower edge.
+- Renew an expired connection during a title change and confirm the result on the service before reporting it.
+- Start a sole, verified private broadcast prepared by Comment Viewer without opening the broadcast picker. Public and unlisted broadcasts still require review.
+- Avoid duplicate start notifications when reconnecting to the same YouTube broadcast.
+- Restore preview resizing in maximized and full-screen OBS and open the reusable stream key picker after a manual refresh.
 
 ## [0.5.5] - Public beta - 2026-12-10
 

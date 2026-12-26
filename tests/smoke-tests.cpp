@@ -3,6 +3,7 @@
 #include "core/comment-viewer-contract.hpp"
 #include "core/comment-viewer-integration-policy.hpp"
 #include "core/layout-manager.hpp"
+#include "core/log-redaction.hpp"
 #include "core/oauth-provider.hpp"
 #include "core/output-signal-policy.hpp"
 #include "core/output-runtime-status.hpp"
@@ -15,6 +16,7 @@
 #include "core/youtube-broadcast-selector.hpp"
 #include "core/youtube-archive-rotation.hpp"
 #include "core/youtube-stream-options.hpp"
+#include "core/youtube-start-reservation.hpp"
 #include "ui/stream-controls-state.hpp"
 #include "core/stable-id-order.hpp"
 #include "ui/vertical-source-icon.hpp"
@@ -200,6 +202,12 @@ void testOutputTargetHelpers()
 		      legacyKick.authCredentialRef == "DSK Multistream/stream-key/kick",
 	      "publisher-managed Kick migration preserves account and stream key reference");
 
+	OutputTarget currentKick = legacyKick;
+	currentKick.oauthRefreshTokenRef = QStringLiteral("DSK Multistream/oauth-refresh-token/kick");
+	check(!migratePublisherManagedOAuthCredentials(currentKick) &&
+		      currentKick.oauthRefreshTokenRef == "DSK Multistream/oauth-refresh-token/kick",
+	      "a connection made through the relay is kept for titles");
+
 	OutputTarget youtubeCredentials;
 	youtubeCredentials.authMode = TargetAuthMode::YouTubeOAuth;
 	youtubeCredentials.oauthClientId = QStringLiteral("youtube-client");
@@ -219,6 +227,13 @@ void testOutputTargetHelpers()
 	QString error;
 	check(validateOutputTargetConfig(valid, &error), "valid RTMPS target passes validation");
 	check(error.isEmpty(), "valid target has no validation error");
+	QByteArray line("[rtmp stream: 'x'] Connecting to RTMP URL RTMPS://a.test/live?key=s3cret&b=2...\nConnection to rtmp://b.test/live?key=other (1.2.3.4) successful");
+	check(hideRtmpUrlParams(line) &&
+		      line == "[rtmp stream: 'x'] Connecting to RTMP URL RTMPS://a.test/live?<hidden>\nConnection to rtmp://b.test/live?<hidden> (1.2.3.4) successful",
+	      "secret RTMP URL parts are hidden from the log");
+	line = "Connecting to RTMP URL rtmp://a.test/live... ready? https://a.test/?page=1";
+	const QByteArray plain = line;
+	check(!hideRtmpUrlParams(line) && line == plain, "other log lines stay unchanged");
 
 	OutputTarget http = valid;
 	http.serverUrl = "https://example.test/live";
@@ -248,6 +263,8 @@ void testOutputTargetHelpers()
 	OutputTarget youtubeOAuthWithoutSavedKey = emptyKey;
 	youtubeOAuthWithoutSavedKey.platformId = QStringLiteral("youtube");
 	youtubeOAuthWithoutSavedKey.authMode = TargetAuthMode::YouTubeOAuth;
+	check(!validateOutputTargetConfig(youtubeOAuthWithoutSavedKey, &error), "YouTube OAuth rejects unrelated servers");
+	youtubeOAuthWithoutSavedKey.serverUrl = "rtmps://a.rtmps.youtube.com/live2";
 	check(validateOutputTargetConfig(youtubeOAuthWithoutSavedKey, &error),
 	      "YouTube OAuth target can resolve its selected broadcast key at start time");
 	check(error.isEmpty(), "YouTube OAuth target without a saved key has no validation error");
@@ -309,9 +326,36 @@ void testOutputTargetHelpers()
 	TargetRuntimeStatus verticalStatus;
 	verticalStatus.transport = TransportState::Active;
 	verticalStatus.totalFrames = 60;
+	check(youtubeFeedSending(TransportState::Active) && youtubeFeedSending(TransportState::Connected) &&
+	      !youtubeFeedSending(TransportState::Starting) && !youtubeFeedSending(TransportState::Reconnecting) &&
+	      !youtubeFeedSending(TransportState::Failed) && !youtubeFeedSending(TransportState::Stopping) &&
+	      !youtubeFeedSending(TransportState::Idle), "only connected feeds can accept a Studio refresh");
 	const auto both = combinedYouTubeTransport(horizontalStatus, verticalStatus);
 	check(both.transport == TransportState::Active && both.totalFrames == 110 &&
 	      both.platform == PlatformLiveState::RtmpSignalOnly, "dual YouTube reports both feeds without assuming manual start");
+	horizontalStatus.platform = PlatformLiveState::RtmpSignalOnly;
+	horizontalStatus.platformMessage = youtubeAutoStartEnabledText();
+	const auto automaticDual = combinedYouTubeTransport(horizontalStatus, verticalStatus);
+	check(hasStudioBroadcastStatus(automaticDual) && runtimeStatusDetail(dual, automaticDual) == youtubeAutoStartEnabledText(),
+	      "a late transport notification must preserve the dual auto-start guidance");
+	horizontalStatus.platformMessage = youtubeStudioCheckText();
+	const auto unverifiedDual = combinedYouTubeTransport(horizontalStatus, verticalStatus);
+	check(runtimePlatformIsWarning(unverifiedDual.platform) && runtimeTransportIsRunning(unverifiedDual) &&
+	      runtimeStatusDetail(dual, unverifiedDual) == youtubeStudioCheckText(),
+	      "an unavailable Studio status remains visible while both feeds keep sending");
+	horizontalStatus.platform = PlatformLiveState::AuthExpired;
+	horizontalStatus.platformMessage = QStringLiteral("YouTube preparing - reconnect login");
+	const auto expiredDual = combinedYouTubeTransport(horizontalStatus, verticalStatus);
+	check(expiredDual.platform == PlatformLiveState::AuthExpired && runtimePlatformIsWarning(expiredDual.platform) &&
+	      runtimeStatusDetail(dual, expiredDual) == horizontalStatus.platformMessage &&
+	      expiredDual.transportMessage.contains(QStringLiteral("9:16:")),
+	      "both sending feeds retain the login warning alongside their transport details");
+	horizontalStatus.platform = PlatformLiveState::Live;
+	horizontalStatus.platformMessage = QStringLiteral("YouTube broadcast is live");
+	const auto confirmedLive = combinedYouTubeTransport(horizontalStatus, verticalStatus);
+	check(confirmedLive.platform == PlatformLiveState::Live &&
+	      runtimeStatusDetail(dual, confirmedLive) == horizontalStatus.platformMessage,
+	      "two healthy feeds preserve a confirmed YouTube live status");
 	verticalStatus.transport = TransportState::Failed;
 	verticalStatus.lastUserMessage = QStringLiteral("Failed to create video encoder.");
 	const auto partial = combinedYouTubeTransport(horizontalStatus, verticalStatus);
@@ -364,6 +408,8 @@ void testOutputTargetHelpers()
 	check(!validateOutputTargetConfig(invalidArchiveRotation, &error),
 	      "archive rotation rejects manual YouTube RTMP");
 	invalidArchiveRotation.authMode = TargetAuthMode::YouTubeOAuth;
+	check(!validateOutputTargetConfig(invalidArchiveRotation, &error), "YouTube OAuth rejects unrelated servers");
+	invalidArchiveRotation.serverUrl = "rtmps://a.rtmps.youtube.com/live2";
 	check(validateOutputTargetConfig(invalidArchiveRotation, &error),
 	      "archive rotation accepts YouTube OAuth");
 
@@ -919,38 +965,45 @@ void testOAuthProviders()
 	check(twitch.authorizeUrl.host() == "id.twitch.tv", "Twitch OAuth authorize host");
 	check(twitch.scopes.contains("channel:read:stream_key"), "Twitch OAuth stream key scope");
 	check(oauthUsesPublisherRelay(TargetAuthMode::TwitchOAuth), "Twitch OAuth uses the publisher relay");
-	check(oauthPublisherRelayProfile(TargetAuthMode::TwitchOAuth) == "multistream",
-	      "Twitch OAuth uses the multistream relay profile");
+	check(oauthPublisherRelayProfile(TargetAuthMode::TwitchOAuth) == "multistream-account",
+	      "Twitch OAuth uses the account relay profile");
 	const QUrl twitchRelayUrl = oauthPublisherRelayAuthorizeUrl(
 		twitch, QUrl("http://localhost:17371/callback"), "state-value", "challenge-value");
 	const QUrlQuery twitchRelayQuery(twitchRelayUrl);
 	check(twitchRelayUrl.scheme() == "https", "Twitch publisher relay uses HTTPS");
 	check(twitchRelayUrl.host() == "auth.dasoku.org", "Twitch publisher relay uses the permanent OAuth domain");
 	check(twitchRelayUrl.path() == "/v1/twitch/authorize", "Twitch publisher relay authorize path");
-	check(twitchRelayQuery.queryItemValue("profile") == "multistream", "Twitch relay URL pins the multistream profile");
+	check(twitchRelayQuery.queryItemValue("profile") == "multistream-account", "Twitch relay URL pins the account profile");
 	check(twitchRelayQuery.queryItemValue("redirect_uri") == "http://localhost:17371/callback",
 	      "Twitch relay URL pins the OBS callback");
 	check(!twitchRelayQuery.hasQueryItem("client_id"), "Twitch relay URL does not require a user Client ID");
 	check(oauthPublisherRelayTokenUrl(twitch).path() == "/v1/twitch/token", "Twitch publisher relay token path");
 	QJsonObject relayResponse{
-		{QStringLiteral("profile"), QStringLiteral("multistream")},
+		{QStringLiteral("profile"), QStringLiteral("multistream-account")},
 		{QStringLiteral("client_id"), QStringLiteral("public-client-id")},
-		{QStringLiteral("scope"), QJsonArray{QStringLiteral("channel:read:stream_key")}},
+		{QStringLiteral("scope"), QJsonArray{QStringLiteral("channel:read:stream_key"), QStringLiteral("channel:manage:broadcast")}},
 	};
 	QString publicClientId;
 	check(oauthValidatePublisherRelayTokenMetadata(twitch, relayResponse, &publicClientId).isEmpty(),
 	      "Twitch relay metadata accepts the expected profile and scope");
 	check(publicClientId == "public-client-id", "Twitch relay metadata returns the public Client ID");
-	relayResponse.insert(QStringLiteral("scope"), QStringLiteral("chat:read channel:read:stream_key"));
+	relayResponse.insert(QStringLiteral("scope"), QStringLiteral("chat:read channel:read:stream_key channel:manage:broadcast"));
 	check(oauthValidatePublisherRelayTokenMetadata(twitch, relayResponse).isEmpty(),
 	      "Twitch relay metadata accepts required permissions with additional granted scopes");
-	relayResponse.insert(QStringLiteral("scope"), QStringLiteral("channel:read:stream_key"));
+	relayResponse.insert(QStringLiteral("scope"), QStringLiteral("channel:read:stream_key channel:manage:broadcast"));
 	check(oauthValidatePublisherRelayTokenMetadata(twitch, relayResponse).isEmpty(),
 	      "Twitch relay metadata accepts an exact space-delimited scope response");
+	relayResponse.insert(QStringLiteral("scope"), QStringLiteral("channel:read:stream_key"));
+	check(!oauthValidatePublisherRelayTokenMetadata(twitch, relayResponse, nullptr, true).isEmpty(),
+	      "a grant without title permission is refused even on renewal");
+	relayResponse.remove(QStringLiteral("scope"));
+	check(!oauthValidatePublisherRelayTokenMetadata(twitch, relayResponse).isEmpty() &&
+		      oauthValidatePublisherRelayTokenMetadata(twitch, relayResponse, nullptr, true).isEmpty(),
+	      "only a renewal may omit the granted scopes");
 	relayResponse.insert(QStringLiteral("scope"), QJsonArray{QStringLiteral("chat:read")});
 	check(oauthValidatePublisherRelayTokenMetadata(twitch, relayResponse).contains("required permission"),
 	      "Twitch relay metadata rejects a missing stream-key scope");
-	relayResponse.insert(QStringLiteral("scope"), QJsonArray{QStringLiteral("channel:read:stream_key")});
+	relayResponse.insert(QStringLiteral("scope"), QJsonArray{QStringLiteral("channel:read:stream_key"), QStringLiteral("channel:manage:broadcast")});
 	relayResponse.insert(QStringLiteral("profile"), QStringLiteral("comment-viewer"));
 	check(oauthValidatePublisherRelayTokenMetadata(twitch, relayResponse).contains("wrong application profile"),
 	      "Twitch relay metadata rejects a cross-profile response");
@@ -960,25 +1013,25 @@ void testOAuthProviders()
 	check(kick.authorizeUrl.host() == "id.kick.com", "Kick OAuth authorize host");
 	check(kick.scopes.contains("streamkey:read"), "Kick OAuth stream-key scope");
 	check(oauthUsesPublisherRelay(TargetAuthMode::KickOAuth), "Kick OAuth uses the publisher relay");
-	check(oauthPublisherRelayProfile(TargetAuthMode::KickOAuth) == "multistream",
-	      "Kick OAuth uses the multistream relay profile");
+	check(oauthPublisherRelayProfile(TargetAuthMode::KickOAuth) == "multistream-account",
+	      "Kick OAuth uses the account relay profile");
 	const QUrl kickRelayUrl = oauthPublisherRelayAuthorizeUrl(
 		kick, QUrl("http://localhost:17371/callback"), "state-value", "challenge-value");
 	const QUrlQuery kickRelayQuery(kickRelayUrl);
 	check(kickRelayUrl.path() == "/v1/kick/authorize", "Kick publisher relay authorize path");
-	check(kickRelayQuery.queryItemValue("profile") == "multistream", "Kick relay URL pins the multistream profile");
+	check(kickRelayQuery.queryItemValue("profile") == "multistream-account", "Kick relay URL pins the account profile");
 	QJsonObject kickRelayResponse{
-		{QStringLiteral("profile"), QStringLiteral("multistream")},
+		{QStringLiteral("profile"), QStringLiteral("multistream-account")},
 		{QStringLiteral("client_id"), QStringLiteral("kick-public-client-id")},
 		{QStringLiteral("scope"),
 		 QJsonArray{QStringLiteral("user:read"), QStringLiteral("channel:read"),
-			    QStringLiteral("streamkey:read")}},
+			    QStringLiteral("streamkey:read"), QStringLiteral("channel:write")}},
 	};
 	check(oauthValidatePublisherRelayTokenMetadata(kick, kickRelayResponse).isEmpty(),
 	      "Kick relay metadata accepts the exact multistream permissions");
 	kickRelayResponse.insert(QStringLiteral("scope"),
 				 QJsonArray{QStringLiteral("user:read"), QStringLiteral("channel:read"),
-					    QStringLiteral("streamkey:read"), QStringLiteral("chat:write"),
+					    QStringLiteral("streamkey:read"), QStringLiteral("channel:write"), QStringLiteral("chat:write"),
 					    QStringLiteral("events:subscribe")});
 	check(oauthValidatePublisherRelayTokenMetadata(kick, kickRelayResponse).isEmpty(),
 	      "Kick relay metadata accepts required permissions with additional granted scopes");
@@ -1011,6 +1064,13 @@ void testOAuthProviders()
 	check(oauthParseKickChannelResponse(kickMissingKey).errorMessage.contains("stream key"),
 	      "Kick channel response without a key returns an actionable error");
 
+	const auto quotedError = oauthSafeErrorDetail(
+		QByteArrayLiteral(R"({"error":{"message":"invalid_client: client_secret=\"SAMPLE VALUE\""}})"));
+	check(quotedError.contains("invalid_client") && !quotedError.contains("SAMPLE") && !quotedError.contains("VALUE"),
+	      "OAuth quoted secrets are fully redacted while preserving the error category");
+	check(!oauthSafeErrorDetail(QByteArrayLiteral("Authorization: bEaReR SAMPLE_MARKER")).contains("SAMPLE_MARKER") &&
+	      !oauthSafeErrorDetail(QByteArrayLiteral("refresh_token='SAMPLE_MARKER'")).contains("SAMPLE_MARKER"),
+	      "OAuth bearer headers and single-quoted refresh tokens are redacted");
 	const QString sanitizedJsonError = oauthSafeErrorDetail(
 		QByteArrayLiteral("{\"error\":\"invalid_client\",\"error_description\":\"client_secret=TOPSECRET access_token=TOKEN\"}"));
 	check(!sanitizedJsonError.contains("TOPSECRET") && !sanitizedJsonError.contains("TOKEN"),
@@ -1082,6 +1142,9 @@ void testYouTubeApiWarningHelpers()
 	check(liveYouTubeApiWarningRowText(youtube.lastError) == "RTMP only - login expired",
 	      "invalid_grant row text distinguishes RTMP from YouTube Live");
 
+	check(userFacingYouTubePreflightWarningText("YouTube broadcast start blocked: OBS already uses the selected input.") ==
+		      QStringLiteral("The OBS native stream is already using this YouTube key."),
+	      "a native key conflict keeps the specific reason after preflight ends");
 	youtube.lastError = "YouTube broadcast start blocked: confirm the broadcast before sending.";
 	check(platformStateForYouTubeApiWarningText(youtube.lastError) == PlatformLiveState::MultipleBroadcasts &&
 	      userFacingYouTubePreflightWarningText(youtube.lastError).contains("before video is sent"),
@@ -1338,12 +1401,22 @@ void testStreamControlsState()
 	check(!dsk::shouldDeferVerticalCanvasRelease(false, false),
 	      "an idle native stream does not defer vertical canvas release");
 
-	check(dsk::obsNativeCanStartWithAll(true, false, false), "idle OBS native stream enables Start All");
-	check(!dsk::obsNativeCanStartWithAll(true, false, true),
+	check(dsk::obsNativeCanStartWithAll(true, false, false, true), "idle OBS native stream enables Start All");
+	check(!dsk::obsNativeCanStartWithAll(true, false, true, true),
 	      "transitioning OBS native stream does not enable Start All");
-	check(!dsk::obsNativeCanStartWithAll(true, true, false), "active OBS native stream does not enable Start All");
-	check(!dsk::obsNativeCanStartWithAll(false, false, false),
+	check(!dsk::obsNativeCanStartWithAll(true, true, false, true), "active OBS native stream does not enable Start All");
+	check(!dsk::obsNativeCanStartWithAll(false, false, false, true),
 	      "unavailable OBS native stream does not enable Start All");
+	check(!dsk::obsNativeCanStartWithAll(true, false, false, false),
+	      "OBS native stream excluded from Start All stays stopped");
+	check(!dsk::allControlState(0, false, dsk::obsNativeCanStartWithAll(true, false, false, false), false, false,
+				    false, false, false)
+		       .enabled,
+	      "Start All is unavailable when excluded OBS is the only destination");
+	check(dsk::allControlState(1, false, dsk::obsNativeCanStartWithAll(true, false, false, false), false, false,
+				   false, false, false)
+		      .enabled,
+	      "Start All still starts DSK destinations when OBS is excluded");
 
 	check(!dsk::obsNativeServiceConfigured(false, false, false, false),
 	      "an empty OBS service object is not a configured native stream");
@@ -1351,13 +1424,18 @@ void testStreamControlsState()
 	      "an OBS service name configures native streaming");
 	check(dsk::obsNativeServiceConfigured(false, false, true, false),
 	      "an OBS server configures native streaming");
-	check(dsk::obsNativeRowAvailable(true, true, false, false),
+	check(!dsk::obsNativeRowAvailable(true, true, false, false, false),
+	      "hidden idle OBS stream has no control row");
+	check(dsk::obsNativeRowAvailable(true, true, true, false, false) &&
+		      dsk::obsNativeRowAvailable(true, true, false, true, false),
+	      "hidden OBS stream stays visible while running or changing state");
+	check(dsk::obsNativeRowAvailable(true, true, false, false, true),
 	      "a probed OBS service displays the native stream row");
-	check(dsk::obsNativeRowAvailable(false, false, true, false),
+	check(dsk::obsNativeRowAvailable(false, false, true, false, true),
 	      "an active OBS stream remains controllable when its service probe fails");
-	check(dsk::obsNativeRowAvailable(false, false, false, true),
+	check(dsk::obsNativeRowAvailable(false, false, false, true, true),
 	      "an OBS transition remains visible while its service probe is unavailable");
-	check(!dsk::obsNativeRowAvailable(true, false, false, false),
+	check(!dsk::obsNativeRowAvailable(true, false, false, false, true),
 	      "an empty inactive OBS service does not display a native stream row");
 
 	const dsk::AllControlState ready =
@@ -1379,8 +1457,11 @@ void testStreamControlsState()
 
 	const dsk::AllControlState obsStarting =
 		dsk::allControlState(0, true, false, false, true, true, false, false);
-	check(obsStarting.stopMode && !obsStarting.enabled,
-	      "an OBS start transition changes the all control to Stop All without accepting duplicate clicks");
+	check(obsStarting.stopMode && obsStarting.enabled,
+	      "an OBS start transition can be cancelled using Stop All");
+	const auto obsStopping = dsk::allControlState(2, false, true, false, true, false, false, false);
+	check(obsStopping.stopMode && !obsStopping.enabled,
+	      "a pending OBS stop prevents starting or stopping again");
 }
 
 void testVisibleRefreshGate()
@@ -1537,6 +1618,13 @@ void testYouTubeBroadcastSelection()
 		auto selected = youtubeTestBroadcast(id, QStringLiteral("stream-a"));
 		selected["status"] = QJsonObject{{"lifeCycleStatus", "ready"}, {"privacyStatus", "private"}};
 		selected["contentDetails"] = QJsonObject{{"boundStreamId", "stream-a"}, {"enableAutoStart", false}};
+		for (const auto &state : {"active", "inactive", "ready", "error", ""}) {
+			const QHash<QString, QJsonObject> input{{"stream-a", youtubeTestStream("stream-a", "key-a", state)}};
+			check(youtubeAutoStartInputIdle(selected, input) ==
+				      (QString::fromLatin1(state) == "inactive" || QString::fromLatin1(state) == "ready"),
+			      "Auto-start edits require a known idle input");
+		}
+		check(!youtubeAutoStartInputIdle(selected, {}), "an unknown input cannot authorize changing Auto-start");
 		// Regression: a previous Multistream reservation used to prevent even
 		// looking up the event created by Comment Viewer.
 		auto other = selected;
@@ -1566,33 +1654,254 @@ void testYouTubeBroadcastSelection()
 								      YouTubeBroadcastSelectionMode::Preflight)),
 			      "a reviewed alternative is bound to its exact ID on recheck");
 		}
+		YouTubeBroadcastReview edited;
+		edited.offer({selected}, streams, "key-a");
+		check(edited.approve(id), "the displayed broadcast can be approved for editing");
+		auto beforeEdit = selectYouTubeBroadcast({selected}, streams, "key-a", id,
+							 YouTubeBroadcastSelectionMode::Preflight);
+		auto afterEdit = beforeEdit;
+		afterEdit.broadcast["status"] = QJsonObject{{"lifeCycleStatus", "ready"}, {"privacyStatus", "unlisted"}};
+		afterEdit.broadcast["contentDetails"] = QJsonObject{{"boundStreamId", "stream-a"}, {"enableAutoStart", true}};
+		edited.rememberUpdatedSelection(afterEdit);
+		check(!edited.matches(beforeEdit) && edited.matches(afterEdit),
+		      "RTMP requires the requested visibility and Auto-start to be confirmed by a fresh lookup");
+		auto wrongBinding = afterEdit;
+		wrongBinding.broadcast["contentDetails"] = QJsonObject{{"boundStreamId", "stream-b"}, {"enableAutoStart", true}};
+		check(!edited.matches(wrongBinding), "an updated broadcast must still have its original binding");
 		auto foreign = selected;
 		foreign["status"] = QJsonObject{{"lifeCycleStatus", "ready"}, {"privacyStatus", "public"}};
-		for (const auto &choice : {initial({foreign}, "previous", id), initial({other}, id, "other"),
+		for (const auto &choice : {initial({foreign}, {}, {}), initial({other}, id, "other"),
 					   initial({selected}, {}, "not-listed"), initial({selected}, {}, id, true),
 					   initial({selected}, "previous", {})}) {
 			check(choice.state == YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable &&
 			      choice.candidates.size() == 1 && choice.streamKey.isEmpty(),
-			      "public, switched-key, missing or explicitly retired preferences require review");
+			      "unknown public, switched-key, missing or explicitly retired preferences require review");
+		}
+		for (const auto *privacy : {"public", "unlisted", "private"}) {
+			auto viewerEvent = selected;
+			viewerEvent["status"] = QJsonObject{{"lifeCycleStatus", "ready"}, {"privacyStatus", privacy}};
+			const auto choice = initial({viewerEvent}, "previous", id);
+			YouTubeBroadcastReview automatic;
+			const bool privateEvent = QString::fromLatin1(privacy) == QStringLiteral("private");
+			check(canSkipYouTubeViewerBroadcastSelection(choice, id) == privateEvent &&
+			      automatic.rememberAutomaticSelection(choice) == privateEvent &&
+			      automatic.matches(choice) == privateEvent,
+			      "only a sole private Viewer event on the saved key can bypass review");
+			const auto samePin = initial({viewerEvent}, id, id);
+			check(canSkipYouTubeViewerBroadcastSelection(samePin, id) == privateEvent,
+			      "a matching prepared pin cannot bypass Viewer visibility review");
+			if (privateEvent) {
+				auto changed = choice;
+				changed.broadcast["contentDetails"] = QJsonObject{{"boundStreamId", "stream-a"}, {"enableAutoStart", true}};
+				check(!automatic.matches(changed), "a Viewer event with changed Auto-start must be reviewed");
+				changed = choice;
+				changed.broadcast["status"] = QJsonObject{{"lifeCycleStatus", "ready"}, {"privacyStatus", "public"}};
+				check(!automatic.matches(changed), "a Viewer event that becomes public fails revalidation");
+			} else {
+				check(choice.state == YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable &&
+				      choice.candidates.size() == 1 && choice.streamKey.isEmpty(),
+				      "public and unlisted Viewer events are offered for review");
+			}
+			check(!canSkipYouTubeViewerBroadcastSelection(initial({viewerEvent, other}, {}, id), id) &&
+			      !canSkipYouTubeViewerBroadcastSelection(choice, "different"),
+			      "the Viewer shortcut never bypasses other candidates or an ID mismatch");
 		}
 		check(initial({foreign}, id, {}).state == YouTubeBroadcastSelectionState::Selected,
 		      "an exact prepared reservation proceeds to the saved visibility and binding check");
 		auto unready = other;
 		unready["contentDetails"] = QJsonObject{};
-		check(initial({selected, unready, selected}, {}, id).state == YouTubeBroadcastSelectionState::Selected &&
+		const auto incomplete = initial({selected, unready, selected}, {}, id);
+		YouTubeBroadcastReview reviewIncomplete;
+		check(incomplete.candidates.size() == 2 && incomplete.streamKey.isEmpty() &&
+		      reviewIncomplete.offer(incomplete.candidates, streams, "key-a").size() == 2 &&
+		      !reviewIncomplete.approve("other") && reviewIncomplete.approve(id) &&
 		      initial({selected, foreign}, {}, id).candidates.isEmpty(),
-		      "unbound events and duplicate pages do not add choices, contradictory copies block");
+		      "unbound events are visible but disabled, duplicate pages collapse and contradictions block");
 		auto blocked = other;
 		blocked["id"] = "blocked";
 		blocked["status"] = QJsonObject{{"lifeCycleStatus", "live"}, {"privacyStatus", "private"}};
 		auto secondLive = blocked;
 		secondLive["id"] = "also-live";
-		check(initial({selected, blocked, secondLive}, {}, id).state == YouTubeBroadcastSelectionState::Selected &&
-		      initial({blocked, secondLive}, {}, {}).candidates.isEmpty(),
-		      "conflicting live bindings never appear as usable choices");
+		const auto liveChoices = initial({selected, blocked, secondLive}, {}, id);
+		YouTubeBroadcastReview reviewLive;
+		check(liveChoices.streamKey.isEmpty() && reviewLive.offer(liveChoices.candidates, streams, "key-a").size() == 3 &&
+		      !reviewLive.approve("blocked") && !reviewLive.approve("also-live") && reviewLive.approve(id),
+		      "conflicting live bindings stay visible and cannot be approved");
+		for (bool shared : {false, true}) {
+			for (bool firstAuto : {false, true}) {
+				for (bool secondAuto : {false, true}) {
+					auto first = selected;
+					auto second = other;
+					first["contentDetails"] = QJsonObject{{"boundStreamId", "stream-a"}, {"enableAutoStart", firstAuto}};
+					second["contentDetails"] = QJsonObject{{"boundStreamId", shared ? "stream-a" : "stream-b"},
+									       {"enableAutoStart", secondAuto}};
+					for (const auto &events : {QJsonArray{first, second}, QJsonArray{second, first}}) {
+						const auto choice = initial(events, id, id);
+						check(choice.state == YouTubeBroadcastSelectionState::MultipleActiveBroadcasts &&
+						      choice.streamKey.isEmpty(), "two events always require an explicit choice");
+						for (const auto &row : choice.candidates) {
+							YouTubeBroadcastReview dialog;
+							const auto options = dialog.offer(choice.candidates, streams, "key-a");
+							const auto rowId = row.value("id").toString();
+							const bool conflict = shared && (rowId == id ? secondAuto : firstAuto);
+							check(options.size() == 2 && dialog.approve(rowId) == !conflict &&
+							      row.value("dskBlockReason").toInt() ==
+								      int(conflict ? YouTubeStreamConflict::AutoStart : YouTubeStreamConflict::None),
+							      "only safe events can be approved, independent of page order");
+						}
+					}
+				}
+			}
+		}
+		YouTubeStartPolicy obsNative;
+		obsNative.fixedHorizontal = true;
+		const auto nativeChoice = selectYouTubeStartCandidate({selected, other}, streams, "key-a",
+								      {}, {}, false, obsNative);
+		YouTubeBroadcastReview nativeReview;
+		const auto nativeRows = nativeReview.offer(nativeChoice.candidates, streams, "key-a");
+		check(nativeRows.size() == 2 && nativeReview.approve(id) && !nativeReview.approve("other"),
+		      "OBS native YouTube start offers only broadcasts on its fixed key for approval");
+
+		const YouTubeStartPolicy pair{true, "key-b"};
+		const auto pairChoice = selectYouTubeStartCandidate({selected}, streams, "key-a", {}, {}, false, pair);
+		check(pairChoice.state == YouTubeBroadcastSelectionState::Selected &&
+		      youtubeStartConflict({selected, blocked}, streams, pairChoice, "key-a", pair) == YouTubeStreamConflict::VerticalLive,
+		      "a live vertical conflict during recheck prevents either output from starting");
+		auto verticalAuto = other;
+		verticalAuto["contentDetails"] = QJsonObject{{"boundStreamId", "stream-b"}, {"enableAutoStart", true}};
+		const auto pairBlocked = selectYouTubeStartCandidate({selected, verticalAuto}, streams, "key-a", {}, {}, false, pair);
+		YouTubeBroadcastReview reviewPair;
+		const auto pairRows = reviewPair.offer(pairBlocked.candidates, streams, "key-a");
+		check(pairRows.size() == 2 && !reviewPair.approve(id) && !reviewPair.approve("other") &&
+		      pairRows.first().toObject().value("dskBlockReason").toInt() == int(YouTubeStreamConflict::VerticalAutoStart) &&
+		      pairRows.last().toObject().value("dskBlockReason").toInt() == int(YouTubeStreamConflict::WrongHorizontal),
+		      "paired outputs block competing vertical auto-start and never substitute a different horizontal key");
+		const YouTubeStartPolicy verticalOnly{true, "key-b", true};
+		check(pair.conflictsWithObsKey("key-b", "key-a") && verticalOnly.conflictsWithObsKey("key-b", "key-a") &&
+		      pair.conflictsWithObsKey("key-a", "key-a") && !pair.conflictsWithObsKey("key-c", "key-a") &&
+		      !pair.conflictsWithObsKey({}, "key-a") && !obsNative.conflictsWithObsKey("key-b", "key-a"),
+		      "OBS input conflicts include the vertical route even when Studio reports the horizontal binding");
+		for (const QString &horizontal : {QString(), QStringLiteral("key-a"), QStringLiteral("key-b")}) {
+			const auto direct = selectYouTubeStartCandidate({other}, streams, horizontal, {}, {}, false, verticalOnly);
+			check(direct.state == YouTubeBroadcastSelectionState::Selected && direct.streamKey == "key-b",
+			      "a vertical input bound directly works independently of a saved horizontal input");
+		}
+		const auto pairedVertical = selectYouTubeStartCandidate({selected}, streams, "key-a", {}, {}, false, verticalOnly);
+		YouTubeBroadcastReview pairedReview;
+		check(pairedReview.offer(pairedVertical.candidates, streams, "key-b").size() == 1 && pairedReview.approve(id),
+		      "the paired primary event remains available for explicit vertical-only selection");
+		const auto unrelated = selectYouTubeStartCandidate({selected}, streams, {}, {}, {}, false, verticalOnly);
+		check(unrelated.candidates.first().value("dskBlockReason").toInt() == int(YouTubeStreamConflict::WrongVertical),
+		      "an unrelated event cannot authorize a vertical stream");
+		const auto approvedBinding = youtubeBroadcastFingerprint(pairChoice);
+		auto liveEvent = selected;
+		liveEvent["status"] = QJsonObject{{"lifeCycleStatus", "live"}, {"privacyStatus", "private"}};
+		auto competingLive = liveEvent;
+		competingLive["id"] = "competing";
+		check(youtubeSendingConflict({competingLive}, streams, id, "key-a", pair) == YouTubeStreamConflict::Live &&
+		      youtubeSendingConflict({competingLive}, streams, id, "key-a", {}) == YouTubeStreamConflict::Live &&
+		      youtubeSendingConflict({verticalAuto}, streams, id, "key-a", pair) == YouTubeStreamConflict::VerticalAutoStart &&
+		      youtubeSendingConflict({blocked}, streams, id, {}, verticalOnly) == YouTubeStreamConflict::VerticalLive,
+		      "a missing approved event cannot delay stopping on a competing live or automatic input");
+		check(youtubeSendingConflict({}, streams, id, "key-a", pair) == YouTubeStreamConflict::None &&
+		      youtubeSendingConflict({liveEvent, verticalAuto}, streams, id, "key-a", {}) == YouTubeStreamConflict::None &&
+		      youtubeSendingConflict({competingLive}, streams, id, "key-a", verticalOnly) == YouTubeStreamConflict::None,
+		      "propagation retries ignore the approved event and inputs that are not sending");
+		check(youtubeStudioPollIntervalMs(true, YouTubeStudioInitialChecks, true) == 60000 &&
+		      youtubeStudioPollIntervalMs(false, 0, true) == 60000,
+		      "a prolonged token outage backs off for both automatic and manual Studio checks");
+		check(youtubeStudioPollIntervalMs(true, YouTubeStudioInitialChecks - 4) == 5000 &&
+		      youtubeStudioPollIntervalMs(true, YouTubeStudioInitialChecks - 5) == 30000 &&
+		      youtubeStudioPollIntervalMs(true, 0) == 30000 && youtubeStudioPollIntervalMs(false, 1) == 5000 &&
+		      youtubeStudioPollIntervalMs(false, 0) == 30000,
+		      "Studio checks slow down after five automatic or 24 manual checks");
+		for (bool dualOutput : {false, true}) {
+			auto automaticEvent = verticalAuto;
+			check(youtubeStudioStatus(automaticEvent, dualOutput).message == youtubeAutoStartEnabledText() &&
+			      youtubeStudioStatus(selected, dualOutput).state ==
+				      (dualOutput ? PlatformLiveState::RtmpSignalOnly : PlatformLiveState::NeedsManualStart),
+			      "only a manual single feed asks for a Studio start");
+			automaticEvent["status"] = QJsonObject{{"lifeCycleStatus", "liveStarting"}};
+			check(youtubeStudioStatus(automaticEvent, dualOutput).state == PlatformLiveState::LiveStarting,
+			      "an ongoing transition takes precedence over auto-start");
+			automaticEvent["status"] = liveEvent.value("status");
+			check(youtubeStudioStatus(automaticEvent, dualOutput).state == PlatformLiveState::Live &&
+			      youtubeStudioStatus(liveEvent, dualOutput).state == PlatformLiveState::Live,
+			      "a live event never requests a manual start");
+		}
+		const auto approvedSettings = youtubeApprovedSettingsFor(selected);
+		const auto approval = [&](const QJsonArray &events) { return checkYouTubeApproval(events, approvedSettings); };
+		check(approvedSettings.id == id && approval({selected, liveEvent}) == YouTubeApprovalCheck::Verified &&
+		      approval({other}) == YouTubeApprovalCheck::Incomplete && approval({}) == YouTubeApprovalCheck::Incomplete,
+		      "a lifecycle change or a missing event alone permits a bounded retry");
+		auto partial = liveEvent;
+		partial.remove("contentDetails");
+		check(approval({partial}) == YouTubeApprovalCheck::Incomplete &&
+		      approval({partial, selected}) == YouTubeApprovalCheck::Incomplete,
+		      "an incomplete status is neither proof of a change nor confirmation of live");
+		auto malformed = liveEvent;
+		malformed["status"] = QJsonObject{{"lifeCycleStatus", "live"}, {"privacyStatus", "unknown"}};
+		check(approval({malformed}) == YouTubeApprovalCheck::Incomplete,
+		      "a malformed privacy field cannot confirm a live broadcast or prove a change");
+		for (const auto &lifecycle : {"complete", "revoked"}) {
+			auto ended = partial;
+			ended["status"] = QJsonObject{{"lifeCycleStatus", lifecycle}};
+			check(approval({ended, selected}) == YouTubeApprovalCheck::Ended &&
+			      approval({selected, ended}) == YouTubeApprovalCheck::Ended,
+			      "a terminal lifecycle takes precedence over missing settings and stale copies");
+			ended["id"] = "other";
+			check(approval({selected, ended}) == YouTubeApprovalCheck::Verified,
+			      "an unrelated terminal event cannot stop the approved feed");
+		}
+		auto exposed = liveEvent;
+		exposed["status"] = QJsonObject{{"lifeCycleStatus", "live"}, {"privacyStatus", "public"}};
+		auto rebound = other;
+		rebound["id"] = id;
+		auto autoChanged = selected;
+		autoChanged["contentDetails"] = QJsonObject{{"boundStreamId", "stream-a"}, {"enableAutoStart", true}};
+		for (const auto &changed : {exposed, rebound, autoChanged})
+			check(approval({selected, changed}) == YouTubeApprovalCheck::Changed &&
+			      approval({changed, selected}) == YouTubeApprovalCheck::Changed,
+			      "either page with a conflicting copy must block propagation retries");
+		exposed.remove("contentDetails");
+		check(approval({exposed}) == YouTubeApprovalCheck::Changed,
+		      "missing details cannot conceal a known privacy change");
+		auto surviving = pair;
+		surviving.verticalKey.clear();
+		check(youtubeStartConflict({selected, blocked}, streams, pairChoice, "key-a", surviving) == YouTubeStreamConflict::None &&
+		      youtubeSendingConflict({verticalAuto}, streams, id, "key-a", surviving) == YouTubeStreamConflict::None &&
+		      youtubeSendingConflict({competingLive}, streams, id, "key-a", surviving) == YouTubeStreamConflict::Live,
+		      "after a terminal vertical stop only the surviving horizontal key is protected");
+		const auto recheck = [&](const QJsonObject &event) {
+			return selectYouTubeBroadcast({event}, streams, "key-a", id, YouTubeBroadcastSelectionMode::Preflight);
+		};
+		check(!approvedBinding.isEmpty() && approvedBinding == youtubeBroadcastFingerprint(recheck(liveEvent)) &&
+		      approvedBinding != youtubeBroadcastFingerprint(recheck(foreign)) &&
+		      approvedBinding != youtubeBroadcastFingerprint(recheck(other)),
+		      "Studio rechecks tolerate going live but reject changed visibility or a missing approved ID");
+		auto changedBinding = selected;
+		changedBinding["contentDetails"] = QJsonObject{{"boundStreamId", "stream-b"}, {"enableAutoStart", false}};
+		check(approvedBinding != youtubeBroadcastFingerprint(recheck(changedBinding)),
+		      "reconnecting cannot follow a new binding");
+		changedBinding["contentDetails"] = QJsonObject{{"boundStreamId", "stream-a"}, {"enableAutoStart", true}};
+		check(approvedBinding != youtubeBroadcastFingerprint(recheck(changedBinding)),
+		      "reconnecting cannot silently switch auto-start");
+		const auto reconnected = recheck(liveEvent);
+		check(youtubeStartConflict({liveEvent, verticalAuto}, streams, reconnected, "key-a", pair) ==
+			      YouTubeStreamConflict::VerticalAutoStart &&
+		      youtubeStartConflict({liveEvent, verticalAuto}, streams, reconnected, "key-a", verticalOnly) ==
+			      YouTubeStreamConflict::VerticalAutoStart,
+		      "a new automatic event on the vertical input is detected on both routes");
+		for (const auto conflict : {YouTubeStreamConflict::VerticalLive, YouTubeStreamConflict::VerticalAutoStart,
+					    YouTubeStreamConflict::VerticalUnverified}) {
+			const auto message = QStringLiteral("YouTube broadcast start blocked: input conflict. ") +
+					     youtubeConflictText(conflict);
+			check(userFacingYouTubePreflightWarningText(message).contains("vertical"),
+			      "the cause remains direction-specific after choosing a broadcast");
+		}
 		YouTubeBroadcastReview automatic;
 		const auto chosen = selectYouTubeBroadcast({selected}, streams, "key-a", {}, YouTubeBroadcastSelectionMode::Preflight);
-		check(automatic.rememberPrivate(chosen) && automatic.matches(chosen) && !automatic.confirmed(),
+		check(automatic.rememberAutomaticSelection(chosen) && automatic.matches(chosen) && !automatic.confirmed(),
 		      "remembering a private event does not grant explicit consent");
 		YouTubeBroadcastReview review;
 		auto waiting = selected;
@@ -1602,7 +1911,8 @@ void testYouTubeBroadcastSelection()
 							   YouTubeBroadcastSelectionMode::Preflight);
 		const auto alternatives = review.offer(pending.candidates, streams, "key-a");
 		check(pending.state == YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable &&
-		      pending.streamKey.isEmpty() && alternatives.size() == 1 && alternatives.first().toObject().value("id") == id &&
+		      pending.streamKey.isEmpty() && alternatives.size() == 2 && alternatives.first().toObject().contains("dskBlockReason") &&
+		      alternatives.last().toObject().value("id") == id &&
 		      !review.approve("waiting") && review.approve(id),
 		      "an unbound Viewer reservation keeps usable alternatives for explicit selection only");
 		auto decision = selectYouTubeBroadcast({selected}, streams, QStringLiteral("key-a"), {},
@@ -1658,9 +1968,9 @@ void testYouTubeBroadcastSelection()
 	const auto unbound = youtubeTestBroadcast(QStringLiteral("unbound"), {}, QStringLiteral("created"));
 	for (const auto &key : {QStringLiteral("key-a"), QStringLiteral("stale"), QString()}) {
 		selection = selectYouTubeBroadcast({unbound, publicBroadcast}, streams, key, {}, YouTubeBroadcastSelectionMode::Preflight);
-		check(selection.state == YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable &&
-			      selection.streamKey.isEmpty() && selection.candidates.size() == 1,
-		      "a public broadcast never replaces a private unbound event without confirmation");
+		check(selection.state == YouTubeBroadcastSelectionState::MultipleActiveBroadcasts &&
+			      selection.streamKey.isEmpty() && selection.candidates.size() == 2,
+		      "a created event remains visible alongside a ready event and neither is automatically selected");
 	}
 	check(!youtubeBroadcastIsPrivate(publicBroadcast) && !youtubeBroadcastIsPrivate(unbound),
 	      "an omitted or public visibility cannot be used for automatic completed-broadcast reuse");
@@ -1813,6 +2123,10 @@ void testYouTubeBroadcastSelection()
 	unresolved["contentDetails"] = QJsonObject{{"boundStreamId", "unknown-stream"}};
 	check(youtubeStreamConflict({selection.broadcast, unresolved}, inactiveDuplicateKeyStreams, selection) == Conflict::Unverified,
 	      "an unknown live binding cannot be assumed to use a different key");
+	unresolved["status"] = QJsonObject{{"lifeCycleStatus", "ready"}};
+	unresolved["contentDetails"] = QJsonObject{{"boundStreamId", "unknown-stream"}, {"enableAutoStart", true}};
+	check(youtubeStreamConflict({selection.broadcast, unresolved}, inactiveDuplicateKeyStreams, selection) == Conflict::Unverified,
+	      "missing stream data for an automatic event must block both inputs");
 	auto own = selection.broadcast;
 	own.insert("status", QJsonObject{{"lifeCycleStatus", "live"}});
 	auto ownDetails = own.value("contentDetails").toObject();
@@ -1859,6 +2173,27 @@ void testYouTubeBroadcastSelection()
 void testYouTubeArchiveRotationHelpers()
 {
 	using namespace dsk;
+
+	QTemporaryDir claims;
+	check(claims.isValid() && !claimYouTubeArchiveSplit(claims.path(), "event-a").isEmpty(), "first split claim");
+	check(claimYouTubeArchiveSplit(claims.path(), "event-a").isEmpty(), "split claim survives restart");
+	check(!claimYouTubeArchiveSplit(claims.path(), "event-b").isEmpty(), "new live event can split");
+	check(claimYouTubeArchiveSplit({}, "event-a").isEmpty(), "missing journal blocks insert");
+	QJsonObject frame{{"id", "next"}, {"status", QJsonObject{{"privacyStatus", "private"}, {"lifeCycleStatus", "ready"}}},
+			  {"contentDetails", QJsonObject{{"boundStreamId", "stream"}, {"enableAutoStart", false},
+					{"monitorStream", QJsonObject{{"enableMonitorStream", false}}}}}};
+	check(youtubeArchiveFrameMatches(frame, "next", "stream", "private"), "verified next archive");
+	check(!youtubeArchiveFrameMatches(frame, "other", "stream", "private"), "wrong archive ID");
+	check(!youtubeArchiveFrameMatches(frame, "next", "other", "private"), "wrong archive stream");
+	check(!youtubeArchiveFrameMatches(frame, "next", "stream", "public"), "archive privacy changed");
+	check(!youtubeArchiveFrameMatches(frame, "next", "stream"), "current frame must be live");
+	auto changedDetails = frame.value("contentDetails").toObject();
+	changedDetails.insert("enableAutoStart", true);
+	frame.insert("contentDetails", changedDetails);
+	check(!youtubeArchiveFrameMatches(frame, "next", "stream", "private"), "unexpected archive auto-start");
+	changedDetails.remove("enableAutoStart");
+	frame.insert("contentDetails", changedDetails);
+	check(!youtubeArchiveFrameMatches(frame, "next", "stream", "private"), "missing archive auto-start");
 
 	const qint64 startMs = 1'700'000'000'000LL;
 	const bool hadRotationOverride = qEnvironmentVariableIsSet("DSK_YOUTUBE_ARCHIVE_ROTATION_MINUTES");
@@ -2076,6 +2411,35 @@ void testYouTubeArchiveRotationHelpers()
 	check(!reusedDetails.value(QStringLiteral("enableAutoStart")).toBool(true) &&
 		      reusedDetails.value(QStringLiteral("enableAutoStop")).toBool(false),
 	      "YouTube zero-broadcast recovery keeps DSK in control of start and enables stop on RTMP end");
+}
+
+void testSharedReservationRecovery()
+{
+	using dsk::YouTubeStartReservation;
+	QTemporaryDir dir;
+	YouTubeStartReservation alias;
+	if (!dir.isValid() || !alias.open(dir.path(), "alias")) {
+		check(false, "open isolated reservation directory");
+		return;
+	}
+	const auto op = QUuid::createUuid().toString(QUuid::WithoutBraces).toLatin1();
+	const auto ownerName = YouTubeStartReservation::recordName("owner");
+	const QSet<QString> registered{ownerName};
+	QFile file(dir.filePath(ownerName));
+	for (const auto &bytes : {QByteArray("{"), QByteArray("{}"), QByteArray(R"({"select":false})"),
+				  QByteArray(R"({"operation":"invalid","id":"abcdefghijk"})"), QByteArray(1025, 'x')}) {
+		check(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size(), "write damaged owner record");
+		file.close();
+		check(alias.anotherTargetPending(op, registered), "unreadable owner state must preserve the shared journal");
+	}
+	check(file.remove(), "remove isolated damaged fixture");
+	YouTubeStartReservation owner;
+	check(owner.open(dir.path(), "owner") && owner.requireSelection(), "create selection marker");
+	check(!alias.anotherTargetPending(op, registered), "valid selection markers do not own a pending operation");
+	check(owner.begin(op, "input", "private"), "create pending reservation");
+	check(alias.anotherTargetPending(op, registered), "pending owner keeps the shared journal");
+	check(owner.confirm(op, "abcdefghijk") && !alias.anotherTargetPending(op, registered),
+	      "confirmed owner no longer needs the shared journal");
 }
 
 void testYouTubeStreamOptions()
@@ -2386,6 +2750,7 @@ int main(int argc, char **argv)
 	testSecretStoreHelpers();
 	testYouTubeBroadcastSelection();
 	testYouTubeArchiveRotationHelpers();
+	testSharedReservationRecovery();
 	testYouTubeStreamOptions();
 	testCommentViewerObsIntegrationContract();
 	testCommentViewerYouTubeBroadcastSelectionContract();

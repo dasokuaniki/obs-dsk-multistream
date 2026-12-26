@@ -7,6 +7,26 @@ file(READ "${SOURCE_ROOT}/src/ui/vertical-layout-editor.cpp" editor)
 file(READ "${SOURCE_ROOT}/src/core/e2e-auto-runner.cpp" e2e)
 file(READ "${SOURCE_ROOT}/scripts/run-obs-rtmp-e2e.ps1" e2e_script)
 
+# A rejected start must not transfer its waiting destinations to the next start.
+file(READ "${SOURCE_ROOT}/src/ui/stream-controls-dock.cpp" controls)
+string(FIND "${controls}" "manager_->expireUnconfirmedObsStart();" expire_on_timeout)
+string(FIND "${manager}" "if (!suppressNextObsAutoStart_ || obsStarting_ || obsStartHandled_ || obs_frontend_streaming_active())" preserve_slow_start)
+if(expire_on_timeout LESS 0 OR preserve_slow_start LESS 0)
+  message(FATAL_ERROR "Expire unconfirmed starts on timeout while retaining confirmed slow starts")
+endif()
+
+# Native OBS approval must also validate ordinary events before any settings write.
+string(FIND "${manager}" "if (session->youtubeNative && session->youtubePreflight &&" native_guard)
+string(FIND "${manager}" "findYouTubeArchiveSplit(youtubeReservationDirectory(), broadcastId)" archive_lookup)
+string(FIND "${manager}" "updateSelectedYouTubeSettings(targetId, sessionSerial" settings_write)
+if(native_guard LESS 0 OR NOT native_guard LESS archive_lookup OR NOT native_guard LESS settings_write)
+  message(FATAL_ERROR "Native YouTube preflight must precede archive recovery and settings updates")
+endif()
+string(FIND "${manager}" "session->youtubeNativePeers.removeAll(id)" cancel_peer)
+if(cancel_peer LESS 0)
+  message(FATAL_ERROR "Cancelled destinations must also be removed during native YouTube approval")
+endif()
+
 foreach(required IN ITEMS
   "obs_canvas_create_private(\"DSK Horizontal\", &info, DskPrivateCanvasFlags)"
   "if (group == EncoderGroup::DskHorizontal)\n\t\treturn obs_get_video();"

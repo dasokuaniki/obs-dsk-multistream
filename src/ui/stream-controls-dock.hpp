@@ -4,6 +4,7 @@
 #include "ui/visible-refresh-gate.hpp"
 
 #include <QHash>
+#include <QJsonArray>
 #include <QPointer>
 #include <QStringList>
 #include <QVector>
@@ -14,17 +15,20 @@ class QPushButton;
 class QLabel;
 class QCheckBox;
 class QToolButton;
-class QJsonArray;
-class QInputDialog;
+class QDialog;
 class QShowEvent;
 
 namespace dsk {
+
+class HttpClient;
 
 class StreamControlsDock : public QWidget {
 	Q_OBJECT
 
 public:
 	explicit StreamControlsDock(OutputManager *manager, QWidget *parent = nullptr);
+	void handleObsNativeShownChanged();
+	void handleObsNativeStreamingStarting();
 	void handleObsNativeStreamingStateChanged(bool active);
 	QPushButton *allToggleButton() const;
 
@@ -50,6 +54,7 @@ private:
 		quint64 selectionGeneration = 0;
 		QStringList labels;
 		QStringList ids;
+		QJsonArray broadcasts;
 	};
 
 	struct YouTubeBroadcastGenerationState {
@@ -80,6 +85,7 @@ private:
 	void setEmptyStateVisible(bool visible);
 	void requestStartTargets(const QVector<QString> &ids);
 	void handleStartEnabled();
+	void startObsNativeWithTargets(QVector<QString> ids);
 	void handleStopAll();
 	void beginObsNativeTransition(bool expectedActive);
 	bool isYouTubeBroadcastSessionCurrent(const YouTubeBroadcastSelectionRequest &request) const;
@@ -91,7 +97,8 @@ private:
 	QPointer<OutputManager> manager_;
 	QVBoxLayout *buttons_ = nullptr;
 	QPushButton *allToggle_ = nullptr;
-	QPointer<QInputDialog> youtubeBroadcastDialog_;
+	QPointer<QDialog> youtubeBroadcastDialog_;
+	HttpClient *thumbnailHttp_ = nullptr;
 	YouTubeBroadcastSelectionRequest activeYouTubeBroadcastSelection_;
 	QVector<YouTubeBroadcastSelectionRequest> pendingYouTubeBroadcastSelections_;
 	QHash<QString, YouTubeBroadcastGenerationState> youtubeBroadcastLatestGenerations_;

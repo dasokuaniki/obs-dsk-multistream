@@ -33,9 +33,9 @@ inline bool targetBlocksStartAll(const OutputTarget &target, const TargetRuntime
 	return target.enabled && target.startWithAll && busy;
 }
 
-inline bool obsNativeCanStartWithAll(bool available, bool active, bool transitioning)
+inline bool obsNativeCanStartWithAll(bool available, bool active, bool transitioning, bool included)
 {
-	return available && !active && !transitioning;
+	return included && available && !active && !transitioning;
 }
 
 inline bool obsNativeServiceConfigured(bool hasServiceName, bool hasAlternateName, bool hasServer, bool hasType)
@@ -43,9 +43,11 @@ inline bool obsNativeServiceConfigured(bool hasServiceName, bool hasAlternateNam
 	return hasServiceName || hasAlternateName || hasServer || hasType;
 }
 
-inline bool obsNativeRowAvailable(bool probeReady, bool serviceConfigured, bool active, bool transitioning)
+// A running OBS stream always stays visible so it can be stopped.
+inline bool obsNativeRowAvailable(bool probeReady, bool serviceConfigured, bool active, bool transitioning,
+				  bool shown)
 {
-	return active || transitioning || (probeReady && serviceConfigured);
+	return active || transitioning || (shown && probeReady && serviceConfigured);
 }
 
 inline AllControlState allControlState(int eligibleStartCount, bool startBlocked, bool startObsNative,
@@ -53,9 +55,9 @@ inline AllControlState allControlState(int eligibleStartCount, bool startBlocked
 				       bool obsNativeExpectedActive, bool hasRunningTarget, bool hasStoppingTarget)
 {
 	const bool startingObsNative = obsNativeTransitioning && obsNativeExpectedActive;
-	const bool stopMode = obsNativeActive || startingObsNative || hasRunningTarget || hasStoppingTarget;
+	const bool stopMode = obsNativeActive || obsNativeTransitioning || hasRunningTarget || hasStoppingTarget;
 	if (stopMode) {
-		const bool canStop = !startingObsNative && (obsNativeActive || hasRunningTarget);
+		const bool canStop = startingObsNative || (obsNativeActive && !obsNativeTransitioning) || hasRunningTarget;
 		return {true, canStop};
 	}
 	return {false, !startBlocked && (eligibleStartCount > 0 || startObsNative)};

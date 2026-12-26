@@ -49,10 +49,10 @@ OAuthProvider oauthProviderForAuthMode(TargetAuthMode mode)
 			"Twitch",
 			QUrl("https://id.twitch.tv/oauth2/authorize"),
 			QUrl("https://id.twitch.tv/oauth2/token"),
-			{"channel:read:stream_key"},
+			{"channel:read:stream_key", "channel:manage:broadcast"},
 			true,
-			"multistream",
-			{"channel:read:stream_key"},
+			"multistream-account",
+			{"channel:read:stream_key", "channel:manage:broadcast"},
 		};
 	}
 
@@ -77,10 +77,10 @@ OAuthProvider oauthProviderForAuthMode(TargetAuthMode mode)
 			"Kick",
 			QUrl("https://id.kick.com/oauth/authorize"),
 			QUrl("https://id.kick.com/oauth/token"),
-			{"user:read", "channel:read", "streamkey:read"},
+			{"user:read", "channel:read", "streamkey:read", "channel:write"},
 			true,
-			"multistream",
-			{"user:read", "channel:read", "streamkey:read"},
+			"multistream-account",
+			{"user:read", "channel:read", "streamkey:read", "channel:write"},
 		};
 	}
 
@@ -163,7 +163,7 @@ QUrl oauthPublisherRelayAuthorizeUrl(const OAuthProvider &provider, const QUrl &
 {
 	QUrl url = relayEndpoint(provider, QStringLiteral("authorize"));
 	QUrlQuery query;
-	query.addQueryItem(QStringLiteral("profile"), oauthPublisherRelayProfile(provider.authMode));
+	query.addQueryItem(QStringLiteral("profile"), provider.publisherRelayProfile);
 	query.addQueryItem(QStringLiteral("redirect_uri"), redirectUri.toString());
 	query.addQueryItem(QStringLiteral("state"), state);
 	query.addQueryItem(QStringLiteral("code_challenge"), codeChallenge);
@@ -179,7 +179,7 @@ QUrl oauthPublisherRelayTokenUrl(const OAuthProvider &provider)
 
 QString oauthValidatePublisherRelayTokenMetadata(const OAuthProvider &provider,
 						 const QJsonObject &response,
-						 QString *publicClientId)
+						 QString *publicClientId, bool allowMissingScope)
 {
 	if (publicClientId)
 		publicClientId->clear();
@@ -210,7 +210,8 @@ QString oauthValidatePublisherRelayTokenMetadata(const OAuthProvider &provider,
 		requiredScopes.insert(scope);
 	QSet<QString> missingScopes = requiredScopes;
 	missingScopes.subtract(returnedScopes);
-	if (!missingScopes.isEmpty())
+	// A renewed token keeps its original grant even when the scope check is unavailable.
+	if (!missingScopes.isEmpty() && !(allowMissingScope && returnedScopes.isEmpty()))
 		return QStringLiteral("OAuth login did not grant the required permission. Reconnect and approve the requested permission.");
 
 	if (publicClientId)
@@ -285,8 +286,13 @@ QString oauthSafeErrorDetail(const QByteArray &payload)
 	if (detail.isEmpty())
 		detail = QString::fromUtf8(boundedPayload);
 
-	detail.replace(QRegularExpression(QStringLiteral("(?i)(access_token|refresh_token|client_secret|stream_key|code)(\\s*[=:]\\s*|\\\"\\s*:\\s*\\\")[^\\s,}&\\\"]+")),
-		       QStringLiteral("\\1=[redacted]"));
+	// Stop at the first credential marker. A quoted or truncated value can
+	// contain spaces, escaped delimiters, or another credential.
+	static const QRegularExpression credential(QStringLiteral(
+		R"((?i)\bbearer\s+|(?:access_token|refresh_token|client_secret|stream_key|code)[\\"']*\s*[=:])"));
+	const auto match = credential.match(detail);
+	if (match.hasMatch())
+		detail = detail.left(match.capturedStart()) + QStringLiteral("[redacted]");
 	detail.replace(QRegularExpression(QStringLiteral("[\\x00-\\x1f\\x7f]+")), QStringLiteral(" "));
 	detail = detail.trimmed().left(500);
 	return detail.isEmpty() ? QStringLiteral("Provider rejected the request.") : detail;

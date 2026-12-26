@@ -3,6 +3,7 @@
 #include "core/oauth-provider.hpp"
 #include "core/secret-store.hpp"
 
+#include <utility>
 #include <QCryptographicHash>
 #include <QDesktopServices>
 #include <QJsonArray>
@@ -57,7 +58,7 @@ QJsonObject responseObject(const HttpResponse &response, QString *errorMessage)
 {
 	if (!response.transportError.isEmpty()) {
 		if (errorMessage)
-			*errorMessage = response.transportError;
+			*errorMessage = oauthSafeErrorDetail(response.transportError.toUtf8());
 		return {};
 	}
 	if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -238,14 +239,22 @@ void OAuthConnector::acceptCallbackConnection()
 	logInfo(QString("OAuth callback connection received: mode=%1").arg(targetAuthModeToString(authMode_)));
 	while (server_ && server_->hasPendingConnections()) {
 		QTcpSocket *socket = server_->nextPendingConnection();
-		if (socket)
-			handleCallbackSocket(socket);
+		if (!socket)
+			continue;
+		if (findChildren<QTcpSocket *>(QString(), Qt::FindDirectChildrenOnly).size() >= 8) {
+			socket->abort();
+			socket->deleteLater();
+			continue;
+		}
+		handleCallbackSocket(socket);
 	}
 }
 
 void OAuthConnector::handleCallbackSocket(QTcpSocket *socket)
 {
 	socket->setParent(this);
+	socket->setReadBufferSize(MaxCallbackRequestBytes + 1);
+	socket->setProperty("dskAttempt", state_);
 	connect(socket, &QTcpSocket::readyRead, this, [this, socket]() { processCallbackRequest(socket); });
 	connect(socket, &QTcpSocket::disconnected, socket, &QTcpSocket::deleteLater);
 
@@ -264,16 +273,18 @@ void OAuthConnector::processCallbackRequest(QTcpSocket *socket)
 {
 	if (!socket || socket->property("dskProcessed").toBool())
 		return;
+	if (!running_ || callbackHandled_ || state_.isEmpty() || socket->property("dskAttempt").toString() != state_) {
+		socket->disconnectFromHost();
+		return;
+	}
 	if (socket->bytesAvailable() <= 0)
 		return;
 
 	QByteArray request = socket->property("dskRequestBuffer").toByteArray();
-	request += socket->readAll();
+	request += socket->read(MaxCallbackRequestBytes + 1 - request.size());
 	if (request.size() > MaxCallbackRequestBytes) {
 		socket->setProperty("dskProcessed", true);
 		sendBrowserResponse(socket, QStringLiteral("DSK rejected an oversized OAuth callback."));
-		if (!callbackHandled_)
-			fail(QStringLiteral("OAuth callback request was too large."));
 		return;
 	}
 	socket->setProperty("dskRequestBuffer", request);
@@ -283,10 +294,8 @@ void OAuthConnector::processCallbackRequest(QTcpSocket *socket)
 	socket->setProperty("dskProcessed", true);
 	const QList<QByteArray> lines = request.split('\n');
 	const QList<QByteArray> parts = lines.value(0).trimmed().split(' ');
-	if (parts.size() < 2) {
+	if (parts.size() < 2 || parts.first() != "GET") {
 		sendBrowserResponse(socket, QStringLiteral("DSK did not receive a valid OAuth callback."));
-		if (!callbackHandled_)
-			fail(QStringLiteral("Invalid OAuth callback request."));
 		return;
 	}
 
@@ -301,22 +310,18 @@ void OAuthConnector::processCallbackRequest(QTcpSocket *socket)
 	const QString callbackState = query.queryItemValue("state");
 	const QString code = query.queryItemValue("code");
 	const QString error = query.queryItemValue("error");
-	const QString errorDescription = query.queryItemValue("error_description");
-
-	if (!error.isEmpty()) {
-		sendBrowserResponse(socket, QStringLiteral("Login was cancelled or rejected. You can close this tab."));
-		if (!callbackHandled_)
-			fail(errorDescription.isEmpty() ? QString("OAuth rejected the login: %1").arg(error)
-						       : QString("OAuth rejected the login: %1 (%2)").arg(error, errorDescription));
+	if (callbackState != state_ || query.allQueryItemValues("state").size() != 1) {
+		sendBrowserResponse(socket, QStringLiteral("DSK rejected this OAuth callback."));
 		return;
 	}
-	if (callbackState != state_ || code.isEmpty()) {
-		logError(QString("OAuth callback rejected: stateMatch=%1 codePresent=%2")
-				 .arg(callbackState == state_ ? QStringLiteral("true") : QStringLiteral("false"),
-				      code.isEmpty() ? QStringLiteral("false") : QStringLiteral("true")));
-		sendBrowserResponse(socket, QStringLiteral("DSK rejected this OAuth callback. You can close this tab."));
-		if (!callbackHandled_)
-			fail(QStringLiteral("OAuth callback state did not match."));
+	if (!error.isEmpty()) {
+		callbackHandled_ = true;
+		sendBrowserResponse(socket, QStringLiteral("Login was cancelled or rejected. You can close this tab."));
+		fail(QStringLiteral("OAuth login was cancelled or rejected."));
+		return;
+	}
+	if (code.isEmpty() || query.allQueryItemValues("code").size() != 1) {
+		sendBrowserResponse(socket, QStringLiteral("DSK rejected this OAuth callback."));
 		return;
 	}
 
@@ -509,6 +514,7 @@ void OAuthConnector::handleTwitchStreamKeyReply(HttpResponse response, const QSt
 	result.accountName = accountName;
 	result.serverUrl = QStringLiteral("rtmp://live.twitch.tv/app");
 	result.streamKey = streamKey;
+	result.refreshToken = refreshToken_;
 	reset();
 	emit finished(result);
 }
@@ -547,6 +553,7 @@ void OAuthConnector::handleKickChannelReply(HttpResponse response, const QString
 		result.accountName = QStringLiteral("Kick");
 	result.serverUrl = connection.serverUrl;
 	result.streamKey = connection.streamKey;
+	result.refreshToken = refreshToken_;
 	reset();
 	emit finished(result);
 }
@@ -659,6 +666,7 @@ void OAuthConnector::reset()
 	running_ = false;
 	refreshingYouTubeStreams_ = false;
 	youtubeTemplate_.reset();
+	thumbnailUpload_.reset();
 	if (timeout_)
 		timeout_->stop();
 	if (http_)

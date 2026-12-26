@@ -158,6 +158,13 @@ void testGetAndPost()
 	check(waitUntil([&postDone]() { return postDone; }), "POST callback completes");
 	check(postResponse.isSuccess(), "POST reports success");
 	check(postResponse.body == post.body, "POST response echoes request body");
+	post.deadline = QDeadlineTimer(0, Qt::PreciseTimer);
+	postDone = false;
+	client.send(post, [&](dsk::HttpResponse response) {
+		postResponse = std::move(response);
+		postDone = true;
+	});
+	check(waitUntil([&] { return postDone; }) && !postResponse.isSuccess(), "expired POST fails locally");
 	check(captured.size() == 2, "server captured two requests");
 	if (captured.size() == 2) {
 		check(captured[0].method == QByteArrayLiteral("GET"), "server captured GET method");
@@ -213,7 +220,7 @@ void testLiveRelay()
 	bool done = false;
 	dsk::HttpResponse response;
 	dsk::HttpRequest request;
-	request.url = QUrl(QStringLiteral("https://auth.dasoku.org/v1/ready?platform=kick&profile=multistream"));
+	request.url = QUrl(QStringLiteral("https://auth.dasoku.org/v1/ready?platform=kick&profile=multistream-account"));
 	client.send(request, [&done, &response](dsk::HttpResponse value) {
 		response = std::move(value);
 		done = true;
@@ -222,7 +229,7 @@ void testLiveRelay()
 	check(response.isSuccess(), "live HTTPS relay request succeeds");
 	const QJsonObject object = QJsonDocument::fromJson(response.body).object();
 	check(object.value(QStringLiteral("platform")).toString() == QStringLiteral("kick"), "live relay identifies Kick");
-	check(object.value(QStringLiteral("profile")).toString() == QStringLiteral("multistream"), "live relay identifies multistream profile");
+	check(object.value(QStringLiteral("profile")).toString() == QStringLiteral("multistream-account"), "live relay identifies the account profile");
 	check(object.value(QStringLiteral("ok")).toBool(), "live Kick relay is ready");
 }
 

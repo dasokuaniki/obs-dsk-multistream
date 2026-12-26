@@ -27,6 +27,9 @@ inline void logError(const QString &message)
 void logInfo(const QString &message);
 void logWarning(const QString &message);
 void logError(const QString &message);
+// Hides the secret part of RTMP URLs in lines OBS itself writes to its log.
+void hideRtmpUrlParamsInObsLog();
+void restoreObsLog();
 #endif
 
 } // namespace dsk

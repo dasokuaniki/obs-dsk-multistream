@@ -70,6 +70,29 @@ QString YouTubeStartReservation::recordName(const QString &targetId)
 	return QStringLiteral("start-v1-%1").arg(QString::fromLatin1(hash));
 }
 
+static QJsonObject readStartRecord(QFile &file)
+{
+	constexpr qint64 maxBytes = 1024;
+	if (!file.open(QIODevice::ReadOnly))
+		return {};
+	const auto bytes = file.read(maxBytes + 1);
+	if (file.error() != QFileDevice::NoError || bytes.size() > maxBytes || bytes.size() != file.size())
+		return {};
+	const auto record = QJsonDocument::fromJson(bytes).object();
+	if (record.contains(QStringLiteral("select")))
+		return record.size() == 1 && record.value(QStringLiteral("select")).toBool() ? record : QJsonObject{};
+	const auto expected = record.value(QStringLiteral("stream")).toString().toLatin1();
+	const auto id = record.value(QStringLiteral("id"));
+	const auto automatic = record.value(QStringLiteral("allowAutoStart"));
+	if ((!automatic.isUndefined() && !automatic.isBool()) || expected.size() != 64 ||
+	    QByteArray::fromHex(expected).toHex() != expected ||
+	    !validYouTubePrivacy(record.value(QStringLiteral("privacy")).toString()) ||
+	    QUuid::fromString(record.value(QStringLiteral("operation")).toString()).isNull() ||
+	    !id.isString() || (!id.toString().isEmpty() && !validYouTubeBroadcastId(id.toString())))
+		return {};
+	return record;
+}
+
 bool YouTubeStartReservation::open(const QString &directory, const QString &targetId)
 {
 	if (lock_ || targetId.isEmpty() || directory.isEmpty() || !QDir().mkpath(directory))
@@ -82,18 +105,8 @@ bool YouTubeStartReservation::open(const QString &directory, const QString &targ
 	QFile file(path_);
 	if (!file.exists())
 		return true;
-	if (!file.open(QIODevice::ReadOnly) || file.size() > 1024)
-		return false;
-	record_ = QJsonDocument::fromJson(file.readAll()).object();
-	if (record_.contains(QStringLiteral("select")))
-		return record_.size() == 1 && selectionRequired();
-	const auto expected = streamHash();
-	const auto id = record_.value(QStringLiteral("id"));
-	const auto automatic = record_.value(QStringLiteral("allowAutoStart"));
-	return (automatic.isUndefined() || automatic.isBool()) && expected.size() == 64 && QByteArray::fromHex(expected).toHex() == expected &&
-	       validYouTubePrivacy(record_.value(QStringLiteral("privacy")).toString()) &&
-	       !QUuid::fromString(record_.value(QStringLiteral("operation")).toString()).isNull() &&
-	       id.isString() && (id.toString().isEmpty() || validYouTubeBroadcastId(id.toString()));
+	record_ = readStartRecord(file);
+	return !record_.isEmpty();
 }
 
 bool YouTubeStartReservation::anotherTargetPending(const QByteArray &operation,
@@ -114,9 +127,9 @@ bool YouTubeStartReservation::anotherTargetPending(const QByteArray &operation,
 		QFile file(directory.filePath(name));
 		if (file.fileName() == path_)
 			continue;
-		if (!file.open(QIODevice::ReadOnly) || file.size() > 1024)
+		const auto record = readStartRecord(file);
+		if (record.isEmpty())
 			return true; // Cannot rule out a pending owner. Preserve the journal.
-		const auto record = QJsonDocument::fromJson(file.readAll()).object();
 		if (record.value(QStringLiteral("operation")).toString().toLatin1() == operation &&
 		    record.value(QStringLiteral("id")).toString().isEmpty()) {
 			const auto ownerProfile = record.value(QStringLiteral("profile")).toString();

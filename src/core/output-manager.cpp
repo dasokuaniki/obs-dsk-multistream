@@ -1,4 +1,5 @@
 #include "core/output-manager.hpp"
+#include "ui/localized-text.hpp"
 
 #include "core/comment-viewer-contract.hpp"
 #include "core/diagnostics.hpp"
@@ -14,6 +15,7 @@
 #include "compat/obs-canvas-reconfigure.hpp"
 #endif
 
+#include <atomic>
 #include <algorithm>
 #include <obs-frontend-api.h>
 #include <obs-module.h>
@@ -29,6 +31,7 @@
 #include <QPointer>
 #include <QDir>
 #include <QFileInfo>
+#include <QFile>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QStringList>
@@ -141,6 +144,58 @@ bool isOrMigratePluginOwnedVerticalCanvas(obs_canvas_t *canvas)
 } // namespace
 
 struct OutputManager::Session {
+	struct NativeReconnectObserver {
+		NativeReconnectObserver(OutputManager *manager, obs_output_t *output, const QString &id, quint64 serial)
+			: manager(manager), output(output), id(id), serial(serial)
+		{
+			auto *handler = obs_output_get_signal_handler(output);
+			signal_handler_connect(handler, "reconnect", reconnect, this);
+			signal_handler_connect(handler, "reconnect_success", reconnected, this);
+		}
+
+		~NativeReconnectObserver()
+		{
+			// Disconnect waits for an in-flight libobs signal callback.
+			auto *handler = obs_output_get_signal_handler(output);
+			signal_handler_disconnect(handler, "reconnect", reconnect, this);
+			signal_handler_disconnect(handler, "reconnect_success", reconnected, this);
+			obs_output_release(output);
+		}
+
+		static void reconnect(void *data, calldata_t *)
+		{
+			static_cast<NativeReconnectObserver *>(data)->post(false);
+		}
+
+		static void reconnected(void *data, calldata_t *)
+		{
+			static_cast<NativeReconnectObserver *>(data)->post(true);
+		}
+
+		void post(bool connected)
+		{
+			// Capture the session identity. The observer can be destroyed before
+			// the queued delivery runs on the manager thread.
+			const auto epoch = ++signalEpoch;
+			QMetaObject::invokeMethod(manager, [manager = manager, id = id, serial = serial, connected, epoch]() {
+				manager->handleObsYouTubeReconnect(id, serial, connected, epoch);
+			}, Qt::QueuedConnection);
+		}
+
+		OutputManager *const manager;
+		obs_output_t *const output;
+		const QString id;
+		const quint64 serial;
+		std::atomic<quint64> signalEpoch{0};
+		quint64 handledEpoch = 0;
+	};
+
+	std::unique_ptr<NativeReconnectObserver> nativeReconnect;
+	bool nativeReconnectPending() const
+	{
+		return nativeReconnect && nativeReconnect->handledEpoch != nativeReconnect->signalEpoch.load();
+	}
+
 	quint64 serial = 0;
 	QString targetId;
 	obs_output_t *output = nullptr;
@@ -149,6 +204,7 @@ struct OutputManager::Session {
 	QString sharedEncoderKey;
 	QString youtubeResolvedStreamKey;
 	QString youtubeAccessToken;
+	QJsonObject youtubeRequestedSettings;
 	qint64 youtubeAccessTokenExpiresAtMs = 0;
 	qint64 youtubeSignalActiveAtMs = 0;
 	qint64 youtubeAutoStartWaitingSinceMs = 0;
@@ -157,13 +213,26 @@ struct OutputManager::Session {
 	int youtubeTransientRetryCount = 0;
 	bool youtubeOperationInFlight = false;
 	bool youtubeAuthRefreshRetried = false;
+	bool youtubeStudioAuthRefreshRetried = false;
+	int youtubeStudioRefreshFailures = 0;
+	int youtubeStudioStatusFailures = 0;
 	bool youtubePreflight = false;
+	bool youtubeNative = false;
+	bool youtubeNativeRequested = false;
+	quint64 youtubeNativeReviewGeneration = 0;
+	QVector<QString> youtubeNativePeers;
+	YouTubeStartPolicy youtubeStartPolicy;
+	QByteArray youtubeStudioFingerprint;
+	YouTubeApprovedSettings youtubeApprovedSettings;
+	bool youtubeRecheckPending = false;
 	std::unique_ptr<YouTubeStartReservation> youtubeReservation;
 	bool youtubeCommentViewerSelectionChecked = false;
 	bool youtubeAwaitingSelection = false;
 	YouTubeBroadcastReview youtubeReview;
 	QString youtubeStopReason;
 	QString youtubeViewerBroadcastId;
+	QString youtubeViewerNotificationSessionId;
+	QSet<QString> youtubeViewerNotifications;
 	bool youtubeCompletedReuseLookup = false;
 	QJsonObject youtubeRotationCurrentBroadcast;
 	QString youtubeRotationCurrentBroadcastId;
@@ -171,6 +240,9 @@ struct OutputManager::Session {
 	QString youtubeRotationNextBroadcastId;
 	int youtubeRotationNextPart = 2;
 	int youtubeRotationPolls = 0;
+	int youtubeRotationRetries = 0;
+	bool youtubeRotationInsertSent = false;
+	QString youtubeRotationClaim;
 	quint64 youtubeRotationTimerGeneration = 0;
 	bool youtubeRotationCurrentCompleted = false;
 	bool pendingRelease = false;
@@ -200,6 +272,9 @@ static void copyTargetFields(OutputTarget &to, const OutputTarget &from, bool co
 	to.oauthRefreshToken = from.oauthRefreshToken;
 	to.oauthRefreshTokenRef = from.oauthRefreshTokenRef;
 	to.serverUrl = from.serverUrl;
+	to.serverParams = from.serverParams;
+	to.recoveryServerUrl = from.recoveryServerUrl;
+	to.recoveryVerticalServer = from.recoveryVerticalServer;
 	to.streamKey = from.streamKey;
 	to.youtubeDualOutput = from.youtubeDualOutput;
 	to.youtubeVerticalServer = from.youtubeVerticalServer;
@@ -309,18 +384,6 @@ static bool isFfmpegNvencEncoder(const QString &encoderId)
 	return encoderId == QStringLiteral("ffmpeg_nvenc") || encoderId == QStringLiteral("ffmpeg_hevc_nvenc");
 }
 
-static void ensureCredentialRefs(OutputTarget &target)
-{
-	if (!target.streamKey.isEmpty() && target.authCredentialRef.isEmpty())
-		target.authCredentialRef = SecretStore::streamKeyCredentialRef(target.id);
-	if (!target.youtubeVerticalKey.isEmpty() && target.youtubeVerticalKeyRef.isEmpty())
-		target.youtubeVerticalKeyRef = SecretStore::streamKeyCredentialRef(target.id + QStringLiteral("-youtube-vertical"));
-	if (!target.oauthClientSecret.isEmpty() && target.oauthClientSecretRef.isEmpty())
-		target.oauthClientSecretRef = SecretStore::oauthClientSecretCredentialRef(target.id);
-	if (!target.oauthRefreshToken.isEmpty() && target.oauthRefreshTokenRef.isEmpty())
-		target.oauthRefreshTokenRef = SecretStore::oauthRefreshTokenCredentialRef(target.id);
-}
-
 static bool stageCredentialForReassignedTarget(QString &secret, QString &credentialRef,
 					       const QString &replacementRef, QString *warning)
 {
@@ -368,13 +431,41 @@ static QStringList deleteUnreferencedTargetSecrets(const OutputTarget &target,
 						    const QVector<OutputTarget> &remainingTargets)
 {
 	QStringList failures;
+	// Legacy names may be referenced by another OBS profile.
+	const SettingsStore store;
+	if (!store.validReferences(target))
+		return failures;
 	QSet<QString> retainedRefs;
 	for (const auto &remaining : remainingTargets)
 		retainedRefs.unite(credentialRefsForTarget(remaining));
 
+	// The previous settings revision must retain the credentials it refers to.
+	// A later save or explicit complete removal can supersede that revision.
+	QFile backup(store.settingsPath() + ".bak");
+	if (backup.exists()) {
+		constexpr qint64 MaxBackupBytes = 8 * 1024 * 1024;
+		if (!backup.open(QIODevice::ReadOnly))
+			return failures;
+		const auto bytes = backup.read(MaxBackupBytes + 1);
+		QJsonParseError parseError;
+		const auto saved = QJsonDocument::fromJson(bytes, &parseError);
+		if (bytes.size() > MaxBackupBytes || parseError.error != QJsonParseError::NoError || !saved.isObject())
+			return failures;
+		for (const auto &value : saved.object().value("targets").toArray()) {
+			const auto row = value.toObject();
+			for (const auto &field : {"authCredentialRef", "youtubeVerticalKeyRef", "oauthClientSecretRef", "oauthRefreshTokenRef"})
+				retainedRefs.insert(row.value(field).toString());
+		}
+	}
+
 	SecretStore secrets;
 	for (const QString &ref : credentialRefsForTarget(target)) {
-		if (retainedRefs.contains(ref))
+		const auto scoped = store.credentialId(target.id);
+		if (retainedRefs.contains(ref) ||
+		    (ref != SecretStore::streamKeyCredentialRef(scoped) &&
+		     ref != SecretStore::streamKeyCredentialRef(scoped + "-youtube-vertical") &&
+		     ref != SecretStore::oauthClientSecretCredentialRef(scoped) &&
+		     ref != SecretStore::oauthRefreshTokenCredentialRef(scoped)))
 			continue;
 		if (!SecretStore::isOwnedCredentialRef(ref)) {
 			logWarning(QStringLiteral("Refusing to delete a credential outside the DSK namespace."));
@@ -545,24 +636,21 @@ static QString broadcastIdForLog(const QString &broadcastId)
 static QString platformHttpError(const HttpResponse &response)
 {
 	if (!response.transportError.isEmpty())
-		return response.transportError;
+		return oauthSafeErrorDetail(response.transportError.toUtf8());
 	if (response.statusCode >= 200 && response.statusCode < 300)
 		return {};
 
 	// Provider error bodies are untrusted and may echo OAuth credentials. Reuse
 	// the bounded redaction path used by the login flow before the detail can be
 	// shown in the UI or written to the OBS log.
-	QString detail = stripHtml(oauthSafeErrorDetail(response.body));
-	const QStringList reasons = youtubeApiErrorReasons(response);
+	// Keep raw reason fields confined to classification. Appending them here
+	// would reintroduce values removed by oauthSafeErrorDetail.
+	const QString detail = stripHtml(oauthSafeErrorDetail(response.body));
 
 	if (isQuotaExceededText(detail) ||
 	    youtubeApiErrorHasAnyReason(response, {"quotaExceeded", "dailyLimitExceeded", "dailyLimitExceededUnreg"})) {
 		return QStringLiteral(
 			"YouTube API quota exceeded. RTMP is connected, but DSK cannot switch the YouTube broadcast from preparing to live until quota resets. Enable Auto-start in YouTube Studio or retry with a Google Cloud project that still has quota.");
-	}
-	if (!reasons.isEmpty()) {
-		const QString reasonDetail = reasons.join(QStringLiteral(", "));
-		detail = detail.isEmpty() ? reasonDetail : QStringLiteral("%1 [%2]").arg(detail, reasonDetail);
 	}
 
 	const QString status = response.statusCode > 0 ? QStringLiteral("HTTP %1").arg(response.statusCode)
@@ -798,7 +886,7 @@ void OutputManager::loadSettingsFromCurrentProfile()
 		target.sceneRoutes = std::move(cleanRoutes);
 		// Any legacy plaintext secret must be rewritten even when an older file
 		// already contains a credential reference.
-		if (!target.streamKey.isEmpty() || !target.oauthClientSecret.isEmpty() ||
+		if (!target.streamKey.isEmpty() || !target.youtubeVerticalKey.isEmpty() || !target.oauthClientSecret.isEmpty() ||
 		    !target.oauthRefreshToken.isEmpty())
 			migratedTargets = true;
 	}
@@ -862,6 +950,8 @@ void OutputManager::loadSettingsFromCurrentProfile()
 				if (OutputTarget *target = findTarget(migration.newId)) {
 					if (migration.previous.streamKey.isEmpty())
 						target->streamKey.clear();
+					if (migration.previous.youtubeVerticalKey.isEmpty())
+						target->youtubeVerticalKey.clear();
 					if (migration.previous.oauthClientSecret.isEmpty())
 						target->oauthClientSecret.clear();
 					if (migration.previous.oauthRefreshToken.isEmpty())
@@ -876,17 +966,8 @@ void OutputManager::loadSettingsFromCurrentProfile()
 							.arg(cleanupFailures.join(QStringLiteral(", "))));
 			}
 		} else {
-			for (const auto &migration : duplicateCredentialMigrations) {
-				if (OutputTarget *target = findTarget(migration.newId)) {
-					target->authCredentialRef = migration.previous.authCredentialRef;
-				target->youtubeVerticalKeyRef = migration.previous.youtubeVerticalKeyRef;
-					target->oauthClientSecretRef = migration.previous.oauthClientSecretRef;
-					target->oauthRefreshTokenRef = migration.previous.oauthRefreshTokenRef;
-					target->streamKey = migration.previous.streamKey;
-					target->oauthClientSecret = migration.previous.oauthClientSecret;
-					target->oauthRefreshToken = migration.previous.oauthRefreshToken;
-				}
-			}
+			// A publisher migration may have captured credentials staged for a new ID.
+			// Roll it back first so the original references and values win.
 			for (const auto &previous : publisherManagedCredentialMigrations) {
 				if (OutputTarget *target = findTarget(previous.id)) {
 					target->oauthClientId = previous.oauthClientId;
@@ -894,6 +975,18 @@ void OutputManager::loadSettingsFromCurrentProfile()
 					target->oauthClientSecretRef = previous.oauthClientSecretRef;
 					target->oauthRefreshToken = previous.oauthRefreshToken;
 					target->oauthRefreshTokenRef = previous.oauthRefreshTokenRef;
+				}
+			}
+			for (const auto &migration : duplicateCredentialMigrations) {
+				if (OutputTarget *target = findTarget(migration.newId)) {
+					target->authCredentialRef = migration.previous.authCredentialRef;
+					target->youtubeVerticalKeyRef = migration.previous.youtubeVerticalKeyRef;
+					target->oauthClientSecretRef = migration.previous.oauthClientSecretRef;
+					target->oauthRefreshTokenRef = migration.previous.oauthRefreshTokenRef;
+					target->streamKey = migration.previous.streamKey;
+					target->youtubeVerticalKey = migration.previous.youtubeVerticalKey;
+					target->oauthClientSecret = migration.previous.oauthClientSecret;
+					target->oauthRefreshToken = migration.previous.oauthRefreshToken;
 				}
 			}
 		}
@@ -931,6 +1024,7 @@ void OutputManager::releaseAllSharedEncoders()
 
 void OutputManager::reloadForCurrentProfile()
 {
+	++titleContextRevision_;
 	pendingProgramStarts_.clear();
 	if (shuttingDown_ || unloadPrepared_)
 		return;
@@ -977,6 +1071,11 @@ void OutputManager::reloadForCurrentProfile()
 	persistedHorizontalScenes_.clear();
 	persistedActiveHorizontalSceneId_.clear();
 	horizontalFollowObsScene_ = false;
+	++obsStreamingGeneration_;
+	obsStartHandled_ = false;
+	obsStarting_ = false;
+	cancelPendingObsStart_ = false;
+	pendingProgramStarts_.clear();
 	suppressNextObsAutoStart_ = false;
 	suppressNextObsAutoStop_ = false;
 	suppressObsAutoStartUntilMs_ = 0;
@@ -1260,7 +1359,7 @@ bool OutputManager::moveTarget(const QString &id, int direction)
 
 bool OutputManager::mutateTargetForUi(const QString &id, const std::function<void(OutputTarget &)> &mutator)
 {
-	pendingProgramStarts_.removeAll(id);
+	cancelPendingTargetStart(id);
 	OutputTarget *target = findTarget(id);
 	if (!target)
 		return false;
@@ -1279,6 +1378,7 @@ bool OutputManager::mutateTargetForUi(const QString &id, const std::function<voi
 	OutputTarget previous;
 	copyTargetFields(previous, *target);
 	logInfo(QString("Applying target UI edit: %1").arg(id));
+	++titleContextRevision_;
 	mutator(*target);
 	target->id = previous.id;
 	target->state = previous.state;
@@ -1305,7 +1405,7 @@ bool OutputManager::mutateTargetForUi(const QString &id, const std::function<voi
 
 void OutputManager::removeTarget(const QString &id)
 {
-	pendingProgramStarts_.removeAll(id);
+	cancelPendingTargetStart(id);
 	if (!findTarget(id) || pendingPersistentRemovalIds_.contains(id))
 		return;
 	if (runtimeTargetIds_.contains(id)) {
@@ -1313,6 +1413,7 @@ void OutputManager::removeTarget(const QString &id)
 		return;
 	}
 
+	++titleContextRevision_;
 	if (sessionForTarget(id) || sessionForTarget(youtubeVerticalOutputId(id))) {
 		pendingPersistentRemovalIds_.insert(id);
 		emit statusMessage(QStringLiteral("Stopping target before removal."));
@@ -1328,7 +1429,7 @@ void OutputManager::setTargetEnabled(const QString &id, bool enabled)
 	if (!target || target->enabled == enabled)
 		return;
 
-	pendingProgramStarts_.removeAll(id);
+	cancelPendingTargetStart(id);
 	const bool previousEnabled = target->enabled;
 	target->enabled = enabled;
 	if (!runtimeTargetIds_.contains(id) && !save()) {
@@ -1465,7 +1566,7 @@ static OutputTarget selectedYouTubeVerticalRoute(const OutputTarget &target)
 
 bool OutputManager::startTarget(const QString &id)
 {
-	pendingProgramStarts_.removeAll(id);
+	cancelPendingTargetStart(id);
 	OutputTarget *target = findTarget(id);
 	if (!target || !target->youtubeDualOutput)
 		return startSingleTarget(id);
@@ -1478,32 +1579,154 @@ bool OutputManager::startTarget(const QString &id)
 	runtimeStatuses_.remove(previousId);
 	youtubeVerticalOutputs_.remove(id);
 
-	if (!hydrateTargetSecrets(*target) || !validateTarget(*target))
-		return false;
-
-	OutputTarget vertical = selectedYouTubeVerticalRoute(*target);
-	vertical.id = newTargetId();
-	vertical.name += QStringLiteral(" (9:16)");
-
-	if (!hydrateTargetSecrets(vertical) || !validateTarget(vertical)) {
-		runtimeStatuses_.remove(vertical.id);
-		return setTargetError(*target, QStringLiteral("9:16: %1").arg(vertical.lastError));
-	}
-	if (vertical.streamKey.trimmed() == target->streamKey.trimmed())
-		return setTargetError(*target, QStringLiteral("Could not load two different YouTube stream keys."));
-
-	const QString verticalId = vertical.id;
-	youtubeVerticalOutputs_.insert(id, std::move(vertical));
-	if (!startSingleTarget(id))
-		return false;
-	if (!startSingleTarget(verticalId)) {
-		stopSingleTarget(id);
-		return false;
-	}
-	return true;
+	return startSingleTarget(id);
 }
 
-bool OutputManager::startSingleTarget(const QString &id)
+static bool isYouTubeRtmpServer(const QString &server)
+{
+	const QUrl endpoint(server, QUrl::StrictMode);
+	return endpoint.scheme() == QStringLiteral("rtmp") &&
+	       (endpoint.host() == QStringLiteral("a.rtmp.youtube.com") ||
+		endpoint.host() == QStringLiteral("b.rtmp.youtube.com"));
+}
+
+static QString obsNativeYouTubeKey(bool manualOnly = true)
+{
+	auto *service = obs_frontend_get_streaming_service();
+	if (!service)
+		return {};
+	const auto type = QByteArray(obs_service_get_id(service));
+	auto *settings = obs_service_get_settings(service);
+	const QString server = QString::fromUtf8(obs_data_get_string(settings, "server")).trimmed();
+	const QString serviceName = QString::fromUtf8(obs_data_get_string(settings, "service"));
+	const QString key = QString::fromUtf8(obs_data_get_string(settings, "key")).trimmed();
+	obs_data_release(settings);
+	if (type == "rtmp_custom" && server.startsWith(QStringLiteral("rtmps://"), Qt::CaseInsensitive) &&
+	    validYouTubeDualServer(server))
+		return key;
+	if (!manualOnly && type == "rtmp_custom" && isYouTubeRtmpServer(server))
+		return key;
+	if (!manualOnly && type == "rtmp_common" && serviceName.startsWith(QStringLiteral("YouTube"), Qt::CaseInsensitive))
+		return key;
+	return {};
+}
+
+static bool usesYouTubeIngest(const OutputTarget &target)
+{
+	if (isYouTubeTarget(target))
+		return true;
+	if (target.serverUrl.startsWith(QStringLiteral("rtmps://"), Qt::CaseInsensitive) &&
+	    validYouTubeDualServer(target.serverUrl))
+		return true;
+	return isYouTubeRtmpServer(target.serverUrl);
+}
+
+QString OutputManager::obsYouTubePreflightTarget() const
+{
+	for (const auto *session : sessions_) {
+		if (session->youtubeNative && session->youtubePreflight)
+			return session->targetId;
+	}
+	return {};
+}
+
+TargetRuntimeStatus OutputManager::obsYouTubeRuntimeStatus() const
+{
+	for (const auto *session : sessions_) {
+		if (session->youtubeNativeRequested)
+			return singleRuntimeStatus(session->targetId);
+	}
+	return {};
+}
+
+QVector<QString> OutputManager::obsYouTubePeerIds(const QVector<QString> &peers) const
+{
+	QVector<QString> otherPeers;
+	for (const auto &id : peers) {
+		const auto *peer = findTarget(id);
+		if (peer && !usesYouTubeIngest(*peer))
+			otherPeers.push_back(id);
+	}
+	return otherPeers;
+}
+
+static bool obsYouTubeDelayDisabled()
+{
+	auto *config = obs_frontend_get_profile_config();
+	return config && (!config_get_bool(config, "Output", "DelayEnable") ||
+			  config_get_int(config, "Output", "DelaySec") <= 0);
+}
+
+QString OutputManager::obsYouTubeLinkedTarget() const
+{
+	const QString key = obsNativeYouTubeKey();
+	if (key.isEmpty() || !obsYouTubeDelayDisabled())
+		return {};
+	QString match;
+	for (const auto &target : targets_) {
+		if (!target.enabled || !isYouTubeTarget(target) || target.authMode != TargetAuthMode::YouTubeOAuth ||
+		    usesSavedYouTubeVerticalOutput(target) || !store_.validReferences(target))
+			continue;
+		QString candidate = target.streamKey;
+		if (!target.authCredentialRef.isEmpty() && !SecretStore().readSecret(target.authCredentialRef, &candidate))
+			continue;
+		if (candidate.trimmed() != key)
+			continue;
+		if (!match.isEmpty())
+			return {};
+		match = target.id;
+	}
+	const auto *target = findTarget(match);
+	if (!target || !wantsObsProgramEncoder(*target) || target->youtubeBroadcastMode == YouTubeBroadcastMode::ArchiveRotation)
+		return {};
+	return match;
+}
+
+QVector<QString> OutputManager::withoutObsYouTubeKey(const QVector<QString> &ids) const
+{
+	const QString key = obsNativeYouTubeKey(false);
+	if (key.isEmpty())
+		return ids;
+	const auto uses = [&key](const QString &ref, QString value) {
+		if (value.isEmpty() && !ref.isEmpty())
+			SecretStore().readSecret(ref, &value);
+		return value.trimmed() == key;
+	};
+	QVector<QString> others;
+	for (const auto &id : ids) {
+		const auto *target = findTarget(id);
+		if (target && usesYouTubeIngest(*target) && store_.validReferences(*target) &&
+		    (uses(target->authCredentialRef, target->streamKey) ||
+		     ((target->youtubeDualOutput || usesSavedYouTubeVerticalOutput(*target)) &&
+		      uses(target->youtubeVerticalKeyRef, target->youtubeVerticalKey))))
+			continue;
+		others.push_back(id);
+	}
+	return others;
+}
+
+bool OutputManager::startObsYouTube(const QVector<QString> &peers)
+{
+	if (shuttingDown_ || unloadPrepared_ || obsStarting_ || obs_frontend_streaming_active())
+		return false;
+	const QString match = obsYouTubeLinkedTarget();
+	if (match.isEmpty())
+		return false;
+	for (const auto *session : sessions_) {
+		const auto *target = findTarget(session->targetId);
+		if (target && usesYouTubeIngest(*target)) {
+			emit obsYouTubeStartBlocked("Controls.ObsYouTubeBusy", QStringLiteral("YouTube is already preparing, sending, or stopping."));
+			return false;
+		}
+	}
+
+	const auto otherPeers = obsYouTubePeerIds(peers);
+	runtimeStatuses_.remove(youtubeVerticalOutputId(match));
+	youtubeVerticalOutputs_.remove(match);
+	return startSingleTarget(match, &otherPeers);
+}
+
+bool OutputManager::startSingleTarget(const QString &id, const QVector<QString> *obsPeers)
 {
 	OutputTarget *target = findTarget(id);
 	if (!target)
@@ -1536,31 +1759,36 @@ bool OutputManager::startSingleTarget(const QString &id)
 	if (!runtimeTargetIds_.contains(id))
 		emit targetsChanged();
 
-	const bool savedVertical = usesSavedYouTubeVerticalOutput(*target);
-	if (savedVertical || usesSavedYouTubeHorizontalOutput(*target)) {
-		if (!validateTarget(*target))
-			return false;
-		OutputTarget output = savedVertical ? selectedYouTubeVerticalRoute(*target) : *target;
-		output.authMode = TargetAuthMode::ManualRtmp;
-		if (!hydrateTargetSecrets(output) || !startIndependentTarget(output))
-			return setTargetError(*target, output.lastError);
-		emit targetsChanged();
-		return true;
-	}
-
+	if (youtubeDualParentId(id).isEmpty() && !store_.validReferences(*target))
+		return setTargetError(*target, QStringLiteral("Saved credentials do not match this profile or output."));
 	if (!hydrateTargetSecrets(*target)) {
 		if (!runtimeTargetIds_.contains(id))
 			emit targetsChanged();
 		return false;
 	}
+	// Do not start a feed or query a reservation for a disconnected account.
+	if (target->authMode == TargetAuthMode::YouTubeOAuth && target->oauthRefreshToken.trimmed().isEmpty())
+		return setTargetError(*target, localizedText("Controls.LoginAgain", "Log in to YouTube again."));
 	if (!validateTarget(*target)) {
 		if (!runtimeTargetIds_.contains(id))
 			emit targetsChanged();
 		return false;
 	}
 
-	const bool ok = isYouTubeTarget(*target) && target->authMode == TargetAuthMode::YouTubeOAuth && !target->youtubeDualOutput
-				? beginYouTubeStartPreflight(*target)
+	if (!obsPeers && usesYouTubeIngest(*target) && youtubeDualParentId(id).isEmpty()) {
+		for (const auto *session : sessions_) {
+			if (session->youtubeNative)
+				return setTargetError(*target, QStringLiteral("YouTube is managed by the OBS native stream."));
+		}
+		if (obs_frontend_streaming_active() || obsStarting_) {
+			const QString nativeKey = obsNativeYouTubeKey(false);
+			if (!nativeKey.isEmpty() && nativeKey == target->streamKey.trimmed())
+				return setTargetError(*target, QStringLiteral("The OBS native stream is already using this YouTube key."));
+		}
+	}
+
+	const bool ok = isYouTubeTarget(*target) && target->authMode == TargetAuthMode::YouTubeOAuth
+				? beginYouTubeStartPreflight(*target, obsPeers)
 				: startIndependentTarget(*target);
 
 	if (!runtimeTargetIds_.contains(id))
@@ -1581,7 +1809,7 @@ uint32_t OutputManager::delayedStopSecondsForTarget(const QString &id) const
 
 void OutputManager::stopTarget(const QString &id)
 {
-	pendingProgramStarts_.removeAll(id);
+	cancelPendingTargetStart(id);
 	const QString verticalId = youtubeVerticalOutputId(id);
 	if (!verticalId.isEmpty())
 		stopSingleTarget(verticalId);
@@ -1651,11 +1879,52 @@ void OutputManager::stopAll()
 		stopTarget(id);
 }
 
+void OutputManager::cancelPendingTargetStart(const QString &id)
+{
+	pendingProgramStarts_.removeAll(id);
+	// Start All holds the peer list on the YouTube session until approval.
+	for (auto *session : sessions_)
+		session->youtubeNativePeers.removeAll(id);
+}
+
 void OutputManager::suppressNextObsAutoStart(const QVector<QString> &waitForProgram)
 {
+	cancelPendingObsStart_ = false;
 	pendingProgramStarts_ = waitForProgram;
 	suppressNextObsAutoStart_ = true;
 	suppressObsAutoStartUntilMs_ = QDateTime::currentMSecsSinceEpoch() + 60000;
+}
+
+void OutputManager::expireUnconfirmedObsStart()
+{
+	// A rejected request may never produce STARTING or STOPPED. Once STARTING
+	// arrives, a delayed STARTED still belongs to the original batch.
+	if (!suppressNextObsAutoStart_ || obsStarting_ || obsStartHandled_ || obs_frontend_streaming_active())
+		return;
+	clearNextObsAutoStartSuppression();
+	if (cancelPendingObsStart_) {
+		cancelPendingObsStart_ = false;
+		clearNextObsAutoStopSuppression();
+	}
+	for (auto *session : sessions_) {
+		if (!session->youtubeNativeRequested)
+			continue;
+		const auto id = session->targetId;
+		const auto serial = session->serial;
+		const auto reason = QStringLiteral("OBS did not confirm the native YouTube stream start.");
+		session->youtubeStopReason = reason;
+		failYouTubeLookup(id, reason, serial);
+		return;
+	}
+}
+
+bool OutputManager::cancelPendingObsStart()
+{
+	if ((!suppressNextObsAutoStart_ && !obsStarting_) || obsStartHandled_)
+		return false;
+	cancelPendingObsStart_ = true;
+	pendingProgramStarts_.clear();
+	return true;
 }
 
 void OutputManager::suppressNextObsAutoStop()
@@ -1695,9 +1964,73 @@ bool OutputManager::shouldSuppressObsAutoStop()
 	return suppress;
 }
 
+void OutputManager::handleObsStreamingStarting()
+{
+	// A rejected OBS start can produce no frontend events. Never attach its
+	// queued destinations or cancellation to a later, unrelated start.
+	if (!obsStarting_ && suppressNextObsAutoStart_ &&
+	    QDateTime::currentMSecsSinceEpoch() >= suppressObsAutoStartUntilMs_) {
+		clearNextObsAutoStartSuppression();
+		cancelPendingObsStart_ = false;
+	}
+	++obsStreamingGeneration_;
+	obsStarting_ = true;
+	obsStartingAtMs_ = QDateTime::currentMSecsSinceEpoch();
+}
+
 void OutputManager::handleObsStreamingStarted()
 {
-	obsNativeUsingVerticalCanvas_ = twitchDualFormatActive(twitchDualFormatState());
+	obsStarting_ = false;
+	if (std::exchange(obsStartHandled_, true))
+		return;
+	if (std::exchange(cancelPendingObsStart_, false)) {
+		clearNextObsAutoStartSuppression();
+		const auto generation = obsStreamingGeneration_;
+		QTimer::singleShot(0, this, [this, generation]() {
+			if (generation == obsStreamingGeneration_ && obsStartHandled_ && obs_frontend_streaming_active()) {
+				suppressNextObsAutoStop();
+				obs_frontend_streaming_stop();
+			}
+		});
+		return;
+	}
+	for (auto *session : sessions_) {
+		if (!session->youtubeNativeRequested)
+			continue;
+		const auto id = session->targetId;
+		const auto serial = session->serial;
+		if (auto *target = findTarget(id)) {
+			if (obsNativeYouTubeKey() != session->youtubeResolvedStreamKey) {
+				pendingProgramStarts_.clear();
+				failYouTubeLookup(id, QStringLiteral("The OBS YouTube stream configuration changed."), serial);
+				break;
+			}
+			auto *output = obs_frontend_get_streaming_output();
+			if (!output) {
+				pendingProgramStarts_.clear();
+				failYouTubeLookup(id, QStringLiteral("Could not observe the OBS YouTube streaming output."), serial);
+				break;
+			}
+			session->nativeReconnect = std::make_unique<Session::NativeReconnectObserver>(this, output, id, serial);
+			target->state = TargetState::Live;
+			session->youtubeSignalActiveAtMs = QDateTime::currentMSecsSinceEpoch();
+			session->startedAtMs = session->youtubeSignalActiveAtMs;
+			ensureRuntimeStatus(id).startedAtMs = session->startedAtMs;
+			setRuntimeTransport(id, serial, TransportState::Connected, QStringLiteral("OBS native YouTube RTMP sending"));
+			const auto child = target->youtubeDualOutput ? youtubeVerticalOutputId(id) : QString();
+			if (target->youtubeDualOutput && (child.isEmpty() || !startSingleTarget(child))) {
+				pendingProgramStarts_.clear();
+				stopTarget(id);
+			} else {
+				if (obs_output_reconnecting(output))
+					handleObsYouTubeReconnect(id, serial, false, 0);
+				else
+					maybeStartYouTubeBroadcast(id, serial);
+			}
+		}
+		break;
+	}
+	obsNativeUsingVerticalCanvas_ = twitchDualFormatActive(twitchDualFormatState(true));
 	// Consume only the destinations explicitly selected by Start All. An individual
 	// OBS start also suppresses automatic starts, but has no pending destinations.
 	const auto requested = std::exchange(pendingProgramStarts_, QVector<QString>{});
@@ -1705,7 +2038,7 @@ void OutputManager::handleObsStreamingStarted()
 		for (const auto &id : requested) {
 			const auto *target = findTarget(id);
 			if (!shuttingDown_ && !unloadPrepared_ && target && target->enabled && target->startWithAll &&
-			    wantsObsProgramEncoder(*target) && !sessionForTarget(id) && obs_frontend_streaming_active() &&
+			    !sessionForTarget(id) && obs_frontend_streaming_active() &&
 			    !shouldSuppressIndependentTwitchTarget(*target, obsNativeUsingVerticalCanvas_))
 				startTarget(id);
 		}
@@ -1714,7 +2047,7 @@ void OutputManager::handleObsStreamingStarted()
 
 	QVector<QString> ids;
 	ids.reserve(targets_.size());
-	const bool dualFormatActive = twitchDualFormatActive(twitchDualFormatState());
+	const bool dualFormatActive = twitchDualFormatActive(twitchDualFormatState(true));
 	for (const auto &target : targets_) {
 		if (target.enabled && target.autoStartWithObs &&
 		    !shouldSuppressIndependentTwitchTarget(target, dualFormatActive))
@@ -1724,9 +2057,72 @@ void OutputManager::handleObsStreamingStarted()
 		startTarget(id);
 }
 
+void OutputManager::handleObsYouTubeReconnect(const QString &id, quint64 serial, bool connected, quint64 epoch)
+{
+	auto *session = sessionForTarget(id);
+	if (!session || session->serial != serial || !session->nativeReconnect || !session->youtubeNativeRequested ||
+	    session->pendingRelease || singleRuntimeStatus(id).transport == TransportState::Stopping)
+		return;
+
+	auto &observer = *session->nativeReconnect;
+	if (epoch != observer.signalEpoch.load())
+		return;
+	observer.handledEpoch = epoch;
+
+	// Both edges invalidate an API response from a previous connection.
+	++session->youtubeOperationGeneration;
+	++session->youtubePollGeneration;
+	session->youtubeOperationInFlight = false;
+	session->youtubeRecheckPending = false;
+	if (!connected) {
+		setRuntimeTransport(id, serial, TransportState::Reconnecting, QStringLiteral("OBS YouTube reconnecting"));
+		return;
+	}
+	if (!obs_frontend_streaming_active())
+		return;
+	if (obsNativeYouTubeKey() != session->youtubeResolvedStreamKey) {
+		failYouTubeLookup(id, QStringLiteral("The OBS YouTube stream configuration changed."), serial);
+		return;
+	}
+	session->youtubeSignalActiveAtMs = QDateTime::currentMSecsSinceEpoch();
+	setRuntimeTransport(id, serial, TransportState::Connected, QStringLiteral("OBS YouTube reconnected"));
+	maybeStartYouTubeBroadcast(id, serial);
+}
+
+void OutputManager::handleObsStreamingStopping()
+{
+	for (auto *session : sessions_) {
+		if (!session->youtubeNativeRequested)
+			continue;
+		session->nativeReconnect.reset();
+		++session->youtubeOperationGeneration;
+		++session->youtubePollGeneration;
+		session->youtubeOperationInFlight = false;
+		if (auto *target = findTarget(session->targetId)) {
+			target->state = TargetState::Stopping;
+			setRuntimeTransport(target->id, session->serial, TransportState::Stopping, QStringLiteral("OBS YouTube stopping"));
+		}
+		break;
+	}
+}
+
 void OutputManager::handleObsStreamingStopped()
 {
-	pendingProgramStarts_.clear();
+	++obsStreamingGeneration_;
+	obsStartHandled_ = false;
+	obsStarting_ = false;
+	cancelPendingObsStart_ = false;
+	clearNextObsAutoStartSuppression();
+	QString nativeYouTube;
+	for (auto *session : sessions_) {
+		if (session->youtubeNativeRequested) {
+			nativeYouTube = session->targetId;
+			session->youtubeNativeRequested = false;
+			break;
+		}
+	}
+	if (!nativeYouTube.isEmpty())
+		stopTarget(nativeYouTube);
 	const bool suppressAutoStop = shouldSuppressObsAutoStop();
 	if (suppressAutoStop) {
 		logInfo("OBS streaming stopped by DSK individual control; skipping auto-stop targets.");
@@ -1918,7 +2314,7 @@ void OutputManager::removeSceneLink(const QString &sceneName, const QString &sce
 
 bool OutputManager::setTargetSceneMode(const QString &id, TargetSceneMode mode, const QString &fallbackSceneName)
 {
-	pendingProgramStarts_.removeAll(id);
+	cancelPendingTargetStart(id);
 	OutputTarget *target = findTarget(id);
 	if (!target || !targetSupportsSeparateObsScene(*target))
 		return false;
@@ -1968,6 +2364,7 @@ bool OutputManager::upsertTargetSceneRoute(const QString &id, const QString &obs
 		emit targetsChanged();
 		return false;
 	}
+	cancelPendingTargetStart(id);
 	const QVector<TargetSceneRoute> previous = target->sceneRoutes;
 
 	for (int i = target->sceneRoutes.size() - 1; i >= 0; --i) {
@@ -2037,7 +2434,14 @@ TargetRuntimeStatus OutputManager::runtimeStatusForTarget(const QString &id) con
 	const QString verticalId = youtubeVerticalOutputId(id);
 	if (verticalId.isEmpty())
 		return primary;
-	return combinedYouTubeTransport(primary, singleRuntimeStatus(verticalId));
+	const auto vertical = singleRuntimeStatus(verticalId);
+	// Combining with an idle child would erase the parent's selection-dialog state.
+	if (vertical.transport == TransportState::Idle && primary.transport == TransportState::Starting)
+		return primary;
+	if (primary.transport == TransportState::Failed && vertical.transport == TransportState::Failed &&
+	    !primary.lastUserMessage.isEmpty() && primary.lastUserMessage == vertical.lastUserMessage)
+		return primary;
+	return combinedYouTubeTransport(primary, vertical);
 }
 
 TargetRuntimeStatus OutputManager::singleRuntimeStatus(const QString &id) const
@@ -2118,8 +2522,14 @@ void OutputManager::setRuntimePlatform(const QString &targetId, quint64 sessionS
 				logWarning(QStringLiteral("Could not clear the confirmed YouTube reservation. Recheck before the next start."));
 			session->youtubeReservation.reset();
 		}
-		if (session)
+		if (session) {
+			// Once native YouTube is live, reconnects only verify the approved
+			// broadcast. They cannot trigger another lifecycle transition.
+			if (session->youtubeNative)
+				session->youtubeStartPolicy.studioManaged = true;
 			session->youtubeReview = {};
+			notifyCommentViewerYouTubeStarted(targetId, sessionSerial, status.broadcastId);
+		}
 	}
 	status.lastChangedAtMs = QDateTime::currentMSecsSinceEpoch();
 	if (!message.trimmed().isEmpty()) {
@@ -2133,15 +2543,18 @@ void OutputManager::setRuntimePlatform(const QString &targetId, quint64 sessionS
 }
 
 void OutputManager::notifyCommentViewerYouTubeStarted(const QString &targetId, quint64 sessionSerial,
-						      const QString &broadcastId)
+						      const QString &broadcastId, int attempt)
 {
 	const OutputTarget *target = findTarget(targetId);
-	if (!target || !isYouTubeTarget(*target) || !sessionMatches(targetId, sessionSerial) || !http_)
+	auto *session = sessionForTarget(targetId);
+	if (!target || !isYouTubeTarget(*target) || !session || session->serial != sessionSerial || session->pendingRelease || !http_ ||
+	    session->youtubeViewerNotifications.contains(broadcastId))
 		return;
 
-	const QString eventId =
-		QStringLiteral("youtube:%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-	const QByteArray body = commentViewerYouTubeLiveStartPayload(eventId, broadcastId);
+	if (session->youtubeViewerNotificationSessionId.isEmpty())
+		session->youtubeViewerNotificationSessionId =
+			QStringLiteral("youtube:%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+	const auto body = commentViewerYouTubeLiveStartPayload(session->youtubeViewerNotificationSessionId, broadcastId);
 	if (body.isEmpty())
 		return;
 
@@ -2152,10 +2565,26 @@ void OutputManager::notifyCommentViewerYouTubeStarted(const QString &targetId, q
 	request.body = body;
 	request.timeoutMs = 3000;
 	request.maxResponseBytes = 64 * 1024;
-	http_->send(std::move(request), [this](HttpResponse response) {
-		if (response.isSuccess())
+	session->youtubeViewerNotifications.insert(broadcastId);
+	const auto allowRetry = [this, targetId, sessionSerial, broadcastId, attempt]() {
+		constexpr int maxAttempts = 3;
+		if (attempt + 1 >= maxAttempts)
+			return;
+		QTimer::singleShot(2000 * (attempt + 1), this, [this, targetId, sessionSerial, broadcastId, attempt]() {
+			auto *current = sessionForTarget(targetId);
+			if (!current || current->serial != sessionSerial || current->pendingRelease ||
+			    singleRuntimeStatus(targetId).broadcastId != broadcastId)
+				return;
+			current->youtubeViewerNotifications.remove(broadcastId);
+			notifyCommentViewerYouTubeStarted(targetId, sessionSerial, broadcastId, attempt + 1);
+		});
+	};
+	const auto requestId = http_->send(std::move(request), [this, targetId, sessionSerial, allowRetry](HttpResponse response) {
+		if (response.isSuccess() || !sessionMatches(targetId, sessionSerial))
 			return;
 		if (response.statusCode != 404 && response.statusCode != 405) {
+			if (response.statusCode == 0 || response.statusCode >= 500)
+				allowRetry();
 			logInfo(QStringLiteral("Comment Viewer was not available for the YouTube start notification."));
 			return;
 		}
@@ -2167,11 +2596,18 @@ void OutputManager::notifyCommentViewerYouTubeStarted(const QString &targetId, q
 		fallback.method = QByteArrayLiteral("POST");
 		fallback.timeoutMs = 3000;
 		fallback.maxResponseBytes = 64 * 1024;
-		http_->send(std::move(fallback), [](HttpResponse fallbackResponse) {
-			if (!fallbackResponse.isSuccess())
+		const auto fallbackId = http_->send(std::move(fallback), [allowRetry](HttpResponse fallbackResponse) {
+			if (!fallbackResponse.isSuccess()) {
+				if (fallbackResponse.statusCode == 0 || fallbackResponse.statusCode >= 500)
+					allowRetry();
 				logInfo(QStringLiteral("Comment Viewer was not available for the YouTube start fallback."));
+			}
 		});
+		if (fallbackId == 0)
+			allowRetry();
 	});
+	if (requestId == 0)
+		allowRetry();
 }
 
 bool OutputManager::save()
@@ -2192,7 +2628,6 @@ bool OutputManager::save()
 			continue;
 		persistentTargets.resize(persistentTargets.size() + 1);
 		copyTargetFields(persistentTargets.last(), target);
-		ensureCredentialRefs(persistentTargets.last());
 	}
 
 	QString error;
@@ -2208,13 +2643,14 @@ bool OutputManager::save()
 	settings.activeHorizontalSceneId = horizontalLayouts_.activeVerticalSceneId();
 	settings.horizontalFollowObsScene = horizontalFollowObsScene_;
 	settings.horizontalSceneLinks = horizontalSceneLinks_;
-	if (!store_.save(settings, &error)) {
+	QVector<OutputTarget> savedTargets;
+	if (!store_.save(settings, &error, &savedTargets)) {
 		logError(QString("Failed to save settings: %1").arg(error));
 		emit statusMessage(QString("Failed to save DSK settings: %1").arg(error));
 		return false;
 	}
 
-	for (const auto &saved : persistentTargets) {
+	for (const auto &saved : savedTargets) {
 		OutputTarget *target = findTarget(saved.id);
 		if (!target)
 			continue;
@@ -2222,6 +2658,11 @@ bool OutputManager::save()
 		target->youtubeVerticalKeyRef = saved.youtubeVerticalKeyRef;
 		target->oauthClientSecretRef = saved.oauthClientSecretRef;
 		target->oauthRefreshTokenRef = saved.oauthRefreshTokenRef;
+		// Renewing a title connection replaces the stored token in place. A stale
+		// copy here would overwrite it on the next save.
+		if (!saved.oauthRefreshTokenRef.isEmpty() && (target->authMode == TargetAuthMode::TwitchOAuth ||
+							      target->authMode == TargetAuthMode::KickOAuth))
+			target->oauthRefreshToken.clear();
 	}
 	persistedVerticalLayout_ = layouts_.verticalLayout();
 	persistedVerticalScenes_ = layouts_.verticalScenes();
@@ -2488,11 +2929,14 @@ bool OutputManager::hydrateTargetSecrets(OutputTarget &target)
 		if (!SecretStore::isOwnedCredentialRef(target.authCredentialRef))
 			return setTargetError(target, QStringLiteral("Saved stream key reference is outside the DSK credential namespace."));
 		QString secret;
-		if (!secrets.readSecret(target.authCredentialRef, &secret, &error))
+		if (!secrets.readSecret(target.authCredentialRef, &secret, &error) && !usesSavedYouTubeVerticalOutput(target))
 			return setTargetError(target, QString("Failed to read saved stream key: %1").arg(error));
 		target.streamKey = secret;
 	}
-	if (target.authMode == TargetAuthMode::YouTubeOAuth && !target.youtubeDualOutput && target.oauthClientSecret.trimmed().isEmpty() &&
+	if (target.serverParams && serverParamsOnly(target.streamKey).isEmpty())
+		return setTargetError(target, localizedText("Target.ServerParamsMissing",
+							    "The saved part of the server URL after ? is missing. Edit the destination and paste the full server URL again."));
+	if (target.authMode == TargetAuthMode::YouTubeOAuth && target.oauthClientSecret.trimmed().isEmpty() &&
 	    !target.oauthClientSecretRef.trimmed().isEmpty()) {
 		if (!SecretStore::isOwnedCredentialRef(target.oauthClientSecretRef))
 			return setTargetError(target, QStringLiteral("Saved OAuth client secret reference is outside the DSK credential namespace."));
@@ -2501,7 +2945,7 @@ bool OutputManager::hydrateTargetSecrets(OutputTarget &target)
 			return setTargetError(target, QString("Failed to read saved OAuth client secret: %1").arg(error));
 		target.oauthClientSecret = secret;
 	}
-	if (target.authMode == TargetAuthMode::YouTubeOAuth && !target.youtubeDualOutput && target.oauthRefreshToken.trimmed().isEmpty() &&
+	if (target.authMode == TargetAuthMode::YouTubeOAuth && target.oauthRefreshToken.trimmed().isEmpty() &&
 	    !target.oauthRefreshTokenRef.trimmed().isEmpty()) {
 		if (!SecretStore::isOwnedCredentialRef(target.oauthRefreshTokenRef))
 			return setTargetError(target, QStringLiteral("Saved OAuth refresh token reference is outside the DSK credential namespace."));
@@ -2513,15 +2957,45 @@ bool OutputManager::hydrateTargetSecrets(OutputTarget &target)
 	return true;
 }
 
-bool OutputManager::beginYouTubeStartPreflight(OutputTarget &target)
+bool OutputManager::beginYouTubeStartPreflight(OutputTarget &target, const QVector<QString> *obsPeers)
 {
 	if (sessionForTarget(target.id))
 		return false;
+
+	YouTubeStartPolicy policy;
+	policy.fixedHorizontal = obsPeers != nullptr;
+	policy.verticalOnly = usesSavedYouTubeVerticalOutput(target);
+	policy.studioManaged = target.youtubeDualOutput || usesSavedYouTubeHorizontalOutput(target) || policy.verticalOnly;
+	if (target.youtubeDualOutput || policy.verticalOnly) {
+		auto vertical = selectedYouTubeVerticalRoute(target);
+		vertical.id = newTargetId();
+		if (!hydrateTargetSecrets(vertical) || !validateTarget(vertical)) {
+			runtimeStatuses_.remove(vertical.id);
+			return setTargetError(target, QStringLiteral("9:16: %1").arg(vertical.lastError));
+		}
+		policy.verticalKey = vertical.streamKey.trimmed();
+		if (policy.verticalKey.isEmpty() || (target.youtubeDualOutput && policy.verticalKey == target.streamKey.trimmed()))
+			return setTargetError(target, QStringLiteral("Could not load two different YouTube stream keys."));
+		if (!obsPeers && (obsStarting_ || obs_frontend_streaming_active()) &&
+		    policy.conflictsWithObsKey(obsNativeYouTubeKey(false), target.streamKey.trimmed()))
+			return setTargetError(target, QStringLiteral("The OBS native stream is already using this YouTube key."));
+		if (target.youtubeDualOutput) {
+			// Keep this child idle until the parent has checked both inputs.
+			vertical.name += QStringLiteral(" (9:16)");
+			youtubeVerticalOutputs_.insert(target.id, std::move(vertical));
+		}
+	}
 
 	auto *session = new Session;
 	session->serial = nextSessionSerial_++;
 	session->targetId = target.id;
 	session->youtubePreflight = true;
+	session->youtubeNative = obsPeers != nullptr;
+	if (obsPeers) {
+		session->youtubeNativePeers = *obsPeers;
+		session->youtubeNativeReviewGeneration = obsStreamingGeneration_;
+	}
+	session->youtubeStartPolicy = std::move(policy);
 	session->youtubeReservation = std::make_unique<YouTubeStartReservation>();
 	sessions_.push_back(session);
 
@@ -2607,10 +3081,15 @@ bool OutputManager::startIndependentTarget(OutputTarget &target, Session *existi
 			     QString::number(profile.height),
 			     encoderGroupToString(profile.group),
 			     videoOutputSummary(video)));
+	if (target.youtubeDualOutput) {
+		const auto *info = video_output_get_info(video);
+		if (!info || info->width <= info->height)
+			return setTargetError(target, QStringLiteral("16:9 video unavailable. Check the horizontal canvas."));
+	}
 	if (isYouTubeTarget(target) && profile.group == EncoderGroup::DskVertical) {
 		const video_output_info *info = video_output_get_info(video);
 		if (!info || info->height <= info->width) {
-			logWarning(QString("YouTube vertical preflight failed for %1: actual video output is %2.")
+			return setTargetError(target, QString("YouTube vertical preflight failed for %1: actual video output is %2.")
 					   .arg(target.name, videoOutputSummary(video)));
 		} else {
 			logInfo(QString("YouTube vertical preflight OK for %1: sending portrait video %2.")
@@ -2722,23 +3201,30 @@ void OutputManager::maybeStartYouTubeBroadcast(const QString &targetId, quint64 
 	OutputTarget *target = findTarget(targetId);
 	if (!target || !sessionMatches(targetId, sessionSerial))
 		return;
-	const bool savedVertical = usesSavedYouTubeVerticalOutput(*target);
-	const bool savedHorizontal = usesSavedYouTubeHorizontalOutput(*target);
-	if (target->youtubeDualOutput || !youtubeDualParentId(targetId).isEmpty()) {
-		setRuntimePlatform(targetId, sessionSerial, PlatformLiveState::RtmpSignalOnly,
-				   QStringLiteral("Check both previews and the broadcast status in YouTube Studio."));
+	Session *session = sessionForTarget(targetId);
+	if (!session || session->serial != sessionSerial || session->pendingRelease)
+		return;
+	const auto parentId = youtubeDualParentId(targetId);
+	if (!parentId.isEmpty()) {
+		// Only the parent owns OAuth and the selected event. A vertical
+		// reconnect can occur long after the horizontal signal became active.
+		auto *parent = sessionForTarget(parentId);
+		if (!parent || parent->pendingRelease || parent->youtubeStudioFingerprint.isEmpty()) {
+			stopSingleTarget(targetId);
+			return;
+		}
+		parent->youtubeSignalActiveAtMs = QDateTime::currentMSecsSinceEpoch();
+		maybeStartYouTubeBroadcast(parentId, parent->serial);
 		return;
 	}
-	if (savedVertical || savedHorizontal) {
-		setRuntimePlatform(targetId, sessionSerial, PlatformLiveState::NeedsManualStart,
-				   QStringLiteral("Check the preview and start in YouTube Studio."));
-		return;
-	}
-	if (!canContinuePlatformStart(*target, singleRuntimeStatus(targetId)))
+	const auto runtime = singleRuntimeStatus(targetId);
+	if (!canContinuePlatformStart(*target, runtime) ||
+	    (session->youtubeNative && runtime.transport == TransportState::Reconnecting) ||
+	    session->nativeReconnectPending())
 		return;
 	if (target->platformId.compare(QStringLiteral("youtube"), Qt::CaseInsensitive) != 0)
 		return;
-	if (runtimeStatusForTarget(targetId).platform == PlatformLiveState::Live)
+	if (runtimeStatusForTarget(targetId).platform == PlatformLiveState::Live && !session->youtubeStartPolicy.studioManaged)
 		return;
 
 	logInfo(QStringLiteral("%1: YouTube API start check (session %2, attempt %3).")
@@ -2752,10 +3238,9 @@ void OutputManager::maybeStartYouTubeBroadcast(const QString &targetId, quint64 
 		return;
 	}
 
-	Session *session = sessionForTarget(targetId);
-	if (!session || session->serial != sessionSerial)
-		return;
 	if (session->youtubeOperationInFlight) {
+		if (!session->youtubeStudioFingerprint.isEmpty())
+			session->youtubeRecheckPending = true;
 		logInfo(QStringLiteral("%1: YouTube API operation is already in flight for session %2.")
 				.arg(target->name)
 				.arg(sessionSerial));
@@ -2766,11 +3251,15 @@ void OutputManager::maybeStartYouTubeBroadcast(const QString &targetId, quint64 
 	const bool autoStartWaiting = session->youtubeAutoStartWaitingSinceMs > 0;
 	const bool signalTimedOut = session->youtubeSignalActiveAtMs > 0 &&
 				    nowMs - session->youtubeSignalActiveAtMs > YouTubeSignalWaitTimeoutMs;
-	if (!autoStartWaiting && (attempt > 20 || signalTimedOut)) {
+	// A Studio-managed output is already sending. Refreshing the token
+	// for its read-only status check must not reuse the initial signal timeout.
+	const bool studioStatusOnly = !session->youtubePreflight && session->youtubeStartPolicy.studioManaged &&
+				      !session->youtubeStudioFingerprint.isEmpty();
+	if (!studioStatusOnly && !autoStartWaiting && (attempt > 20 || signalTimedOut)) {
 		setTargetApiWarning(targetId, QStringLiteral("YouTube API start failed: YouTube stream did not become active."), sessionSerial);
 		return;
 	}
-	if (autoStartWaiting &&
+	if (!studioStatusOnly && autoStartWaiting &&
 	    nowMs - session->youtubeAutoStartWaitingSinceMs > YouTubeAutoStartWaitTimeoutMs) {
 		setRuntimePlatform(targetId, sessionSerial, PlatformLiveState::NeedsManualStart,
 				   QStringLiteral("YouTube Auto-start is still pending - check YouTube Studio"));
@@ -2814,8 +3303,9 @@ bool OutputManager::youtubeOperationMatches(const QString &targetId, quint64 ses
 					    quint64 operationGeneration) const
 {
 	const Session *session = sessionForTarget(targetId);
-	return session && session->serial == sessionSerial && session->youtubeOperationInFlight &&
-	       session->youtubeOperationGeneration == operationGeneration;
+	return session && !session->pendingRelease && session->serial == sessionSerial && session->youtubeOperationInFlight &&
+	       session->youtubeOperationGeneration == operationGeneration &&
+	       !session->nativeReconnectPending();
 }
 
 void OutputManager::completeYouTubeOperation(const QString &targetId, quint64 sessionSerial,
@@ -2826,6 +3316,168 @@ void OutputManager::completeYouTubeOperation(const QString &targetId, quint64 se
 	    session->youtubeOperationGeneration != operationGeneration)
 		return;
 	session->youtubeOperationInFlight = false;
+}
+
+bool OutputManager::stopForYouTubeApproval(const QString &targetId, Session &session, YouTubeApprovalCheck check)
+{
+	if (check != YouTubeApprovalCheck::Ended && check != YouTubeApprovalCheck::Changed)
+		return false;
+	if (check == YouTubeApprovalCheck::Ended)
+		session.youtubeStopReason = youtubeEndedText();
+	completeYouTubeOperation(targetId, session.serial, session.youtubeOperationGeneration);
+	failYouTubeLookup(targetId, QStringLiteral("YouTube approved broadcast ended or settings changed."), session.serial);
+	return true;
+}
+
+static HttpRequest youtubeTokenRequest(const OAuthClientCredentials &credentials, const QString &refreshToken)
+{
+	QUrlQuery body;
+	body.addQueryItem(QStringLiteral("grant_type"), QStringLiteral("refresh_token"));
+	body.addQueryItem(QStringLiteral("client_id"), credentials.clientId);
+	body.addQueryItem(QStringLiteral("client_secret"), credentials.clientSecret);
+	body.addQueryItem(QStringLiteral("refresh_token"), refreshToken);
+
+	HttpRequest request;
+	request.url = QUrl(QStringLiteral("https://oauth2.googleapis.com/token"));
+	request.method = QByteArrayLiteral("POST");
+	request.timeoutMs = PlatformApiTimeoutMs;
+	request.headers.push_back({QByteArrayLiteral("Content-Type"), QByteArrayLiteral("application/x-www-form-urlencoded")});
+	request.body = formBody(body);
+	return request;
+}
+
+// Read-only status refresh. A reconnect supersedes this timer and its reply.
+// Transport/API failures here must not tear down a previously verified output.
+void OutputManager::scheduleStudioStatusCheck(const QString &targetId, quint64 sessionSerial,
+					      quint64 operationGeneration, const QString &broadcastId, int remaining, bool immediate)
+{
+	const auto current = [this, targetId, sessionSerial, operationGeneration, broadcastId]() -> Session * {
+		auto *session = sessionForTarget(targetId);
+		if (!session || session->serial != sessionSerial || session->pendingRelease ||
+		    session->youtubeOperationGeneration != operationGeneration || session->youtubeOperationInFlight ||
+		    session->nativeReconnectPending() || singleRuntimeStatus(targetId).broadcastId != broadcastId)
+			return nullptr;
+		// A newly issued check can still protect the other active feed.
+		// Earlier replies have already been rejected by operationGeneration.
+		if (!youtubeFeedSending(singleRuntimeStatus(targetId).transport) &&
+		    !youtubeFeedSending(singleRuntimeStatus(youtubeVerticalOutputId(targetId)).transport))
+			return nullptr;
+		return session;
+	};
+	const auto approved = current();
+	if (!approved)
+		return;
+	const auto noteFailure = [this, targetId, sessionSerial](Session &session) {
+		constexpr int warningThreshold = 3;
+		if (session.youtubeStudioStatusFailures >= warningThreshold)
+			return;
+		++session.youtubeStudioStatusFailures;
+		if (session.youtubeStudioStatusFailures == warningThreshold)
+			setRuntimePlatform(targetId, sessionSerial, PlatformLiveState::RtmpSignalOnly, youtubeStudioCheckText());
+	};
+	const bool automatic = approved->youtubeApprovedSettings.automatic;
+	const bool slowRefresh = approved->youtubeStudioRefreshFailures > YouTubeMaxTransientRetries;
+	const int intervalMs = immediate ? 0 : youtubeStudioPollIntervalMs(automatic, remaining, slowRefresh);
+	QTimer::singleShot(intervalMs, this, [this, current, noteFailure, targetId, sessionSerial, operationGeneration, broadcastId, remaining]() {
+		const auto *session = current();
+		if (!session)
+			return;
+		if (session->youtubeAccessTokenExpiresAtMs <= QDateTime::currentMSecsSinceEpoch() + 30000) {
+			// A status-only refresh must never enter the startup failure path, which stops both feeds.
+			const auto *target = findTarget(targetId);
+			if (!target)
+				return;
+			const auto credentials = oauthEffectiveClientCredentials(
+				target->authMode, target->oauthClientId, target->oauthClientSecret);
+			if (!credentials.isComplete() || target->oauthRefreshToken.trimmed().isEmpty()) {
+				setRuntimePlatform(targetId, sessionSerial, PlatformLiveState::AuthExpired,
+						   QStringLiteral("YouTube preparing - reconnect login"));
+				return;
+			}
+			http_->send(youtubeTokenRequest(credentials, target->oauthRefreshToken),
+				    [this, current, noteFailure, targetId, sessionSerial, operationGeneration, broadcastId, remaining](HttpResponse response) {
+				auto *active = current();
+				if (!active)
+					return;
+				const auto token = QJsonDocument::fromJson(response.body).object();
+				const auto accessToken = token.value(QStringLiteral("access_token")).toString();
+				const auto error = platformHttpError(response);
+				if (!error.isEmpty() || accessToken.isEmpty()) {
+					if (error.isEmpty() || isRetryableYouTubeResponse(response, error)) {
+						// Keep polling through an outage without repeatedly hitting the token endpoint.
+						if (active->youtubeStudioRefreshFailures <= YouTubeMaxTransientRetries)
+							++active->youtubeStudioRefreshFailures;
+						noteFailure(*active);
+						scheduleStudioStatusCheck(targetId, sessionSerial, operationGeneration, broadcastId, remaining);
+						return;
+					}
+					const bool expired = response.statusCode == 400 || response.statusCode == 401;
+					setRuntimePlatform(targetId, sessionSerial,
+							   expired ? PlatformLiveState::AuthExpired : PlatformLiveState::RtmpSignalOnly,
+							   expired ? QStringLiteral("YouTube preparing - reconnect login") : youtubeStudioCheckText());
+					return;
+				}
+				active->youtubeStudioRefreshFailures = 0;
+				active->youtubeAccessToken = accessToken;
+				const auto seconds = qMax(60, token.value(QStringLiteral("expires_in")).toInt(3600));
+				active->youtubeAccessTokenExpiresAtMs = QDateTime::currentMSecsSinceEpoch() + 1000LL * seconds;
+				scheduleStudioStatusCheck(targetId, sessionSerial, operationGeneration, broadcastId, remaining, true);
+			});
+			return;
+		}
+		QUrl url(QStringLiteral("https://www.googleapis.com/youtube/v3/liveBroadcasts"));
+		QUrlQuery query;
+		query.addQueryItem(QStringLiteral("part"), QStringLiteral("id,status,contentDetails"));
+		query.addQueryItem(QStringLiteral("id"), broadcastId);
+		url.setQuery(query);
+		HttpRequest request;
+		request.url = url;
+		request.timeoutMs = PlatformApiTimeoutMs;
+		request.headers.push_back({QByteArrayLiteral("Authorization"), QByteArrayLiteral("Bearer ") + session->youtubeAccessToken.toUtf8()});
+		http_->send(std::move(request), [this, current, noteFailure, targetId, sessionSerial, operationGeneration, broadcastId, remaining](HttpResponse response) {
+			auto *active = current();
+			if (!active)
+				return;
+			if (response.statusCode == 401) {
+				if (active->youtubeStudioAuthRefreshRetried) {
+					setRuntimePlatform(targetId, sessionSerial, PlatformLiveState::AuthExpired,
+							   QStringLiteral("YouTube preparing - reconnect login"));
+					return;
+				}
+				active->youtubeStudioAuthRefreshRetried = true;
+				active->youtubeAccessToken.clear();
+				active->youtubeAccessTokenExpiresAtMs = 0;
+				scheduleStudioStatusCheck(targetId, sessionSerial, operationGeneration, broadcastId, remaining, true);
+				return;
+			}
+			const auto events = QJsonDocument::fromJson(response.body).object().value(QStringLiteral("items")).toArray();
+			const auto error = platformHttpError(response);
+			if (error.isEmpty()) {
+				const auto check = checkYouTubeApproval(events, active->youtubeApprovedSettings);
+				if (stopForYouTubeApproval(targetId, *active, check))
+					return;
+				if (check == YouTubeApprovalCheck::Verified && events.size() == 1) {
+					active->youtubeStudioStatusFailures = 0;
+					active->youtubeStudioAuthRefreshRetried = false;
+					const auto *target = findTarget(targetId);
+					const auto status = youtubeStudioStatus(events.first().toObject(), target && target->youtubeDualOutput);
+					setRuntimePlatform(targetId, sessionSerial, status.state, status.message);
+					if (status.state == PlatformLiveState::Live)
+						return;
+				} else {
+					noteFailure(*active);
+				}
+			} else if (isRetryableYouTubeResponse(response, error)) {
+				noteFailure(*active);
+			} else {
+				setRuntimePlatform(targetId, sessionSerial, PlatformLiveState::RtmpSignalOnly, youtubeStudioCheckText());
+				return;
+			}
+			// Scheduling revalidates the session after any synchronous UI callbacks.
+			scheduleStudioStatusCheck(targetId, sessionSerial, operationGeneration, broadcastId,
+						  qMax(0, remaining - 1));
+		});
+	});
 }
 
 void OutputManager::scheduleYouTubePoll(const QString &targetId, quint64 sessionSerial,
@@ -2902,7 +3554,8 @@ bool OutputManager::scheduleYouTubeRequestRetry(const QString &targetId, quint64
 }
 
 void OutputManager::applyYouTubeBroadcastSelection(const QString &targetId, quint64 sessionSerial,
-					   quint64 selectionGeneration, const QString &broadcastId)
+					   quint64 selectionGeneration, const QString &broadcastId,
+					   const QJsonObject &changes)
 {
 	OutputTarget *target = findTarget(targetId);
 	const QString cleanBroadcastId = broadcastId.trimmed();
@@ -2912,11 +3565,13 @@ void OutputManager::applyYouTubeBroadcastSelection(const QString &targetId, quin
 	Session *session = sessionForTarget(targetId);
 	if (!session || session->serial != sessionSerial || session->youtubeOperationInFlight ||
 	    session->youtubeOperationGeneration != selectionGeneration || !session->youtubeAwaitingSelection ||
+	    (!changes.isEmpty() && !session->youtubePreflight) ||
 	    !session->youtubeReview.approve(cleanBroadcastId))
 		return;
 
 	TargetRuntimeStatus &runtime = ensureRuntimeStatus(targetId);
 	runtime.broadcastId = cleanBroadcastId;
+	session->youtubeRequestedSettings = changes;
 	session->youtubeAwaitingSelection = false;
 	session->youtubeViewerBroadcastId.clear();
 	++session->youtubeOperationGeneration;
@@ -2932,6 +3587,90 @@ void OutputManager::applyYouTubeBroadcastSelection(const QString &targetId, quin
 					  : QStringLiteral("Checking selected YouTube broadcast"));
 	emit statusMessage(QStringLiteral("%1: Checking the selected YouTube broadcast.").arg(target->name));
 	maybeStartYouTubeBroadcast(targetId, sessionSerial);
+}
+
+void OutputManager::updateSelectedYouTubeSettings(const QString &targetId, quint64 sessionSerial,
+						 quint64 operationGeneration, const QString &accessToken,
+						 YouTubeBroadcastSelection selection)
+{
+	auto *session = sessionForTarget(targetId);
+	if (!session || !youtubeOperationMatches(targetId, sessionSerial, operationGeneration))
+		return;
+	const auto fail = [this, targetId, sessionSerial, operationGeneration]() {
+		completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
+		setTargetApiWarning(targetId, QStringLiteral("YouTube broadcast settings could not be confirmed. Check the selected event before retrying."), sessionSerial);
+	};
+	const auto changes = std::exchange(session->youtubeRequestedSettings, QJsonObject{});
+	const auto id = selection.broadcast.value("id").toString();
+	auto status = selection.broadcast.value("status").toObject();
+	auto details = selection.broadcast.value("contentDetails").toObject();
+	if (!session->youtubePreflight || !session->youtubeReview.confirmed() ||
+	    !session->youtubeReview.matches(selection) || !validYouTubeBroadcastId(id) ||
+	    status.value("lifeCycleStatus") != QLatin1String("ready")) {
+		fail();
+		return;
+	}
+	QJsonObject body{{"id", id}};
+	QStringList parts;
+	if (changes.contains("privacyStatus")) {
+		const auto privacy = changes.value("privacyStatus").toString();
+		if (!validYouTubePrivacy(privacy)) {
+			fail();
+			return;
+		}
+		status.insert("privacyStatus", privacy);
+		body.insert("status", QJsonObject{{"privacyStatus", privacy}});
+		parts.append("status");
+	}
+	if (changes.contains("enableAutoStart")) {
+		const auto automatic = changes.value("enableAutoStart");
+		const auto monitor = details.value("monitorStream").toObject();
+		const auto monitorEnabled = monitor.value("enableMonitorStream");
+		const auto delay = monitor.value("broadcastStreamDelayMs");
+		if (!automatic.isBool() || !monitorEnabled.isBool() ||
+		    (monitorEnabled.toBool() && !delay.isDouble())) {
+			fail();
+			return;
+		}
+		QJsonObject writableMonitor{{"enableMonitorStream", monitorEnabled}};
+		if (monitorEnabled.toBool())
+			writableMonitor.insert("broadcastStreamDelayMs", delay);
+		QJsonObject update{{"enableAutoStart", automatic}, {"monitorStream", writableMonitor}};
+		for (const auto &key : {"enableClosedCaptions", "closedCaptionsType", "projection"}) {
+			if (details.contains(key))
+				update.insert(key, details.value(key));
+		}
+		details.insert("enableAutoStart", automatic);
+		body.insert("contentDetails", update);
+		parts.append("contentDetails");
+	}
+	if (parts.isEmpty()) {
+		fail();
+		return;
+	}
+	selection.broadcast.insert("status", status);
+	selection.broadcast.insert("contentDetails", details);
+	QUrl url(QStringLiteral("https://www.googleapis.com/youtube/v3/liveBroadcasts"));
+	QUrlQuery query;
+	query.addQueryItem("part", parts.join(','));
+	url.setQuery(query);
+	HttpRequest request;
+	request.url = url;
+	request.method = "PUT";
+	request.timeoutMs = PlatformApiTimeoutMs;
+	request.headers = {{"Authorization", "Bearer " + accessToken.toUtf8()}, {"Content-Type", "application/json"}};
+	request.body = QJsonDocument(body).toJson(QJsonDocument::Compact);
+	http_->send(std::move(request), [this, targetId, sessionSerial, operationGeneration, selection, id, fail](HttpResponse response) {
+		if (!youtubeOperationMatches(targetId, sessionSerial, operationGeneration))
+			return;
+		if (!response.isSuccess() || QJsonDocument::fromJson(response.body).object().value("id").toString() != id) {
+			fail();
+			return;
+		}
+		sessionForTarget(targetId)->youtubeReview.rememberUpdatedSelection(selection);
+		completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
+		maybeStartYouTubeBroadcast(targetId, sessionSerial);
+	});
 }
 
 void OutputManager::cancelYouTubeBroadcastSelection(const QString &targetId, quint64 sessionSerial,
@@ -2963,18 +3702,7 @@ void OutputManager::refreshYouTubeAccessToken(const QString &targetId, quint64 s
 		return;
 	}
 
-	QUrlQuery body;
-	body.addQueryItem(QStringLiteral("grant_type"), QStringLiteral("refresh_token"));
-	body.addQueryItem(QStringLiteral("client_id"), credentials.clientId);
-	body.addQueryItem(QStringLiteral("client_secret"), credentials.clientSecret);
-	body.addQueryItem(QStringLiteral("refresh_token"), target->oauthRefreshToken);
-
-	HttpRequest request;
-	request.url = QUrl(QStringLiteral("https://oauth2.googleapis.com/token"));
-	request.method = QByteArrayLiteral("POST");
-	request.timeoutMs = PlatformApiTimeoutMs;
-	request.headers.push_back({QByteArrayLiteral("Content-Type"), QByteArrayLiteral("application/x-www-form-urlencoded")});
-	request.body = formBody(body);
+	auto request = youtubeTokenRequest(credentials, target->oauthRefreshToken);
 	logInfo(QStringLiteral("%1: Requesting a YouTube OAuth access token (session %2).")
 			.arg(target->name)
 			.arg(sessionSerial));
@@ -3107,6 +3835,12 @@ void OutputManager::listYouTubeBroadcastPage(const QString &targetId, quint64 se
 			return;
 		}
 		const QJsonArray items = rows.toArray();
+		// A definitive stop must not wait for later pages or a stream lookup.
+		if (auto *current = sessionForTarget(targetId); current && !current->youtubePreflight) {
+			const auto check = checkYouTubeApproval(items, current->youtubeApprovedSettings);
+			if (stopForYouTubeApproval(targetId, *current, check))
+				return;
+		}
 		QJsonArray accumulated = broadcasts;
 		for (const QJsonValue &item : items) {
 			if (!validYouTubeBroadcastId(item.toObject().value(QStringLiteral("id")).toString())) {
@@ -3161,7 +3895,7 @@ void OutputManager::listYouTubeBroadcastPage(const QString &targetId, quint64 se
 		}
 		if (broadcastStatus == QStringLiteral("active") && accumulated.isEmpty()) {
 			const auto *current = sessionForTarget(targetId);
-			if (!current || !current->youtubePreflight || current->youtubeReview.confirmed() ||
+			if (!current || !current->youtubePreflight || current->youtubeNative || current->youtubeStartPolicy.studioManaged || current->youtubeReview.confirmed() ||
 			    !current->youtubeViewerBroadcastId.isEmpty() ||
 			    !current->youtubeReservation || current->youtubeReservation->exists()) {
 				// An empty response may be temporary after RTMP connects. Keep the
@@ -3219,7 +3953,7 @@ void OutputManager::listYouTubeStreams(const QString &targetId, quint64 sessionS
 	if (streamIds.isEmpty()) {
 		// A Viewer reservation may be visible before its binding propagates.
 		const auto *session = sessionForTarget(targetId);
-		if (session && session->youtubePreflight && !session->youtubeViewerBroadcastId.isEmpty()) {
+		if (session && (session->youtubePreflight || session->youtubeStartPolicy.studioManaged) && !session->youtubeCompletedReuseLookup) {
 			processYouTubeBroadcastSelection(targetId, sessionSerial, accessToken, attempt, operationGeneration, broadcasts, {});
 			return;
 		}
@@ -3575,7 +4309,9 @@ void OutputManager::processYouTubeBroadcastSelection(const QString &targetId, qu
 		return;
 	}
 
-	const QString selectionStreamKey = session->youtubeResolvedStreamKey.isEmpty()
+	const auto &policy = session->youtubeStartPolicy;
+	const bool studioRecheck = !session->youtubePreflight && policy.studioManaged;
+	const QString selectionStreamKey = policy.studioManaged || session->youtubeResolvedStreamKey.isEmpty()
 					       ? target->streamKey
 					       : session->youtubeResolvedStreamKey;
 	auto *prepared = session->youtubeReservation.get();
@@ -3588,21 +4324,68 @@ void OutputManager::processYouTubeBroadcastSelection(const QString &targetId, qu
 						    : runtimeStatusForTarget(targetId).broadcastId;
 	auto selection = initial
 		? selectYouTubeStartCandidate(broadcasts, streamsById, selectionStreamKey, preparedId, viewerId,
-					      prepared && prepared->selectionRequired())
+					      prepared && prepared->selectionRequired(), session->youtubeStartPolicy)
 		: selectYouTubeBroadcast(broadcasts, streamsById, selectionStreamKey, preferredBroadcastId,
-					 session->youtubePreflight ? YouTubeBroadcastSelectionMode::Preflight
+					 (session->youtubePreflight || studioRecheck) ? YouTubeBroadcastSelectionMode::Preflight
 								   : YouTubeBroadcastSelectionMode::ActiveSignal);
 	const bool usingPrepared = pinned && preparedId == selection.broadcast.value(QStringLiteral("id")).toString();
-	if (initial && usingPrepared && !prepared->matches(selection.broadcast)) {
-		// A changed reservation must be reviewed again, even when it is the sole result.
+	if (initial && selection.state == YouTubeBroadcastSelectionState::Selected &&
+	    !canSkipYouTubeViewerBroadcastSelection(selection, viewerId)) {
+		// Offer the settings editor for other reservations before sending RTMP.
 		selection.state = YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable;
 		selection.broadcast = {};
 		selection.streamKey.clear();
 	}
 	const auto state = selection.state;
 	const bool unavailable = state == YouTubeBroadcastSelectionState::PreferredBroadcastUnavailable;
-	const bool retryPreferred = unavailable && shouldRetryYouTubePreferredBroadcastAfterRtmp(
-		session->youtubePreflight, session->youtubeSignalActiveAtMs > 0, attempt);
+	const auto check = session->youtubePreflight ? YouTubeApprovalCheck::Incomplete
+						  : checkYouTubeApproval(broadcasts, session->youtubeApprovedSettings);
+	if (stopForYouTubeApproval(targetId, *session, check))
+		return;
+	const bool retryPreferred = (unavailable || (studioRecheck && check == YouTubeApprovalCheck::Incomplete)) &&
+		shouldRetryYouTubePreferredBroadcastAfterRtmp(session->youtubePreflight, session->youtubeSignalActiveAtMs > 0, attempt);
+	if (retryPreferred) {
+		const auto conflict = youtubeSendingConflict(broadcasts, streamsById, preferredBroadcastId,
+							     selectionStreamKey, policy);
+		if (conflict != YouTubeStreamConflict::None) {
+			completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
+			session->youtubeStopReason = youtubeConflictText(conflict);
+			failYouTubeLookup(targetId, session->youtubeStopReason, sessionSerial);
+			return;
+		}
+	}
+	// Studio controls these broadcasts. Verify the approved binding
+	// even when its primary signal is idle, without issuing a transition.
+	if (studioRecheck && !retryPreferred) {
+		completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
+		if (check != YouTubeApprovalCheck::Verified || session->youtubeStudioFingerprint.isEmpty() ||
+		    youtubeBroadcastFingerprint(selection) != session->youtubeStudioFingerprint) {
+			failYouTubeLookup(targetId, QStringLiteral("YouTube Studio binding changed."), sessionSerial);
+			return;
+		}
+		const auto conflict = youtubeStartConflict(broadcasts, streamsById, selection, selectionStreamKey, policy);
+		if (conflict != YouTubeStreamConflict::None) {
+			session->youtubeStopReason = youtubeConflictText(conflict);
+			failYouTubeLookup(targetId, session->youtubeStopReason, sessionSerial);
+			return;
+		}
+		resetTransientRetries();
+		session->youtubeAuthRefreshRetried = false;
+		// A verified connection supersedes any interrupted status refresh.
+		session->youtubeStudioAuthRefreshRetried = false;
+		session->youtubeStudioRefreshFailures = 0;
+		session->youtubeStudioStatusFailures = 0;
+		if (session->youtubeRecheckPending) {
+			session->youtubeRecheckPending = false;
+			maybeStartYouTubeBroadcast(targetId, sessionSerial);
+			return;
+		}
+		const auto status = youtubeStudioStatus(selection.broadcast, target->youtubeDualOutput);
+		if (status.state != PlatformLiveState::Live)
+			scheduleStudioStatusCheck(targetId, sessionSerial, operationGeneration, preferredBroadcastId, YouTubeStudioInitialChecks);
+		setRuntimePlatform(targetId, sessionSerial, status.state, status.message);
+		return;
+	}
 	const bool sameKey = !selection.streamKey.isEmpty() && selection.streamKey == selectionStreamKey.trimmed();
 	const bool reviewed = manual || session->youtubeReview.automaticallySelected();
 	const bool pinChanged = !session->youtubePreflight && pinned &&
@@ -3647,7 +4430,20 @@ void OutputManager::processYouTubeBroadcastSelection(const QString &targetId, qu
 	if (multiple || unavailable) {
 		resetTransientRetries();
 		completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
-		const auto choices = session->youtubeReview.offer(selection.candidates, streamsById, selectionStreamKey);
+		auto choices = session->youtubeReview.offer(selection.candidates, streamsById,
+							     policy.verticalOnly ? policy.verticalKey : selectionStreamKey);
+		for (int i = 0; i < choices.size(); ++i) {
+			auto choice = choices.at(i).toObject();
+			const bool splitRecovery = target->youtubeBroadcastMode == YouTubeBroadcastMode::ArchiveRotation &&
+				!policy.studioManaged &&
+				!findYouTubeArchiveSplit(youtubeReservationDirectory(), choice.value("id").toString()).path.isEmpty();
+			const bool editable = session->youtubePreflight && !choice.contains("dskBlockReason") &&
+				!splitRecovery && choice.value("status").toObject().value("lifeCycleStatus") == QLatin1String("ready");
+			choice.insert("dskEditable", editable);
+			choice.insert("dskAutoStartEditable", editable && youtubeAutoStartInputIdle(choice, streamsById));
+			choice.insert("dskArchiveRecovery", splitRecovery);
+			choices[i] = choice;
+		}
 		session->youtubeAwaitingSelection = !choices.isEmpty();
 		QString reason = QStringLiteral("YouTube broadcast start blocked: selected broadcast unavailable. Choose another broadcast in DSK Streaming.");
 		if (choices.isEmpty())
@@ -3685,6 +4481,62 @@ void OutputManager::processYouTubeBroadcastSelection(const QString &targetId, qu
 				return;
 			}
 			ensureRuntimeStatus(targetId).broadcastId = broadcastId;
+			if (session->youtubeNative && session->youtubePreflight &&
+			    (obsStarting_ || obs_frontend_streaming_active() || !obsYouTubeDelayDisabled() ||
+			     session->youtubeNativeReviewGeneration != obsStreamingGeneration_ ||
+			     selection.streamKey.isEmpty() || selection.streamKey != obsNativeYouTubeKey() ||
+			     lifecycle != QStringLiteral("ready") || !youtubeAutoStartInputIdle(selectedBroadcast, streamsById))) {
+				completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
+				setTargetApiWarning(targetId, QStringLiteral("YouTube broadcast start blocked: OBS must be idle and use the selected broadcast's ready horizontal input."), sessionSerial);
+				return;
+			}
+			const auto split = target->youtubeBroadcastMode == YouTubeBroadcastMode::ArchiveRotation && !policy.studioManaged
+				? findYouTubeArchiveSplit(youtubeReservationDirectory(), broadcastId)
+				: YouTubeArchiveSplit{};
+			if (!session->youtubeNative && (session->youtubePreflight || !split.path.isEmpty()) &&
+			    (obsStarting_ || obs_frontend_streaming_active()) &&
+			    policy.conflictsWithObsKey(obsNativeYouTubeKey(false), selection.streamKey)) {
+				completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
+				setTargetApiWarning(targetId, QStringLiteral("YouTube broadcast start blocked: OBS already uses the selected input."), sessionSerial);
+				return;
+			}
+			if (!split.path.isEmpty()) {
+				if (!session->youtubeRequestedSettings.isEmpty()) {
+					completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
+					failYouTubeLookup(targetId, QStringLiteral("Archive recovery settings follow the previous broadcast. Select the event again."), sessionSerial);
+					return;
+				}
+				const auto streamId = selectedBroadcast.value("contentDetails").toObject().value("boundStreamId").toString();
+				const auto privacy = selectedBroadcast.value("status").toObject().value("privacyStatus").toString();
+				resetTransientRetries();
+				const bool alreadyTransitioning = lifecycle == "live" || lifecycle == "liveStarting";
+				if (!youtubeArchiveSplitMatchesStream(split, streamId) || privacy != split.privacy ||
+				    (!alreadyTransitioning && !youtubeArchiveFrameMatches(selectedBroadcast, broadcastId, streamId, privacy))) {
+					completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
+					failYouTubeLookup(targetId, QStringLiteral("Archive recovery blocked: the selected broadcast settings changed."), sessionSerial);
+					return;
+				}
+				const bool previousConfirmed = session->youtubeRotationCurrentCompleted &&
+					session->youtubeRotationClaim == split.path &&
+					session->youtubeRotationStreamId == streamId;
+				session->youtubeRotationCurrentCompleted = previousConfirmed;
+				session->youtubeRotationClaim = split.path;
+				session->youtubeRotationCurrentBroadcastId = split.currentId;
+				session->youtubeRotationCurrentBroadcast = QJsonObject{{"status", QJsonObject{{"privacyStatus", split.privacy}}}};
+				session->youtubeRotationNextBroadcastId = split.nextId;
+				session->youtubeRotationStreamId = streamId;
+				session->youtubeRotationInsertSent = true;
+				if (!previousConfirmed) {
+					session->youtubeRotationPolls = 0;
+					pollYouTubeRotationBroadcast(targetId, sessionSerial, operationGeneration, accessToken,
+								     split.currentId, true);
+					return;
+				}
+				if (!session->youtubePreflight) {
+					startNextYouTubeRotationBroadcast(targetId, sessionSerial, operationGeneration, accessToken);
+					return;
+				}
+			}
 			if (session->youtubePreflight) {
 				if (selection.streamKey.isEmpty()) {
 					resetTransientRetries();
@@ -3695,24 +4547,31 @@ void OutputManager::processYouTubeBroadcastSelection(const QString &targetId, qu
 						sessionSerial);
 					return;
 				}
-				const auto conflict = youtubeStreamConflict(broadcasts, streamsById, selection);
+				const auto conflict = youtubeStartConflict(broadcasts, streamsById, selection, selectionStreamKey,
+									   session->youtubeStartPolicy);
 				if (conflict != YouTubeStreamConflict::None) {
 					resetTransientRetries();
 					completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
-					QString message;
-					if (conflict == YouTubeStreamConflict::Live)
-						message = QStringLiteral("YouTube broadcast start blocked: this key is in use by another live or starting broadcast.");
-					else if (conflict == YouTubeStreamConflict::Unverified)
-						message = QStringLiteral("YouTube broadcast start blocked: could not verify another broadcast on this key.");
-					else
-						message = QStringLiteral("YouTube broadcast start blocked: another broadcast using this stream key has Auto-start enabled. Disable Auto-start on the other broadcast, then retry.");
+					const auto message = QStringLiteral("YouTube broadcast start blocked: input conflict. ") +
+							     youtubeConflictText(conflict);
 					setTargetApiWarning(targetId, message, sessionSerial);
 					return;
 				}
 
+				if (!session->youtubeRequestedSettings.isEmpty()) {
+					if (session->youtubeRequestedSettings.contains("enableAutoStart") &&
+					    !youtubeAutoStartInputIdle(selectedBroadcast, streamsById)) {
+						completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
+						setTargetApiWarning(targetId, QStringLiteral("YouTube Auto-start can only be changed while the input is idle."), sessionSerial);
+						return;
+					}
+					updateSelectedYouTubeSettings(targetId, sessionSerial, operationGeneration, accessToken,
+								      selection);
+					return;
+				}
 				resetTransientRetries();
 				completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
-				if (!usingPrepared && !manual && !session->youtubeReview.rememberPrivate(selection)) {
+				if (!usingPrepared && !manual && !session->youtubeReview.rememberAutomaticSelection(selection)) {
 					setTargetApiWarning(targetId, QStringLiteral("YouTube broadcast start blocked: selected broadcast settings changed."), sessionSerial);
 					return;
 				}
@@ -3723,6 +4582,9 @@ void OutputManager::processYouTubeBroadcastSelection(const QString &targetId, qu
 					setTargetApiWarning(targetId, QStringLiteral("YouTube broadcast start blocked: prepared reservation is busy or unconfirmed."), sessionSerial);
 					return;
 				}
+				session->youtubeApprovedSettings = youtubeApprovedSettingsFor(selection.broadcast);
+				if (policy.studioManaged || session->youtubeNative)
+					session->youtubeStudioFingerprint = youtubeBroadcastFingerprint(selection);
 				session->youtubeResolvedStreamKey = selection.streamKey;
 				if (session->youtubeReservation && !session->youtubeReservation->exists())
 					session->youtubeReservation.reset();
@@ -3735,8 +4597,47 @@ void OutputManager::processYouTubeBroadcastSelection(const QString &targetId, qu
 						   QStringLiteral("Selected YouTube broadcast confirmed - connecting RTMP"));
 				logInfo(QStringLiteral("%1: YouTube preflight selected broadcast %2; starting RTMP output.")
 						.arg(target->name, broadcastIdForLog(broadcastId)));
-				if (!startIndependentTarget(*target, session))
+				if (usesSavedYouTubeVerticalOutput(*target)) {
+					auto vertical = selectedYouTubeVerticalRoute(*target);
+					session->youtubeResolvedStreamKey = session->youtubeStartPolicy.verticalKey;
+					if (!startIndependentTarget(vertical, session)) {
+						setTargetError(*target, vertical.lastError);
+						releaseSession(targetId, false, sessionSerial);
+					}
+					return;
+				}
+				const QString childId = target->youtubeDualOutput ? youtubeVerticalOutputId(targetId) : QString();
+				if (target->youtubeDualOutput) {
+					auto *child = findTarget(childId);
+					QString error;
+					auto *video = child ? videoForTarget(*child, effectiveProfileForTarget(*child), &error) : nullptr;
+					const auto *info = video ? video_output_get_info(video) : nullptr;
+					if (!info || info->height <= info->width) {
+						setTargetError(*target, QStringLiteral("9:16 video unavailable. Check the vertical canvas."));
+						releaseSession(targetId, false, sessionSerial);
+						return;
+					}
+				}
+				if (session->youtubeNative) {
+					session->youtubeNativeRequested = true;
+					const auto peers = session->youtubeNativePeers;
+					emit obsYouTubeStartApproved(peers);
+					QTimer::singleShot(30000, this, [this, targetId, sessionSerial]() {
+						auto *pending = sessionForTarget(targetId);
+						if (pending && pending->serial == sessionSerial && !obsStartHandled_) {
+							pending->youtubeStopReason = QStringLiteral("OBS did not confirm the native YouTube stream start.");
+							failYouTubeLookup(targetId, pending->youtubeStopReason, sessionSerial);
+						}
+					});
+					return;
+				}
+				if (!startIndependentTarget(*target, session)) {
 					releaseSession(targetId, false, sessionSerial);
+					return;
+				}
+				if (!childId.isEmpty() && sessionMatches(targetId, sessionSerial) && !session->pendingRelease &&
+				    !startSingleTarget(childId))
+					stopSingleTarget(targetId);
 				return;
 			}
 			if (lifecycle == QStringLiteral("live")) {
@@ -3747,7 +4648,6 @@ void OutputManager::processYouTubeBroadcastSelection(const QString &targetId, qu
 				clearTargetApiWarning(targetId);
 				setRuntimePlatform(targetId, sessionSerial, PlatformLiveState::Live, QStringLiteral("YouTube broadcast is live"));
 				emit statusMessage(QString("%1: YouTube broadcast is already live.").arg(target->name));
-				notifyCommentViewerYouTubeStarted(targetId, sessionSerial, broadcastId);
 				armYouTubeArchiveRotation(targetId, sessionSerial, selectedBroadcast);
 				return;
 			}
@@ -3908,6 +4808,8 @@ void OutputManager::armYouTubeArchiveRotation(const QString &targetId, quint64 s
 					 .value(QStringLiteral("boundStreamId"))
 					 .toString()
 					 .trimmed();
+	if (session->youtubeRotationInsertSent && currentBroadcastId == session->youtubeRotationCurrentBroadcastId)
+		return;
 	if (currentBroadcastId.isEmpty() || streamId.isEmpty()) {
 		logWarning(QStringLiteral("%1: YouTube archive rotation was not armed because the live broadcast or bound stream ID was missing.")
 				   .arg(target->name));
@@ -3924,6 +4826,8 @@ void OutputManager::armYouTubeArchiveRotation(const QString &targetId, quint64 s
 	session->youtubeRotationCurrentBroadcastId = currentBroadcastId;
 	session->youtubeRotationStreamId = streamId;
 	session->youtubeRotationNextBroadcastId.clear();
+	session->youtubeRotationRetries = 0;
+	session->youtubeRotationInsertSent = false;
 	session->youtubeRotationNextPart = youtubeNextArchivePart(
 		currentBroadcast.value(QStringLiteral("snippet")).toObject().value(QStringLiteral("title")).toString());
 	session->youtubeRotationCurrentCompleted = false;
@@ -3964,8 +4868,7 @@ void OutputManager::beginYouTubeArchiveRotation(const QString &targetId, quint64
 
 	const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
 	if (!session->youtubeAccessToken.isEmpty() && session->youtubeAccessTokenExpiresAtMs > nowMs + 30000) {
-		createYouTubeRotationBroadcast(targetId, sessionSerial, operationGeneration,
-					       session->youtubeAccessToken);
+		verifyYouTubeRotationFrames(targetId, sessionSerial, operationGeneration, session->youtubeAccessToken, false);
 		return;
 	}
 	refreshYouTubeRotationAccessToken(targetId, sessionSerial, operationGeneration);
@@ -4017,6 +4920,58 @@ void OutputManager::refreshYouTubeRotationAccessToken(const QString &targetId, q
 		session->youtubeAccessToken = accessToken;
 		session->youtubeAccessTokenExpiresAtMs =
 			QDateTime::currentMSecsSinceEpoch() + static_cast<qint64>(expiresInSeconds) * 1000;
+		verifyYouTubeRotationFrames(targetId, sessionSerial, operationGeneration, accessToken, false);
+	});
+}
+
+void OutputManager::verifyYouTubeRotationFrames(const QString &targetId, quint64 sessionSerial,
+						quint64 operationGeneration, const QString &accessToken, bool beforeCompletion)
+{
+	auto *session = sessionForTarget(targetId);
+	if (!session || !youtubeOperationMatches(targetId, sessionSerial, operationGeneration))
+		return;
+	const auto currentId = session->youtubeRotationCurrentBroadcastId;
+	const auto nextId = session->youtubeRotationNextBroadcastId;
+	QUrl url(QStringLiteral("https://www.googleapis.com/youtube/v3/liveBroadcasts"));
+	QUrlQuery query;
+	query.addQueryItem("part", "id,snippet,contentDetails,status");
+	query.addQueryItem("id", beforeCompletion ? currentId + "," + nextId : currentId);
+	url.setQuery(query);
+	HttpRequest request;
+	request.url = url;
+	request.timeoutMs = PlatformApiTimeoutMs;
+	request.headers.push_back({"Authorization", "Bearer " + accessToken.toUtf8()});
+	http_->send(std::move(request), [this, targetId, sessionSerial, operationGeneration, accessToken,
+					 beforeCompletion, currentId, nextId](HttpResponse response) {
+		auto *s = sessionForTarget(targetId);
+		if (!s || !youtubeOperationMatches(targetId, sessionSerial, operationGeneration))
+			return;
+		const auto items = QJsonDocument::fromJson(response.body).object().value("items").toArray();
+		QJsonObject current, next;
+		for (const auto &item : items) {
+			const auto frame = item.toObject();
+			if (frame.value("id").toString() == currentId)
+				current = frame;
+			else if (frame.value("id").toString() == nextId)
+				next = frame;
+		}
+		const auto privacy = current.value("status").toObject().value("privacyStatus").toString();
+		if (!response.isSuccess() || items.size() != (beforeCompletion ? 2 : 1) ||
+		    !youtubeArchiveFrameMatches(current, currentId, s->youtubeRotationStreamId) ||
+		    (beforeCompletion && !youtubeArchiveFrameMatches(next, nextId, s->youtubeRotationStreamId, privacy))) {
+			if (response.statusCode == 403 || response.statusCode == 429)
+				s->youtubeRotationRetries = 3;
+			failYouTubeArchiveRotation(targetId, sessionSerial, operationGeneration,
+						   QStringLiteral("Could not verify archive IDs, privacy, stream binding or readiness."));
+			return;
+		}
+		if (beforeCompletion) {
+			s->youtubeRotationCurrentBroadcast = current;
+			completeCurrentYouTubeRotationBroadcast(targetId, sessionSerial, operationGeneration, accessToken);
+			return;
+		}
+		s->youtubeRotationCurrentBroadcast = current;
+		s->youtubeRotationNextPart = youtubeNextArchivePart(current.value("snippet").toObject().value("title").toString());
 		createYouTubeRotationBroadcast(targetId, sessionSerial, operationGeneration, accessToken);
 	});
 }
@@ -4044,6 +4999,20 @@ void OutputManager::createYouTubeRotationBroadcast(const QString &targetId, quin
 	request.headers.push_back({QByteArrayLiteral("Authorization"), QByteArrayLiteral("Bearer ") + accessToken.toUtf8()});
 	request.headers.push_back({QByteArrayLiteral("Content-Type"), QByteArrayLiteral("application/json")});
 	request.body = QJsonDocument(body).toJson(QJsonDocument::Compact);
+	// A lost insert response cannot distinguish failure from an already created frame.
+	if (session->youtubeRotationInsertSent) {
+		failYouTubeArchiveRotation(targetId, sessionSerial, operationGeneration,
+					   QStringLiteral("A previous create request needs review."));
+		return;
+	}
+	session->youtubeRotationInsertSent = true;
+	session->youtubeRotationClaim = claimYouTubeArchiveSplit(youtubeReservationDirectory(),
+								 session->youtubeRotationCurrentBroadcastId);
+	if (session->youtubeRotationClaim.isEmpty()) {
+		failYouTubeArchiveRotation(targetId, sessionSerial, operationGeneration,
+					   QStringLiteral("Archive creation is already pending or could not be recorded."));
+		return;
+	}
 	logInfo(QStringLiteral("%1: Creating YouTube archive part %2 while the current broadcast remains live.")
 			.arg(target->name)
 			.arg(session->youtubeRotationNextPart));
@@ -4052,6 +5021,17 @@ void OutputManager::createYouTubeRotationBroadcast(const QString &targetId, quin
 			return;
 		const QString error = platformHttpError(response);
 		if (!error.isEmpty()) {
+			auto *s = sessionForTarget(targetId);
+			const auto apiError = QJsonDocument::fromJson(response.body).object().value("error").toObject();
+			const bool rejected = response.transportError.isEmpty() &&
+				(response.statusCode == 400 || response.statusCode == 401 || response.statusCode == 403) &&
+				apiError.value("code").toInt() == response.statusCode;
+			if (s && rejected && QFile::remove(s->youtubeRotationClaim)) {
+				s->youtubeRotationClaim.clear();
+				s->youtubeRotationInsertSent = false;
+				// Do not repeatedly call a provider that rejected the request.
+				s->youtubeRotationRetries = 3;
+			}
 			failYouTubeArchiveRotation(targetId, sessionSerial, operationGeneration,
 						   QStringLiteral("next broadcast creation failed: %1").arg(error));
 			return;
@@ -4061,13 +5041,20 @@ void OutputManager::createYouTubeRotationBroadcast(const QString &targetId, quin
 						 .value(QStringLiteral("id"))
 						 .toString()
 						 .trimmed();
-		if (nextBroadcastId.isEmpty()) {
+		auto *current = sessionForTarget(targetId);
+		if (!current || nextBroadcastId.isEmpty() || nextBroadcastId == current->youtubeRotationCurrentBroadcastId) {
 			failYouTubeArchiveRotation(targetId, sessionSerial, operationGeneration,
 						   QStringLiteral("next broadcast creation returned no ID."));
 			return;
 		}
-		if (Session *session = sessionForTarget(targetId))
-			session->youtubeRotationNextBroadcastId = nextBroadcastId;
+		const auto privacy = current->youtubeRotationCurrentBroadcast.value("status").toObject().value("privacyStatus").toString();
+		if (!saveYouTubeArchiveSplit(current->youtubeRotationClaim, current->youtubeRotationCurrentBroadcastId,
+					     nextBroadcastId, current->youtubeRotationStreamId, privacy)) {
+			failYouTubeArchiveRotation(targetId, sessionSerial, operationGeneration,
+						   QStringLiteral("The created archive ID could not be recorded. Check YouTube Studio."));
+			return;
+		}
+		current->youtubeRotationNextBroadcastId = nextBroadcastId;
 		bindYouTubeRotationBroadcast(targetId, sessionSerial, operationGeneration, accessToken,
 					     nextBroadcastId);
 	});
@@ -4101,7 +5088,14 @@ void OutputManager::bindYouTubeRotationBroadcast(const QString &targetId, quint6
 						   QStringLiteral("next broadcast binding failed: %1").arg(error));
 			return;
 		}
-		completeCurrentYouTubeRotationBroadcast(targetId, sessionSerial, operationGeneration, accessToken);
+		const auto bound = QJsonDocument::fromJson(response.body).object();
+		const auto *s = sessionForTarget(targetId);
+		if (!s || bound.value("id").toString() != s->youtubeRotationNextBroadcastId ||
+		    bound.value("contentDetails").toObject().value("boundStreamId").toString() != s->youtubeRotationStreamId) {
+			failYouTubeArchiveRotation(targetId, sessionSerial, operationGeneration, "Archive binding mismatch.");
+			return;
+		}
+		verifyYouTubeRotationFrames(targetId, sessionSerial, operationGeneration, accessToken, true);
 	});
 }
 
@@ -4112,6 +5106,13 @@ void OutputManager::completeCurrentYouTubeRotationBroadcast(const QString &targe
 	Session *session = sessionForTarget(targetId);
 	if (!session || !youtubeOperationMatches(targetId, sessionSerial, operationGeneration))
 		return;
+	const auto privacy = session->youtubeRotationCurrentBroadcast.value("status").toObject().value("privacyStatus").toString();
+	if (!saveYouTubeArchiveSplit(session->youtubeRotationClaim, session->youtubeRotationCurrentBroadcastId,
+				     session->youtubeRotationNextBroadcastId, session->youtubeRotationStreamId, privacy)) {
+		failYouTubeArchiveRotation(targetId, sessionSerial, operationGeneration,
+					   QStringLiteral("The verified next archive could not be recorded."));
+		return;
+	}
 	QUrl url(QStringLiteral("https://www.googleapis.com/youtube/v3/liveBroadcasts/transition"));
 	QUrlQuery query;
 	query.addQueryItem(QStringLiteral("part"), QStringLiteral("id,status"));
@@ -4175,7 +5176,9 @@ void OutputManager::pollYouTubeRotationBroadcast(const QString &targetId, quint6
 						  .toObject()
 						  .value(QStringLiteral("lifeCycleStatus"))
 						  .toString();
-		if (!error.isEmpty() || broadcast.isEmpty()) {
+		if (!error.isEmpty() || items.size() != 1 || broadcast.value("id").toString() != broadcastId) {
+			if (!error.isEmpty() && !isRetryableYouTubeResponse(response, error))
+				session->youtubeRotationPolls = YouTubeArchiveTransitionMaxPolls;
 			if (++session->youtubeRotationPolls >= YouTubeArchiveTransitionMaxPolls) {
 				failYouTubeArchiveRotation(targetId, sessionSerial, operationGeneration,
 							   QStringLiteral("YouTube did not confirm the archive transition."),
@@ -4196,6 +5199,11 @@ void OutputManager::pollYouTubeRotationBroadcast(const QString &targetId, quint6
 			if (lifecycle == QStringLiteral("complete")) {
 				session->youtubeRotationCurrentCompleted = true;
 				session->youtubeRotationPolls = 0;
+				if (session->youtubePreflight) {
+					completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
+					maybeStartYouTubeBroadcast(targetId, sessionSerial);
+					return;
+				}
 				startNextYouTubeRotationBroadcast(targetId, sessionSerial, operationGeneration, accessToken);
 				return;
 			}
@@ -4206,6 +5214,18 @@ void OutputManager::pollYouTubeRotationBroadcast(const QString &targetId, quint6
 				return;
 			}
 		} else if (lifecycle == QStringLiteral("live")) {
+			const auto privacy = session->youtubeRotationCurrentBroadcast.value("status").toObject().value("privacyStatus");
+			if (!youtubeArchiveFrameMatches(broadcast, broadcastId, session->youtubeRotationStreamId) ||
+			    broadcast.value("status").toObject().value("privacyStatus") != privacy) {
+				failYouTubeArchiveRotation(targetId, sessionSerial, operationGeneration,
+							   QStringLiteral("The live archive settings changed."), true);
+				return;
+			}
+			if (!session->youtubeRotationClaim.isEmpty()) {
+				if (!QFile::remove(session->youtubeRotationClaim))
+					logWarning(QStringLiteral("Could not clear the completed YouTube split marker."));
+				session->youtubeRotationClaim.clear();
+			}
 			ensureRuntimeStatus(targetId).broadcastId = broadcastId;
 			completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
 			if (OutputTarget *target = findTarget(targetId)) {
@@ -4216,7 +5236,6 @@ void OutputManager::pollYouTubeRotationBroadcast(const QString &targetId, quint6
 				emit statusMessage(QStringLiteral("%1: YouTube archive switched successfully; RTMP stayed connected.")
 							   .arg(target->name));
 			}
-			notifyCommentViewerYouTubeStarted(targetId, sessionSerial, broadcastId);
 			armYouTubeArchiveRotation(targetId, sessionSerial, broadcast);
 			return;
 		} else if (++session->youtubeRotationPolls >= YouTubeArchiveTransitionMaxPolls) {
@@ -4241,6 +5260,58 @@ void OutputManager::startNextYouTubeRotationBroadcast(const QString &targetId, q
 	Session *session = sessionForTarget(targetId);
 	if (!session || !youtubeOperationMatches(targetId, sessionSerial, operationGeneration) ||
 	    session->youtubeRotationNextBroadcastId.isEmpty())
+		return;
+	const auto id = session->youtubeRotationNextBroadcastId;
+	const auto privacy = session->youtubeRotationCurrentBroadcast.value("status").toObject().value("privacyStatus").toString();
+	QUrl url(QStringLiteral("https://www.googleapis.com/youtube/v3/liveBroadcasts"));
+	QUrlQuery query;
+	query.addQueryItem("part", "id,status,contentDetails,snippet");
+	query.addQueryItem("id", id);
+	url.setQuery(query);
+	HttpRequest request;
+	request.url = url;
+	request.timeoutMs = PlatformApiTimeoutMs;
+	request.headers.push_back({"Authorization", "Bearer " + accessToken.toUtf8()});
+	http_->send(std::move(request), [this, targetId, sessionSerial, operationGeneration, accessToken, id, privacy](HttpResponse response) {
+		auto *current = sessionForTarget(targetId);
+		if (!current || !youtubeOperationMatches(targetId, sessionSerial, operationGeneration))
+			return;
+		const auto items = QJsonDocument::fromJson(response.body).object().value("items").toArray();
+		const auto frame = items.isEmpty() ? QJsonObject{} : items.first().toObject();
+		if (!response.isSuccess() && isRetryableYouTubeResponse(response, platformHttpError(response)) &&
+		    ++current->youtubeRotationPolls < YouTubeArchiveTransitionMaxPolls) {
+			QTimer::singleShot(YouTubeArchiveTransitionPollMs, this,
+				[this, targetId, sessionSerial, operationGeneration, accessToken]() {
+					startNextYouTubeRotationBroadcast(targetId, sessionSerial, operationGeneration, accessToken);
+				});
+			return;
+		}
+		const bool valid = response.isSuccess() && items.size() == 1 && !privacy.isEmpty();
+		// A previous transition may already be taking effect after its response was lost.
+		const auto status = frame.value("status").toObject();
+		const auto details = frame.value("contentDetails").toObject();
+		const auto lifecycle = status.value("lifeCycleStatus").toString();
+		if (valid && frame.value("id").toString() == id &&
+		    status.value("privacyStatus").toString() == privacy &&
+		    details.value("boundStreamId").toString() == current->youtubeRotationStreamId &&
+		    (lifecycle == "live" || lifecycle == "liveStarting")) {
+			pollYouTubeRotationBroadcast(targetId, sessionSerial, operationGeneration, accessToken, id, false);
+			return;
+		}
+		if (!valid || !youtubeArchiveFrameMatches(frame, id, current->youtubeRotationStreamId, privacy)) {
+			failYouTubeArchiveRotation(targetId, sessionSerial, operationGeneration,
+						   QStringLiteral("The next archive could not be verified before going live."), true);
+			return;
+		}
+		transitionVerifiedYouTubeArchive(targetId, sessionSerial, operationGeneration, accessToken);
+	});
+}
+
+void OutputManager::transitionVerifiedYouTubeArchive(const QString &targetId, quint64 sessionSerial,
+						     quint64 operationGeneration, const QString &accessToken)
+{
+	auto *session = sessionForTarget(targetId);
+	if (!session || !youtubeOperationMatches(targetId, sessionSerial, operationGeneration))
 		return;
 	setRuntimePlatform(targetId, sessionSerial, PlatformLiveState::LiveStarting,
 			   QStringLiteral("Current archive saved - starting the next YouTube broadcast"));
@@ -4284,33 +5355,15 @@ void OutputManager::startNextYouTubeRotationBroadcast(const QString &targetId, q
 void OutputManager::failYouTubeArchiveRotation(const QString &targetId, quint64 sessionSerial,
 						quint64 operationGeneration,
 						const QString &message,
-						bool currentBroadcastMayBeComplete,
-						bool discardPreparedBroadcast)
+						bool currentBroadcastMayBeComplete)
 {
 	OutputTarget *target = findTarget(targetId);
 	Session *session = sessionForTarget(targetId);
 	if (!target || !session || !youtubeOperationMatches(targetId, sessionSerial, operationGeneration))
 		return;
-	if (!currentBroadcastMayBeComplete && discardPreparedBroadcast &&
-	    !session->youtubeRotationNextBroadcastId.isEmpty()) {
-		const QString preparedBroadcastId = session->youtubeRotationNextBroadcastId;
-		session->youtubeRotationNextBroadcastId.clear();
-		QUrl url(QStringLiteral("https://www.googleapis.com/youtube/v3/liveBroadcasts"));
-		QUrlQuery query;
-		query.addQueryItem(QStringLiteral("id"), preparedBroadcastId);
-		url.setQuery(query);
-		HttpRequest request;
-		request.url = url;
-		request.method = QByteArrayLiteral("DELETE");
-		request.timeoutMs = PlatformApiTimeoutMs;
-		request.headers.push_back({QByteArrayLiteral("Authorization"),
-					   QByteArrayLiteral("Bearer ") + session->youtubeAccessToken.toUtf8()});
-		http_->send(std::move(request),
-			    [this, targetId, sessionSerial, operationGeneration, message](HttpResponse response) {
-			if (!response.isSuccess())
-				logWarning(QStringLiteral("DSK could not remove an unused YouTube archive frame after a safe rotation failure."));
-			failYouTubeArchiveRotation(targetId, sessionSerial, operationGeneration, message, false, false);
-		});
+	if (session->youtubePreflight) {
+		completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
+		failYouTubeLookup(targetId, message, sessionSerial);
 		return;
 	}
 	const QString technical = QStringLiteral("YouTube archive rotation failed: %1").arg(message);
@@ -4343,6 +5396,13 @@ void OutputManager::failYouTubeArchiveRotation(const QString &targetId, quint64 
 	}
 
 	completeYouTubeOperation(targetId, sessionSerial, operationGeneration);
+	if (session->youtubeRotationInsertSent || ++session->youtubeRotationRetries > 3) {
+		setRuntimePlatform(targetId, sessionSerial, PlatformLiveState::Failed,
+				   QStringLiteral("Archive split paused. Check YouTube Studio."), technical);
+		emit statusMessage(QStringLiteral("%1: Archive split paused. Check the current and next frames in YouTube Studio.")
+					   .arg(target->name));
+		return;
+	}
 	setRuntimePlatform(targetId, sessionSerial, PlatformLiveState::Live,
 			   QStringLiteral("YouTube Live - archive split will retry in 5 minutes"), technical);
 	emit statusMessage(QStringLiteral("%1: Archive splitting failed safely; the current YouTube broadcast remains live. Retrying in 5 minutes.")
@@ -4360,16 +5420,22 @@ void OutputManager::failYouTubeLookup(const QString &targetId, const QString &me
 {
 	auto *session = sessionForTarget(targetId);
 	auto *target = findTarget(targetId);
-	if (!target || !session || session->serial != sessionSerial)
+	if (!target || !session || session->serial != sessionSerial || session->pendingRelease)
 		return;
 	const bool pinned = session->youtubeReservation && !session->youtubeReservation->broadcastId().isEmpty();
-	if (session->youtubePreflight || (!pinned && !session->youtubeReview.confirmed() &&
+	if (session->youtubePreflight || (!session->youtubeStartPolicy.studioManaged && !pinned && !session->youtubeReview.confirmed() &&
 					  !session->youtubeReview.automaticallySelected())) {
 		setTargetApiWarning(targetId, message, sessionSerial);
 		return;
 	}
 	// A terminal lookup failure must not leave an unverified ingest running.
-	session->youtubeStopReason = QStringLiteral("YouTube broadcast settings changed or could not be verified after connecting. Output stopped. Check Studio before retrying.");
+	if (session->youtubeStopReason.isEmpty())
+		session->youtubeStopReason = QStringLiteral("YouTube broadcast settings changed or could not be verified after connecting. Output stopped. Check Studio before retrying.");
+	const auto childId = youtubeVerticalOutputId(targetId);
+	if (auto *child = sessionForTarget(childId)) {
+		child->youtubeStopReason = session->youtubeStopReason;
+		stopSingleTarget(childId);
+	}
 	target->state = TargetState::Stopping;
 	setRuntimeTransport(targetId, sessionSerial, TransportState::Stopping, QStringLiteral("Stopping"));
 	releaseSession(targetId, true, sessionSerial);
@@ -4381,6 +5447,10 @@ void OutputManager::setTargetApiWarning(const QString &targetId, const QString &
 	if (!target || !sessionMatches(targetId, sessionSerial))
 		return;
 	Session *session = sessionForTarget(targetId);
+	if (session && !session->youtubePreflight && (session->youtubeStartPolicy.studioManaged || session->youtubeNative)) {
+		failYouTubeLookup(targetId, message, sessionSerial);
+		return;
+	}
 	const bool terminatePreflight =
 		session && session->serial == sessionSerial && session->youtubePreflight &&
 		!session->youtubeAwaitingSelection;
@@ -4485,33 +5555,51 @@ void OutputManager::handleOutputSignal(obs_output_t *output, quint64 expectedSer
 	} else if (signalName == QStringLiteral("activate")) {
 		target->state = TargetState::Live;
 		setRuntimeTransport(target->id, serial, TransportState::Active, QStringLiteral("RTMP sending"));
-		const PlatformLiveState platform = singleRuntimeStatus(target->id).platform;
-		if (isYouTubeTarget(*target) &&
-		    (platform == PlatformLiveState::Unknown || platform == PlatformLiveState::RtmpSignalOnly))
+		const auto runtime = singleRuntimeStatus(target->id);
+		if (isYouTubeTarget(*target) && !hasStudioBroadcastStatus(runtime) &&
+		    (runtime.platform == PlatformLiveState::Unknown || runtime.platform == PlatformLiveState::RtmpSignalOnly))
 			setRuntimePlatform(target->id, serial, PlatformLiveState::RtmpSignalOnly,
 					   QStringLiteral("RTMP connected - checking YouTube Live"));
-	} else if (signalName == QStringLiteral("reconnect")) {
+	} else if (signalName == QStringLiteral("reconnect") || signalName == QStringLiteral("reconnect_success")) {
 		target->state = TargetState::Live;
+		const bool connected = signalName == QStringLiteral("reconnect_success");
 		const bool keepArchiveRotationOperation = isYouTubeTarget(*target) &&
 			target->youtubeBroadcastMode == YouTubeBroadcastMode::ArchiveRotation &&
 			matched->youtubeOperationInFlight;
-		if (isYouTubeTarget(*target) && !keepArchiveRotationOperation) {
-			++matched->youtubeOperationGeneration;
-			++matched->youtubePollGeneration;
-			matched->youtubeOperationInFlight = false;
+		// Both edges invalidate earlier Studio checks, including checks made
+		// for the surviving feed while its peer was reconnecting.
+		const auto parentId = youtubeDualParentId(target->id);
+		const auto ownerId = parentId.isEmpty() ? target->id : parentId;
+		auto *owner = parentId.isEmpty() ? matched : sessionForTarget(parentId);
+		const bool studio = owner && !owner->youtubeStudioFingerprint.isEmpty();
+		if (owner && isYouTubeTarget(*target) && !keepArchiveRotationOperation && (!connected || studio)) {
+			++owner->youtubeOperationGeneration;
+			++owner->youtubePollGeneration;
+			owner->youtubeOperationInFlight = false;
+			owner->youtubeRecheckPending = false;
 		}
-		setRuntimeTransport(target->id,
-				    serial,
-				    TransportState::Reconnecting,
-				    reconnectDelaySeconds > 0 ? QStringLiteral("Reconnecting in %1 sec").arg(reconnectDelaySeconds)
-							      : QStringLiteral("Reconnecting"),
-				    reconnectDelaySeconds);
-	} else if (signalName == QStringLiteral("reconnect_success")) {
-		target->state = TargetState::Live;
-		matched->youtubeSignalActiveAtMs = QDateTime::currentMSecsSinceEpoch();
-		setRuntimeTransport(target->id, serial, TransportState::Connected, QStringLiteral("RTMP reconnected"));
-		if (isYouTubeTarget(*target))
-			maybeStartYouTubeBroadcast(target->id, serial);
+		if (connected) {
+			matched->youtubeSignalActiveAtMs = QDateTime::currentMSecsSinceEpoch();
+			setRuntimeTransport(target->id, serial, TransportState::Connected, QStringLiteral("RTMP reconnected"));
+			if (isYouTubeTarget(*target))
+				maybeStartYouTubeBroadcast(target->id, serial);
+		} else {
+			quint64 survivingSerial = 0;
+			if (studio && !owner->pendingRelease) {
+				const auto peerId = parentId.isEmpty() ? youtubeVerticalOutputId(target->id) : parentId;
+				const auto transport = singleRuntimeStatus(peerId).transport;
+				if (youtubeFeedSending(transport)) {
+					owner->youtubeSignalActiveAtMs = QDateTime::currentMSecsSinceEpoch();
+					survivingSerial = owner->serial;
+				}
+			}
+			setRuntimeTransport(target->id, serial, TransportState::Reconnecting,
+					    reconnectDelaySeconds > 0 ? QStringLiteral("Reconnecting in %1 sec").arg(reconnectDelaySeconds)
+								      : QStringLiteral("Reconnecting"),
+					    reconnectDelaySeconds);
+			if (survivingSerial)
+				maybeStartYouTubeBroadcast(ownerId, survivingSerial);
+		}
 	} else if (signalName == QStringLiteral("stopping")) {
 		target->state = TargetState::Stopping;
 		setRuntimeTransport(target->id, serial, TransportState::Stopping, QStringLiteral("Stopping"));
@@ -4541,6 +5629,14 @@ void OutputManager::handleOutputStopped(obs_output_t *output, quint64 expectedSe
 	if (targetId.isEmpty())
 		return;
 
+	// Only a terminal stop releases the secondary ingest. A reconnect still
+	// owns the key, including while the parent is waiting for an API reply.
+	const auto parentId = youtubeDualParentId(targetId);
+	if (!parentId.isEmpty()) {
+		if (auto *parent = sessionForTarget(parentId))
+			parent->youtubeStartPolicy.verticalKey.clear();
+	}
+
 	OutputTarget *target = findTarget(targetId);
 	if (target) {
 		const quint64 serial = stoppedSession->serial;
@@ -4566,6 +5662,10 @@ void OutputManager::handleOutputStopped(obs_output_t *output, quint64 expectedSe
 		}
 	}
 
+	// A surviving vertical output would have no owner for its next check.
+	const auto childId = youtubeVerticalOutputId(targetId);
+	if (auto *child = sessionForTarget(childId); child && !child->pendingRelease)
+		stopSingleTarget(childId);
 	releaseSession(stoppedSession, false);
 	if (!runtimeTargetIds_.contains(targetId))
 		emit targetsChanged();
@@ -4665,10 +5765,25 @@ void OutputManager::releaseSession(Session *session, bool requestStop)
 		}
 	}
 
+	const bool stopNative = requestStop && session->youtubeNativeRequested;
 	const auto youtubeStopReason = session->youtubeStopReason;
 	delete session;
 	sessions_.removeAt(i);
 	releaseTargetSceneCanvas(targetId);
+	if (stopNative && !shuttingDown_) {
+		if (obs_frontend_streaming_active() || obsStarting_) {
+			cancelPendingObsStart();
+			const auto generation = obsStreamingGeneration_;
+			QTimer::singleShot(0, this, [this, generation]() {
+				if (generation == obsStreamingGeneration_ && (obs_frontend_streaming_active() || obsStarting_)) {
+					suppressNextObsAutoStop();
+					obs_frontend_streaming_stop();
+				}
+			});
+		} else {
+			clearNextObsAutoStartSuppression();
+		}
+	}
 
 	const QString parentId = youtubeDualParentId(targetId);
 	if (!parentId.isEmpty() && finalizePendingRemoval(parentId))
@@ -4718,9 +5833,11 @@ void OutputManager::releaseAllSessionsNow()
 
 obs_service_t *OutputManager::createService(const OutputTarget &target, const QString &streamKey)
 {
+	if (!serverParamsOnly(streamKey).isEmpty())
+		hideRtmpUrlParamsInObsLog();
 	obs_data_t *serviceSettings = obs_data_create();
-	obs_data_set_string(serviceSettings, "server", target.serverUrl.toUtf8().constData());
-	obs_data_set_string(serviceSettings, "key", streamKey.toUtf8().constData());
+	obs_data_set_string(serviceSettings, "server", (target.serverUrl + serverParamsOnly(streamKey)).toUtf8().constData());
+	obs_data_set_string(serviceSettings, "key", streamKeyOnly(streamKey).toUtf8().constData());
 
 	const QByteArray serviceName = QString("dsk_service_%1").arg(target.id).toUtf8();
 	obs_service_t *service = obs_service_create("rtmp_custom", serviceName.constData(), serviceSettings, nullptr);
@@ -4972,8 +6089,31 @@ QString OutputManager::verticalCanvasUuid() const
 #endif
 }
 
-TwitchDualFormatState OutputManager::twitchDualFormatState() const
+bool OutputManager::obsNativeShown()
 {
+	config_t *config = obs_frontend_get_profile_config();
+	if (!config)
+		return true;
+	config_set_default_bool(config, "DSKStreamControls", "ShowObsStream", true);
+	return config_get_bool(config, "DSKStreamControls", "ShowObsStream");
+}
+
+void OutputManager::setObsNativeShown(bool shown)
+{
+	config_t *config = obs_frontend_get_profile_config();
+	if (!config)
+		return;
+	config_set_bool(config, "DSKStreamControls", "ShowObsStream", shown);
+	config_save_safe(config, "tmp", "bak");
+}
+
+TwitchDualFormatState OutputManager::twitchDualFormatState(bool obsStarting) const
+{
+	// OBS can fail to start without a STOPPED event, so a start in progress counts only briefly.
+	const bool starting = obsStarting ||
+		(obsStarting_ && QDateTime::currentMSecsSinceEpoch() - obsStartingAtMs_ < 30000);
+	if (!starting && !obsNativeShown() && !obs_frontend_streaming_active())
+		return TwitchDualFormatState::NotTwitch;
 	config_t *config = obs_frontend_get_profile_config();
 	const bool enhancedBroadcastingEnabled = config && config_get_bool(config, "Stream1", "EnableMultitrackVideo");
 	const char *selectedCanvas = config ? config_get_string(config, "Stream1", "MultitrackExtraCanvas") : nullptr;

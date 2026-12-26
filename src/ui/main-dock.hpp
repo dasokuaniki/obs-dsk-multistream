@@ -9,6 +9,7 @@ class QPushButton;
 class QLabel;
 class QStackedWidget;
 class QShowEvent;
+class QCheckBox;
 class QTableWidget;
 class QTableWidgetItem;
 class QToolButton;
@@ -17,12 +18,14 @@ namespace dsk {
 
 class SceneRouterDock;
 class StreamControlsDock;
+class TitleAccess;
 
 class MainDock : public QWidget {
 	Q_OBJECT
 
 public:
 	explicit MainDock(OutputManager *manager, QWidget *parent = nullptr);
+	void handleObsNativeStreamingStarting();
 	void handleObsNativeStreamingStateChanged(bool active);
 
 private slots:
@@ -46,9 +49,11 @@ private:
 	void moveSelectedTarget(int direction);
 
 	OutputManager *manager_ = nullptr;
+	TitleAccess *titleAccess_ = nullptr;
 	QTableWidget *table_ = nullptr;
 	QStackedWidget *pages_ = nullptr;
 	QWidget *targetsPage_ = nullptr;
+	QCheckBox *showObs_ = nullptr;
 	StreamControlsDock *streamControls_ = nullptr;
 	SceneRouterDock *sceneRouter_ = nullptr;
 	QToolButton *menuButton_ = nullptr;

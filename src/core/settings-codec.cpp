@@ -29,6 +29,7 @@ void outputTargetFromJsonInto(const QJsonObject &object, OutputTarget &target)
 	target.oauthRefreshToken = object.value("oauthRefreshToken").toString();
 	target.oauthRefreshTokenRef = object.value("oauthRefreshTokenRef").toString();
 	target.serverUrl = object.value("serverUrl").toString();
+	target.serverParams = object.value("serverParams").toBool();
 	target.streamKey = object.value("streamKey").toString();
 	target.youtubeDualOutput = object.value("youtubeDualOutput").toBool();
 	target.youtubeVerticalServer = object.value("youtubeVerticalServer").toString();
@@ -82,6 +83,8 @@ QJsonObject outputTargetToJson(const OutputTarget &target)
 	object.insert("oauthRefreshToken", target.oauthRefreshToken);
 	object.insert("oauthRefreshTokenRef", target.oauthRefreshTokenRef);
 	object.insert("serverUrl", target.serverUrl);
+	if (target.serverParams)
+		object.insert("serverParams", true);
 	object.insert("streamKey", target.streamKey);
 	if (target.youtubeDualOutput)
 		object.insert("youtubeDualOutput", true);

@@ -58,6 +58,11 @@ struct OutputTarget {
 	QString oauthRefreshToken;
 	QString oauthRefreshTokenRef;
 	QString serverUrl;
+	// The server URL came with a "?..." part. It is secret, so it is saved with the stream key.
+	bool serverParams = false;
+	// Inactive until the user reviews and saves the migrated row.
+	QString recoveryServerUrl;
+	QString recoveryVerticalServer;
 	QString streamKey;
 	bool youtubeDualOutput = false;
 	QString youtubeVerticalServer;
@@ -109,7 +114,13 @@ inline bool targetSupportsSeparateObsScene(const OutputTarget &target)
 	return !target.youtubeDualOutput && target.encoderGroup == EncoderGroup::DskHorizontal;
 }
 
-bool validateOutputTargetConfig(const OutputTarget &target, QString *errorMessage = nullptr, bool requireEnabled = true);
+// A saved stream key may carry the secret "?..." part of its server URL.
+QString joinServerParams(const QString &streamKey, const QString &params);
+QString streamKeyOnly(const QString &saved);
+QString serverParamsOnly(const QString &saved);
+
+bool validateOutputTargetConfig(const OutputTarget &target, QString *errorMessage = nullptr, bool requireEnabled = true,
+				bool savingDisconnect = false);
 QVector<QString> startAllTargetIds(const QVector<OutputTarget> &targets);
 
 } // namespace dsk

@@ -1,3 +1,7 @@
+#include "ui/button-height-style.hpp"
+#include "core/title-access.hpp"
+#include "core/title-session.hpp"
+#include "ui/stream-title-dialog.hpp"
 #include "core/oauth-connector.hpp"
 #include "core/oauth-provider.hpp"
 #include "core/output-target.hpp"
@@ -8,6 +12,7 @@
 #include "ui/stream-display-text.hpp"
 #include "ui/vertical-toolbar-widget.hpp"
 
+#include <QAbstractItemView>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
@@ -17,7 +22,10 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QEvent>
+#include <QEventLoop>
 #include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QLabel>
 #include <QImage>
@@ -37,6 +45,7 @@
 #include <QToolButton>
 #include <QUrlQuery>
 #include <QTimer>
+#include <QThread>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -76,6 +85,105 @@ void testTargetEditDialogAddDefaults()
 	check(accepted.sceneName.isEmpty(), "dialog defaults empty routed scene");
 	check(accepted.enabled, "dialog defaults target enabled");
 	check(accepted.startWithAll, "dialog defaults start-all enabled");
+	{
+		dsk::TargetEditDialog review(platforms);
+		auto legacy = accepted;
+		legacy.serverUrl.clear();
+		legacy.recoveryServerUrl = QStringLiteral("rtmps://example.test/live");
+		legacy.authCredentialRef = QStringLiteral("test-reference");
+		legacy.enabled = legacy.startWithAll = legacy.autoStartWithObs = false;
+		review.setTarget(legacy);
+		auto edited = legacy;
+		review.fillTarget(edited);
+		check(legacy.serverUrl.isEmpty() && edited.serverUrl == legacy.recoveryServerUrl &&
+		      edited.recoveryServerUrl.isEmpty() && !edited.autoStartWithObs && !edited.startWithAll,
+		      "migration endpoint only becomes active in the reviewed draft");
+		auto *key = review.findChild<QLineEdit *>("dskTargetStreamKey");
+		auto *server = review.findChild<QLineEdit *>("dskTargetServer");
+		check(key && server && edited.authCredentialRef.isEmpty(), "unbound reference stays inactive");
+		if (key && server) {
+			const auto reenter = key->placeholderText();
+			key->setText(QStringLiteral("test-input"));
+			check(review.acceptedTarget().streamKey == "test-input", "manual recovery accepts fresh input");
+			legacy.serverUrl = legacy.recoveryServerUrl;
+			legacy.recoveryServerUrl.clear();
+			review.setTarget(legacy);
+			const auto keep = key->placeholderText();
+			check(!reenter.isEmpty() && keep != reenter && review.acceptedTarget().authCredentialRef == legacy.authCredentialRef,
+			      "saved endpoint keeps the reference and gives a distinct hint");
+			server->setText("rtmps://other.test/live");
+			check(key->placeholderText() == reenter && review.acceptedTarget().authCredentialRef.isEmpty(),
+			      "changing the server immediately withdraws the keep hint");
+			server->setText(legacy.serverUrl);
+			check(key->placeholderText() == keep && review.acceptedTarget().authCredentialRef == legacy.authCredentialRef,
+			      "restoring the original endpoint restores the reference");
+		}
+	}
+	{
+		dsk::TargetEditDialog issued(platforms);
+		dsk::OutputTarget row;
+		row.id = QStringLiteral("issued");
+		row.name = QStringLiteral("Issued URL");
+		row.platformId = QStringLiteral("custom");
+		row.encoderGroup = dsk::EncoderGroup::DskHorizontal;
+		issued.setTarget(row);
+		auto *server = issued.findChild<QLineEdit *>("dskTargetServer");
+		auto *key = issued.findChild<QLineEdit *>("dskTargetStreamKey");
+		server->setText(QStringLiteral("rtmp://example.test/live?key=server-part"));
+		check(!issued.validateForSave(), "an issued server URL still needs a stream key");
+		key->setText(QStringLiteral("stream-part"));
+		auto saved = issued.acceptedTarget();
+		check(issued.validateForSave() && saved.serverUrl == "rtmp://example.test/live" && saved.serverParams &&
+		      dsk::streamKeyOnly(saved.streamKey) == "stream-part" &&
+		      dsk::serverParamsOnly(saved.streamKey) == "?key=server-part",
+		      "the secret part of a server URL is saved with the stream key");
+		issued.setTarget(saved);
+		check(!server->text().contains("server-part") && key->text() == "stream-part" &&
+		      issued.acceptedTarget().streamKey == saved.streamKey, "an unchanged edit keeps the hidden part");
+		key->setText(QStringLiteral("new-key"));
+		check(dsk::serverParamsOnly(issued.acceptedTarget().streamKey) == "?key=server-part", "a new key keeps a readable hidden part");
+		saved.streamKey.clear();
+		saved.authCredentialRef = QStringLiteral("test-reference");
+		issued.setTarget(saved);
+		check(issued.validateForSave() && issued.acceptedTarget().serverUrl == saved.serverUrl &&
+		      issued.acceptedTarget().serverParams && issued.acceptedTarget().authCredentialRef == saved.authCredentialRef,
+		      "a stored credential is kept with its hidden part");
+		key->setText(QStringLiteral("new-key"));
+		QString reason;
+		check(!issued.validateForSave(&reason) && !dsk::validationMessageForDisplay(reason).isEmpty(),
+		      "a new key asks for the full server URL");
+		server->setText(QStringLiteral("rtmp://example.test/live?key=next"));
+		check(issued.validateForSave() && issued.acceptedTarget().authCredentialRef.isEmpty() &&
+		      dsk::serverParamsOnly(issued.acceptedTarget().streamKey) == "?key=next", "a full new URL replaces both parts");
+		server->setText(QStringLiteral("rtmp://example.test/live"));
+		check(!issued.acceptedTarget().serverParams && issued.acceptedTarget().streamKey == "new-key", "a plain URL has no hidden part");
+		row.serverUrl = QStringLiteral("rtmp://example.test/live");
+		row.serverParams = true;
+		row.streamKey = QStringLiteral("stream-part\n?key=old");
+		row.authCredentialRef = QStringLiteral("test-reference");
+		for (const bool blank : {false, true}) {
+			issued.setTarget(row);
+			if (blank)
+				key->clear();
+			server->setText(QStringLiteral("rtmp://example.test/live?key=again"));
+			const auto pasted = issued.acceptedTarget();
+			check(issued.validateForSave() && dsk::streamKeyOnly(pasted.streamKey) == "stream-part" &&
+			      dsk::serverParamsOnly(pasted.streamKey) == "?key=again" && pasted.authCredentialRef.isEmpty(),
+			      "pasting the same server URL again keeps the saved stream key");
+		}
+		for (const auto *other : {"rtmp://other.test/live?key=again", "rtmp://example.test/live2?key=again",
+					  "rtmp://example.test.evil/live?key=again"}) {
+			issued.setTarget(row);
+			server->setText(QString::fromLatin1(other));
+			check(!issued.validateForSave(&reason) && !issued.acceptedTarget().streamKey.contains("stream-part") &&
+			      reason == "Stream key is needed for the new server." &&
+			      dsk::validationMessageForDisplay(reason) != reason, "a different server never gets the saved key");
+			key->setText(QStringLiteral("other-key"));
+			check(issued.validateForSave(), "a different server works with its own key");
+		}
+		server->setText(QStringLiteral("rtmp://user:pass@example.test/live"));
+		check(!issued.validateForSave(), "a login inside the server URL is still refused");
+	}
 
 	auto *platform = dialog.findChild<QComboBox *>(QStringLiteral("dskTargetPlatform"));
 	auto *presetServer = dialog.findChild<QPushButton *>(QStringLiteral("dskUsePresetServer"));
@@ -118,6 +226,27 @@ void testTargetEditDialogAddDefaults()
 			check(!platformHint->isHidden() && platformHint->text().contains("supplied by the platform"),
 			      "custom target explains where to get its RTMP URL");
 	}
+}
+
+void testRowButtonsIgnoreThemeHeight()
+{
+	QWidget host;
+	host.setStyleSheet(QStringLiteral("QPushButton { height: 19px; max-height: 19px; margin-top: 1px; "
+					  "margin-bottom: 1px; padding: 2px 16px; }"));
+	auto *layout = new QHBoxLayout(&host);
+	layout->setContentsMargins(0, 0, 0, 0);
+	auto *menu = new QToolButton(&host);
+	menu->setFixedSize(32, 30);
+	auto *start = new QPushButton(&host);
+	start->setFixedSize(42, 30);
+	start->setStyleSheet(QStringLiteral("QPushButton { border: 0; padding: 0; %1 }").arg(dsk::fixedButtonHeightStyle(30)));
+	layout->addWidget(menu);
+	layout->addWidget(start);
+	host.show();
+	QCoreApplication::processEvents();
+	check(start->height() == menu->height() && start->y() == menu->y() && host.rect().contains(start->geometry()),
+	      "start button lines up with the edit button and is not clipped under an OBS theme");
+	host.hide();
 }
 
 void testCanvasToolbarActualWidgetGeometry()
@@ -239,7 +368,7 @@ void testTargetEditDialogLocalizationAndAdvancedSettings()
 		      QStringLiteral("横用と縦用に、別々のYouTube配信キーを選んでください。"),
 	      "Japanese horizontal and vertical validation gives the corrective action");
 	check(dsk::streamDetailForDisplay(QStringLiteral("16:9: RTMP sending / 9:16: Reconnecting")) ==
-		      QStringLiteral("横：映像を送信中／縦：再接続中"),
+		      QStringLiteral("横：配信中／縦：再接続中"),
 	      "Japanese runtime detail localizes each horizontal and vertical output");
 	check(dsk::streamDetailForDisplay(QStringLiteral("16:9: Idle / 9:16: Failed: Failed to create video encoder.")) ==
 		      QStringLiteral("横：停止済み／縦：映像エンコーダーを起動できませんでした。出力設定を確認してください。"),
@@ -718,6 +847,17 @@ void testTargetEditDialogValidatesBeforeSave()
 	input.streamKey = "key";
 	dialog.setTarget(input);
 	check(dialog.validateForSave(&error), "dialog accepts a complete manual RTMP target");
+	input.authCredentialRef = "saved";
+	dialog.setTarget(input);
+	auto *server = dialog.findChild<QLineEdit *>("dskTargetServer");
+	check(server != nullptr, "server editor exists");
+	if (server) {
+		server->setText("rtmps://other.example.test/live");
+		dialog.fillTarget(migrated);
+		check(migrated.streamKey.isEmpty() && migrated.authCredentialRef.isEmpty(),
+		      "server change drops both hydrated and saved keys");
+		check(!dialog.validateForSave(&error), "server change requires a new key");
+	}
 }
 
 void testTargetEditDialogOAuthJsonExtraction()
@@ -906,8 +1046,8 @@ void testTwitchPublisherOAuthUiAndMigration()
 	auto *connectButton = dialog.findChild<QPushButton *>(QStringLiteral("dskConnectOAuth"));
 	check(clientId && clientId->isHidden(), "Twitch publisher login hides the user Client ID field");
 	check(clientSecret && clientSecret->isHidden(), "Twitch publisher login hides the user Client Secret field");
-	check(connectButton && connectButton->isEnabled() && connectButton->text() == "Disconnect",
-	      "connected Twitch login turns the single connection button into Disconnect");
+	check(connectButton && connectButton->isEnabled() && connectButton->text() == "Reconnect",
+	      "Twitch connected before titles used it asks for one reconnect");
 	check(dialog.findChild<QPushButton *>(QStringLiteral("dskDisconnectOAuth")) == nullptr,
 	      "Twitch login does not add a second connection button");
 
@@ -920,10 +1060,42 @@ void testTwitchPublisherOAuthUiAndMigration()
 	check(accepted.oauthClientSecretRef.isEmpty(), "Twitch publisher login removes legacy Client Secret references");
 	check(accepted.streamKey == input.streamKey, "Twitch publisher login preserves the automatically retrieved stream key");
 
+	auto *connector = dialog.findChild<dsk::OAuthConnector *>();
+	check(connector != nullptr, "the destination editor owns the account connector");
+	if (!connector)
+		return;
+	dsk::OAuthConnectionResult login;
+	login.authMode = input.authMode;
+	login.accountName = "new-account";
+	login.streamKey = "new-key";
+	login.refreshToken = "new-refresh";
+	emit connector->finished(login);
+	dialog.fillTarget(accepted);
+	check(accepted.oauthRefreshToken == "new-refresh" && accepted.authAccountName == "new-account" &&
+	      accepted.oauthClientId.isEmpty() && connectButton->text() == "Disconnect",
+	      "reconnecting Twitch saves the connection for titles");
+
+	input.oauthClientId.clear();
+	input.oauthClientSecret.clear();
+	input.oauthClientSecretRef.clear();
+	input.oauthRefreshToken.clear();
+	input.oauthRefreshTokenRef = "DSK Multistream/oauth-refresh-token/" + input.id;
+	dialog.setTarget(input);
+	dialog.fillTarget(accepted);
+	check(connectButton->text() == "Disconnect" && accepted.oauthRefreshTokenRef == input.oauthRefreshTokenRef,
+	      "editing a connected Twitch destination keeps its title connection");
+	login.refreshToken.clear();
+	emit connector->finished(login);
+	dialog.fillTarget(accepted);
+	check(accepted.oauthRefreshTokenRef.isEmpty() && connectButton->text() == "Reconnect",
+	      "a Twitch login without a renewable connection never keeps the previous account's");
+	dialog.setTarget(input);
+
 	connectButton->click();
 	dialog.fillTarget(accepted);
 	check(accepted.authAccountName.isEmpty(), "Twitch Disconnect clears the saved account label in the edited target");
 	check(accepted.authCredentialRef.isEmpty(), "Twitch Disconnect clears the saved stream key reference in the edited target");
+	check(accepted.oauthRefreshTokenRef.isEmpty(), "Twitch Disconnect clears the title connection");
 	check(accepted.streamKey.isEmpty(), "Twitch Disconnect clears the stream key in the edited target");
 	check(connectButton->text() == "Connect", "Twitch Disconnect returns the same button to Connect");
 }
@@ -1064,6 +1236,98 @@ void testYouTubeOAuthExplainsDataUseWithoutExtraConsentGate()
 	      "YouTube-specific policy links stay out of Manual RTMP mode");
 }
 
+void testLoginStartPolicy()
+{
+	using Mode = dsk::TargetAuthMode;
+	dsk::PlatformPresetRegistry presets;
+	for (int i = 0; i < 4; ++i) {
+		dsk::TargetEditDialog dialog(presets);
+		dialog.setNewTargetDefaults(dsk::newTargetId());
+		auto input = dialog.acceptedTarget();
+		const bool youtube = i == 2 || i == 3;
+		input.platformId = youtube ? "youtube" : i == 1 ? "kick" : "twitch";
+		input.authMode = youtube ? Mode::YouTubeOAuth : i == 1 ? Mode::KickOAuth : Mode::TwitchOAuth;
+		input.serverUrl = youtube ? "rtmps://a.rtmps.youtube.com/live2" : i == 1 ? "rtmps://stream.kick.com/1234567890" : "rtmp://live.twitch.tv/app";
+		input.authAccountName = "Fixture";
+		input.authCredentialRef = "fixture-ref";
+		if (youtube)
+			input.oauthRefreshTokenRef = "fixture-refresh";
+		if (i == 3) {
+			input.youtubeDualOutput = true;
+			input.youtubeVerticalServer = input.serverUrl;
+			input.youtubeVerticalKeyRef = "fixture-vertical";
+		}
+		// Ordinary destinations.
+		input.enabled = false;
+		input.startWithAll = false;
+		input.autoStartWithObs = i == 0;
+		dialog.setTarget(input);
+		QString error;
+		check(dialog.validateForSave(&error), "connected fixture is valid");
+		check(QMetaObject::invokeMethod(&dialog, "disconnectOAuthAccount", Qt::DirectConnection), "disconnect action");
+		auto off = dialog.acceptedTarget();
+		check(dialog.validateForSave(&error) && !off.enabled && !off.startWithAll && !off.autoStartWithObs &&
+		      off.authCredentialRef.isEmpty() && off.streamKey.isEmpty() && off.oauthRefreshTokenRef.isEmpty() &&
+		      off.youtubeVerticalKeyRef.isEmpty() && off.youtubeDualOutput == input.youtubeDualOutput,
+		      "explicit disconnect saves an inactive destination without keys");
+		if (!youtube || input.youtubeDualOutput)
+			check(!dsk::validateOutputTargetConfig(off, &error, false), "manual start still requires credentials");
+		dsk::OAuthConnectionResult result;
+		result.authMode = input.authMode;
+		result.accountName = "New fixture";
+		result.serverUrl = input.serverUrl;
+		if (!youtube)
+			result.streamKey = "fixture-key";
+		if (youtube) {
+			result.refreshToken = "fixture-refresh";
+			result.youtubeStreams = {{"first", "QA", input.serverUrl, "different-fixture", {}}};
+		}
+		check(QMetaObject::invokeMethod(&dialog, "handleOAuthFinished", Qt::DirectConnection,
+					       Q_ARG(dsk::OAuthConnectionResult, result)), "interactive reconnect");
+		const auto connected = dialog.acceptedTarget();
+		check(!connected.enabled && !connected.startWithAll && connected.autoStartWithObs == input.autoStartWithObs,
+		      "login never opts an excluded destination into automatic starts");
+		if (youtube) {
+			auto *selector = dialog.findChild<QComboBox *>("dskYouTubeStream");
+			check(selector && selector->currentIndex() == 0 && connected.streamKey.isEmpty() &&
+			      !dialog.validateForSave(), "reconnect never substitutes the first listed stream");
+			if (selector && !input.youtubeDualOutput) {
+				selector->setCurrentIndex(1);
+				check(dialog.validateForSave(), "explicit selection permits saving after reconnect");
+			}
+		}
+		if (youtube) {
+			dialog.setTarget(off);
+			auto *allow = dialog.findChild<QCheckBox *>("dskAllowBulk");
+			check(allow != nullptr, "automatic start policy is editable");
+			if (allow)
+				allow->setChecked(true);
+			QMetaObject::invokeMethod(&dialog, "handleOAuthFinished", Qt::DirectConnection, Q_ARG(dsk::OAuthConnectionResult, result));
+			check(dialog.acceptedTarget().streamKey.isEmpty() && !dialog.validateForSave(),
+			      "enabling a reopened destination cannot silently choose the first YouTube key");
+		}
+		input.enabled = input.startWithAll = input.autoStartWithObs = true;
+		dialog.setTarget(input);
+		QMetaObject::invokeMethod(&dialog, "disconnectOAuthAccount", Qt::DirectConnection);
+		off = dialog.acceptedTarget();
+		check(!off.enabled && !off.startWithAll && !off.autoStartWithObs && dialog.validateForSave(&error),
+		      "disconnect suppresses all existing automatic start choices");
+		QMetaObject::invokeMethod(&dialog, "handleOAuthFinished", Qt::DirectConnection, Q_ARG(dsk::OAuthConnectionResult, result));
+		const auto restored = dialog.acceptedTarget();
+		check(restored.enabled && restored.startWithAll && restored.autoStartWithObs, "reconnect preserves opt-in too");
+		dialog.setTarget(input);
+		result.errorMessage = "cancelled";
+		QMetaObject::invokeMethod(&dialog, "handleOAuthFinished", Qt::DirectConnection, Q_ARG(dsk::OAuthConnectionResult, result));
+		const auto afterFailure = dialog.acceptedTarget();
+		check(afterFailure.enabled && afterFailure.startWithAll && afterFailure.autoStartWithObs &&
+		      afterFailure.authCredentialRef == input.authCredentialRef, "failed login retains saved connection and flags");
+		if (!youtube) {
+			dialog.setTarget(off);
+			check(!dialog.validateForSave(), "disconnect exception cannot leak to a different edit");
+		}
+	}
+}
+
 void testYouTubeDualOutput()
 {
 	dsk::PlatformPresetRegistry platforms;
@@ -1154,7 +1418,18 @@ void testYouTubeDualOutput()
 void testSavedYouTubeStreamRefresh()
 {
 	dsk::PlatformPresetRegistry platforms;
-	dsk::TargetEditDialog dialog(platforms);
+	QJsonArray streamPage;
+	int tokenRequests = 0;
+	dsk::TargetEditDialog dialog(platforms, nullptr,
+		[&](dsk::HttpRequest request, dsk::HttpClient::Completion respond) {
+			const bool token = request.url.host() == QStringLiteral("oauth2.googleapis.com");
+			if (token)
+				++tokenRequests;
+			const QJsonObject body = token
+				? QJsonObject{{QStringLiteral("access_token"), QStringLiteral("fixture-token")}}
+				: QJsonObject{{QStringLiteral("items"), streamPage}};
+			respond({200, QJsonDocument(body).toJson(), {}});
+		});
 	dsk::OutputTarget input;
 	input.id = QStringLiteral("saved-youtube");
 	input.name = QStringLiteral("Saved YouTube");
@@ -1162,6 +1437,8 @@ void testSavedYouTubeStreamRefresh()
 	input.authMode = dsk::TargetAuthMode::YouTubeOAuth;
 	input.authAccountName = QStringLiteral("Saved account");
 	input.oauthRefreshToken = QStringLiteral("saved-grant");
+	input.oauthClientId = QStringLiteral("fixture-client");
+	input.oauthClientSecret = QStringLiteral("fixture-secret");
 	input.encoderGroup = dsk::EncoderGroup::DskHorizontalCanvas;
 	input.youtubeDualOutput = true;
 	input.serverUrl = QStringLiteral("rtmps://a.rtmps.youtube.com:443/live2");
@@ -1174,7 +1451,7 @@ void testSavedYouTubeStreamRefresh()
 	auto *vertical = dialog.findChild<QComboBox *>(QStringLiteral("dskYouTubeVerticalStream"));
 	auto *refresh = dialog.findChild<QPushButton *>(QStringLiteral("dskRefreshYouTubeStreams"));
 	check(primary && vertical && refresh && !refresh->isHidden(), "saved YouTube destination exposes list refresh");
-	if (!primary || !vertical)
+	if (!primary || !vertical || !refresh)
 		return;
 
 	dsk::OAuthConnectionResult result;
@@ -1190,9 +1467,32 @@ void testSavedYouTubeStreamRefresh()
 		{QStringLiteral("third"), QStringLiteral("New vertical"), QStringLiteral("rtmps://a.rtmps.youtube.com/live2"),
 		 QStringLiteral("next-vertical"), QString()}
 	};
-	check(QMetaObject::invokeMethod(&dialog, "handleOAuthFinished", Qt::DirectConnection,
-					Q_ARG(dsk::OAuthConnectionResult, result)), "delivers a saved-login stream list without interactive login");
-	check(primary->count() == 4 && vertical->count() == 4, "saved-login refresh fills both selectors");
+	for (const auto &option : result.youtubeStreams) {
+		const QJsonObject ingestion{{QStringLiteral("streamName"), option.streamKey},
+					    {QStringLiteral("rtmpsIngestionAddress"), option.serverUrl}};
+		streamPage.append(QJsonObject{{QStringLiteral("id"), option.id},
+					      {QStringLiteral("snippet"), QJsonObject{{QStringLiteral("title"), option.title}}},
+					      {QStringLiteral("cdn"), QJsonObject{
+						      {QStringLiteral("ingestionType"), QStringLiteral("rtmp")},
+						      {QStringLiteral("ingestionInfo"), ingestion}}}});
+	}
+	dialog.show();
+	QCoreApplication::processEvents();
+	QApplication::setActiveWindow(&dialog);
+	check(tokenRequests == 1 && primary->count() == 4 && vertical->count() == 4,
+	      "opening the editor silently refreshes both stream key selectors");
+	check(!primary->view()->isVisible() && !vertical->view()->isVisible(),
+	      "automatic refresh does not open a selector");
+	refresh->click();
+	if (!primary->view()->isVisible()) {
+		QEventLoop popupAnimation;
+		QTimer::singleShot(400, &popupAnimation, &QEventLoop::quit);
+		popupAnimation.exec();
+	}
+	check(tokenRequests == 2 && primary->view()->isVisible() && !vertical->view()->isVisible(),
+	      "refresh opens the horizontal selector when both saved keys are available");
+	primary->hidePopup();
+	dialog.hide();
 	const auto unchanged = dialog.acceptedTarget();
 	check(unchanged.serverUrl == input.serverUrl && unchanged.youtubeVerticalServer == input.youtubeVerticalServer &&
 	      unchanged.authAccountName == input.authAccountName && unchanged.oauthRefreshToken == input.oauthRefreshToken &&
@@ -1276,7 +1576,7 @@ void testSavedYouTubeStreamRefresh()
 	dialog.setTarget(input);
 	dialog.show();
 	auto *status = dialog.findChild<QLabel *>(QStringLiteral("dskTargetAuthStatus"));
-	check(status && status->text().contains(QStringLiteral("could not be fully loaded")),
+	check(status && tokenRequests == 2 && status->text().contains(QStringLiteral("could not be fully loaded")),
 	      "opening the editor attempts a silent refresh and rejects an unowned reference without contacting Google");
 }
 
@@ -2210,6 +2510,8 @@ void YouTubeReservationFixture::testManualStart() const
 		if (!directory.isValid())
 			return;
 		QStringList writes;
+		int thumbnailUploads = 0;
+		const YouTubeThumbnail thumbnail{QByteArray::fromHex("89504e470d0a1a0a"), "image/png"};
 		bool checkedStreams = false;
 		bool previewed = false;
 		std::optional<Outcome> finished;
@@ -2319,6 +2621,20 @@ void YouTubeReservationFixture::testManualStart() const
 				auto details = result.value(QStringLiteral("contentDetails")).toObject();
 				details.insert(QStringLiteral("enableAutoStart"), test.boundAutoStart);
 				result.insert(QStringLiteral("contentDetails"), details);
+			} else if (request.method == "POST" && path.endsWith(QStringLiteral("/thumbnails/set"))) {
+				++thumbnailUploads;
+				const QString expectedId = test.expected == Outcome::ExistingReservation
+								   ? QStringLiteral("oldTest0002") : eventId;
+				check(request.url.host() == QStringLiteral("youtube.googleapis.com") &&
+				      query.queryItemValue("videoId") == expectedId && query.queryItemValue("uploadType") == "media" &&
+				      request.body == thumbnail.bytes &&
+				      request.headers.contains({QByteArrayLiteral("Content-Type"), thumbnail.mimeType}),
+				      "thumbnail media targets only the exact reviewed YouTube reservation");
+				if (thumbnailUploads <= 2 && test.expected == Outcome::Created) {
+					reply(HttpResponse{thumbnailUploads == 1 ? 503 : 403, {}, {}});
+					return;
+				}
+				result = list(QJsonObject{{"default", QJsonObject{{"width", 120}}}});
 			} else {
 				check(false, "manual reservation must never enable auto-start or transition a broadcast");
 			}
@@ -2340,8 +2656,26 @@ void YouTubeReservationFixture::testManualStart() const
 		target.youtubeVerticalKey = verticalKey;
 		check(connector.prepareYouTubeTemplate(target) && previewed && writes.isEmpty(), "public history previews a private reservation");
 		connector.createYouTubeTemplate(QDateTime::fromString(schedule, Qt::ISODate).addMSecs(43765),
-						{QStringLiteral("Edited"), {}, test.dual || privacyWarning});
+						{QStringLiteral("Edited"), {}, test.dual || privacyWarning, thumbnail});
 		check(finished == test.expected, "manual reservation reports the expected result");
+		if (test.expected == Outcome::Created) {
+			const auto reservationWrites = writes;
+			check(thumbnailUploads == 1 && connector.youtubeThumbnailStatus(eventId) == YouTubeThumbnailStatus::Failed,
+			      "a failed thumbnail upload still reports the created reservation");
+			check(!connector.uploadYouTubeThumbnail(QStringLiteral("oldTest0002")) &&
+			      connector.uploadYouTubeThumbnail(eventId) && thumbnailUploads == 2 &&
+			      connector.youtubeThumbnailStatus(eventId) == YouTubeThumbnailStatus::Failed &&
+			      writes == reservationWrites, "permission errors preserve the reservation and keep retry confined to the thumbnail");
+			check(connector.uploadYouTubeThumbnail(eventId) && thumbnailUploads == 3 &&
+			      connector.youtubeThumbnailStatus(eventId) == YouTubeThumbnailStatus::Uploaded &&
+			      writes == reservationWrites, "thumbnail retry does not create or bind again");
+		} else {
+			check(thumbnailUploads == 0, "a thumbnail is never uploaded to an existing or unconfirmed reservation automatically");
+			if (test.expected == Outcome::ExistingReservation)
+				check(!connector.uploadYouTubeThumbnail(resultId) && thumbnailUploads == 0 &&
+				      connector.uploadYouTubeThumbnail(resultId, thumbnail) && thumbnailUploads == 1 && writes.isEmpty(),
+				      "an existing reservation requires a new explicit image selection before uploading");
+		}
 		if (test.expected == Outcome::ExistingReservation || test.expected == Outcome::ExistingAmbiguous ||
 		    test.expected == Outcome::ReservationCheckFailed) {
 			const bool multiple = test.expected == Outcome::ExistingAmbiguous;
@@ -2596,6 +2930,1113 @@ void YouTubeReservationFixture::testEditorLock() const
 	checkControls(true);
 }
 
+// Runs the short retry timers that title requests use.
+void settleTitles()
+{
+	for (int n = 0; n < 24; ++n) {
+		QApplication::processEvents(QEventLoop::AllEvents, 5);
+		QThread::msleep(1);
+	}
+}
+
+dsk::OutputTarget titleTarget(dsk::TargetAuthMode mode, const QString &id, const QString &account = {})
+{
+	dsk::OutputTarget target;
+	target.id = id;
+	target.name = id;
+	target.authMode = mode;
+	target.platformId = mode == dsk::TargetAuthMode::YouTubeOAuth ? "youtube" : mode == dsk::TargetAuthMode::KickOAuth ? "kick" : "twitch";
+	target.authAccountName = account;
+	target.oauthRefreshTokenRef = "ref-" + id;
+	if (mode == dsk::TargetAuthMode::YouTubeOAuth) {
+		target.oauthClientId = "fixture-client";
+		target.oauthClientSecret = "fixture-secret";
+	}
+	return target;
+}
+
+// A stand-in for the account relay, Google's token endpoint and the credential vault.
+struct TitleVault {
+	QMap<QString, QString> saved;
+	QVector<dsk::HttpRequest> requests;
+	std::function<dsk::HttpResponse(const dsk::HttpRequest &)> answer;
+	QVector<QPair<dsk::HttpRequest, dsk::HttpClient::Completion>> held;
+	bool hold = false, writable = true, readable = true;
+	int issued = 0, writes = 0;
+
+	dsk::HttpResponse token(const dsk::HttpRequest &request)
+	{
+		const auto suffix = QByteArray::number(++issued);
+		if (request.url.host() == "oauth2.googleapis.com")
+			return {200, R"({"access_token":"access-)" + suffix + R"(","expires_in":3600})", {}};
+		const bool twitch = request.url.path().contains("twitch");
+		return {200, R"({"access_token":"access-)" + suffix + R"(","refresh_token":"refresh-)" + suffix +
+			R"(","profile":"multistream-account","token_type":"bearer","expires_in":3600,"client_id":")" + QByteArray(twitch ? "client" : "kick-client") + R"("})", {}};
+	}
+	dsk::TitleAccess *access(QObject *parent = nullptr)
+	{
+		return new dsk::TitleAccess(parent,
+			[this](dsk::HttpRequest request, dsk::HttpClient::Completion done) {
+				requests.append(request);
+				if (hold)
+					held.append({request, std::move(done)});
+				else
+					done(answer ? answer(request) : token(request));
+			},
+			[this](const QString &ref, QString *secret) {
+				if (!readable)
+					return dsk::SecretReadResult::Error;
+				if (!saved.contains(ref))
+					return dsk::SecretReadResult::NotFound;
+				*secret = saved.value(ref);
+				return dsk::SecretReadResult::Found;
+			},
+			[this](const QString &ref, const QString &secret) {
+				if (!writable)
+					return false;
+				++writes;
+				saved[ref] = secret;
+				return true;
+			});
+	}
+};
+
+void testTitleAccess()
+{
+	using State = dsk::TitleToken::State;
+	const auto kick = titleTarget(dsk::TargetAuthMode::KickOAuth, "kick", "Kick");
+	const auto twitch = titleTarget(dsk::TargetAuthMode::TwitchOAuth, "twitch", "Twitch");
+	const auto youtube = titleTarget(dsk::TargetAuthMode::YouTubeOAuth, "youtube");
+	auto ask = [](dsk::TitleAccess *access, const dsk::OutputTarget &target) {
+		dsk::TitleToken token;
+		int calls = 0;
+		access->request(target, [&](dsk::TitleToken value) { token = value; ++calls; });
+		check(calls == 1, "title access answers exactly once");
+		return token;
+	};
+	auto fresh = [&](TitleVault &vault) {
+		vault.saved = {{"ref-kick", "k0"}, {"ref-twitch", "t0"}, {"ref-youtube", "y0"}};
+		return std::unique_ptr<dsk::TitleAccess>(vault.access());
+	};
+	{
+		TitleVault vault;
+		auto access = fresh(vault);
+		const auto first = ask(access.get(), kick);
+		check(first.state == State::Ready && vault.saved["ref-kick"] == "refresh-1" && vault.requests.size() == 1,
+		      "a rotated Kick connection is saved to the destination");
+		const auto body = QJsonDocument::fromJson(vault.requests[0].body).object();
+		check(vault.requests[0].url.scheme() == "https" && body.value("refresh_token") == "k0" &&
+		      body.value("grant_type") == "refresh_token" && body.value("profile") == "multistream-account",
+		      "the saved destination connection is renewed through the relay");
+		check(ask(access.get(), kick).token == first.token && vault.requests.size() == 1, "a valid access token is reused");
+		access->reject(kick, "unrelated");
+		check(ask(access.get(), kick).token == first.token, "only the refused token is dropped");
+		access->reject(kick, first.token);
+		check(ask(access.get(), kick).token != first.token &&
+		      QJsonDocument::fromJson(vault.requests[1].body).object().value("refresh_token") == "refresh-1",
+		      "a refused token is replaced using the rotated connection");
+		const auto t = ask(access.get(), twitch);
+		check(t.state == State::Ready && t.client == "client", "Twitch returns its public client ID");
+		const auto y = ask(access.get(), youtube);
+		check(y.state == State::Ready && vault.saved["ref-youtube"] == "y0", "YouTube keeps its saved connection");
+		// Another account was connected to the same destination.
+		vault.saved["ref-kick"] = "other-account";
+		vault.saved["ref-youtube"] = "other-channel";
+		const auto before = vault.requests.size();
+		check(ask(access.get(), kick).token != first.token && ask(access.get(), youtube).token != y.token &&
+		      vault.requests.size() == before + 2, "reconnecting another account never reuses the old access token");
+	}
+	{
+		TitleVault vault;
+		auto access = fresh(vault);
+		vault.hold = true;
+		int ready = 0;
+		for (int n = 0; n < 3; ++n)
+			access->request(kick, [&](dsk::TitleToken value) { ready += value.state == State::Ready; });
+		check(vault.held.size() == 1, "simultaneous requests renew a single-use connection once");
+		auto pending = vault.held.takeFirst();
+		pending.second(vault.token(pending.first));
+		check(ready == 3 && vault.saved["ref-kick"] == "refresh-1", "every waiting request gets the renewed token");
+		access->reject(kick, "access-1");
+		access->request(kick, [](dsk::TitleToken) {});
+		pending = vault.held.takeFirst();
+		vault.saved["ref-kick"] = "replaced";
+		pending.second(vault.token(pending.first));
+		check(vault.saved["ref-kick"] == "replaced", "a late renewal never overwrites a new connection");
+		access->request(kick, [](dsk::TitleToken) {});
+		pending = vault.held.takeFirst();
+		vault.saved.remove("ref-kick");
+		pending.second(vault.token(pending.first));
+		check(!vault.saved.contains("ref-kick"), "a late renewal never restores a removed connection");
+		vault.saved["ref-kick"] = "k1";
+		access->request(kick, [](dsk::TitleToken) {});
+		pending = vault.held.takeFirst();
+		access.reset();
+		pending.second(vault.token(pending.first));
+		check(vault.saved["ref-kick"] == "k1", "a reply after shutdown is ignored");
+	}
+	{
+		TitleVault vault;
+		auto access = fresh(vault);
+		vault.writable = false;
+		const auto first = ask(access.get(), kick);
+		check(first.state == State::Ready && vault.saved["ref-kick"] == "k0", "a failed save does not block the title change");
+		access->reject(kick, first.token);
+		vault.writable = true;
+		check(ask(access.get(), kick).state == State::Ready &&
+		      QJsonDocument::fromJson(vault.requests[1].body).object().value("refresh_token") == "refresh-1" &&
+		      vault.saved["ref-kick"] == "refresh-2", "an unsaved renewal is kept and saved later");
+		access->reject(kick, "access-2");
+		vault.writable = false;
+		ask(access.get(), kick);
+		vault.writable = true;
+		vault.saved["ref-kick"] = "new-login";
+		check(ask(access.get(), kick).state == State::Ready &&
+		      QJsonDocument::fromJson(vault.requests.last().body).object().value("refresh_token") == "new-login" &&
+		      vault.saved["ref-kick"] == "refresh-4", "a new login wins over an older unsaved renewal");
+	}
+	struct Case { const dsk::OutputTarget *target; int code; QByteArray body; State state; };
+	const Case cases[] = {
+		{&kick, 401, R"({"code":"provider_rejected"})", State::Reconnect},
+		{&kick, 403, R"({"code":"scope_mismatch"})", State::Reconnect},
+		{&kick, 401, "{}", State::Retry},
+		{&kick, 429, R"({"code":"rate_limited"})", State::Retry},
+		{&kick, 502, R"({"code":"provider_unavailable"})", State::Retry},
+		{&kick, 0, {}, State::Retry},
+		{&kick, 200, "not json", State::Retry},
+		{&youtube, 400, R"({"error":"invalid_grant"})", State::Reconnect},
+		{&youtube, 401, {}, State::Reconnect},
+		{&youtube, 400, R"({"error":"invalid_request"})", State::Retry},
+		{&youtube, 429, {}, State::Retry},
+		{&youtube, 503, {}, State::Retry},
+	};
+	for (const auto &item : cases) {
+		TitleVault vault;
+		auto access = fresh(vault);
+		vault.answer = [&](const dsk::HttpRequest &) { return dsk::HttpResponse{item.code, item.body, {}}; };
+		check(ask(access.get(), *item.target).state == item.state, "tell a lost connection from a temporary failure");
+		check(vault.saved["ref-kick"] == "k0" && vault.saved["ref-youtube"] == "y0", "a failure keeps the saved connection");
+		vault.answer = {};
+		check(ask(access.get(), *item.target).state == State::Ready, "failures are not cached");
+	}
+	{
+		TitleVault vault;
+		auto access = fresh(vault);
+		vault.readable = false;
+		check(ask(access.get(), kick).state == State::Retry, "an unreadable vault is temporary");
+		vault.readable = true;
+		vault.saved.clear();
+		check(ask(access.get(), kick).state == State::Reconnect, "a missing connection needs a reconnect");
+		auto bare = kick;
+		bare.oauthRefreshTokenRef.clear();
+		check(!dsk::TitleAccess::connected(bare) && ask(access.get(), bare).state == State::Reconnect &&
+		      vault.requests.isEmpty(), "a destination without a connection sends nothing");
+	}
+}
+
+void testStandaloneTitles()
+{
+	int writes = 0, loops = 0;
+	bool stale = false;
+	QString twitchTitle = "Old", kickTitle = "Old";
+	auto send = [&](dsk::HttpRequest req, dsk::HttpClient::Completion done) {
+		dsk::HttpResponse reply;
+		reply.statusCode = 200;
+		if (req.url.scheme() == "http") {
+			++loops;
+			check(req.headers.isEmpty(), "no OAuth credentials to Viewer");
+			done(reply);
+			return;
+		}
+		const auto host = req.url.host();
+		const auto path = req.url.path();
+		check(req.url.scheme() == "https" && !req.headers.isEmpty(), "authenticated HTTPS title request");
+		if (req.method != "GET") {
+			++writes;
+			const auto body = QJsonDocument::fromJson(req.body).object();
+			if (host == "www.googleapis.com") {
+				const auto snippet = body.value("snippet").toObject();
+				check(req.headers.contains({QByteArray("If-Match"), QByteArray("\"v1\"")}), "conditional update uses item version");
+				check(req.method == "PUT" && body.value("id") == "abcdefghijk" &&
+				      snippet.value("title") == "New" && snippet.value("description") == "keep" &&
+				      snippet.value("categoryId") == "20" && snippet.value("tags").toArray().size() == 1 &&
+				      !body.contains("status"), "exact YouTube ID and retained metadata");
+				reply.body = req.body;
+			} else {
+				check(req.method == "PATCH" && body.size() == 1, "title-only patch");
+				(host == "api.twitch.tv" ? twitchTitle : kickTitle) = "New";
+				if (host == "api.twitch.tv")
+					check(req.url.query() == "broadcaster_id=123" && body.value("title") == "New", "Twitch owner");
+				else
+					check(host == "api.kick.com" && body.value("stream_title") == "New", "Kick title");
+				reply.statusCode = 204;
+			}
+		} else if (host == "api.twitch.tv" && path.endsWith("/channels"))
+			reply.body = R"({"data":[{"broadcaster_id":"123","title":")" + twitchTitle.toUtf8() + R"("}]})";
+		else if (host == "api.kick.com" && path.endsWith("/channels"))
+			reply.body = R"({"data":[{"broadcaster_user_id":456,"stream_title":")" + kickTitle.toUtf8() + R"("}]})";
+		else if (host == "api.twitch.tv")
+			reply.body = R"({"data":[{"id":"123","display_name":"Twitch fixture"}]})";
+		else if (host == "api.kick.com")
+			reply.body = R"({"data":[{"user_id":456,"name":"Kick fixture"}]})";
+		else if (path.endsWith("/channels"))
+			reply.body = R"({"items":[{"id":"channel","snippet":{"title":"Test"}}]})";
+		else if (path.endsWith("/liveBroadcasts"))
+			reply.body = req.url.query().contains("=active") ? R"({"items":[]})" :
+				R"({"items":[{"id":"abcdefghijk","snippet":{"channelId":"channel","title":"Old"},"status":{"lifeCycleStatus":"ready","privacyStatus":"private"}}]})";
+		else
+			reply.body = stale ? R"({"items":[]})" :
+				R"({"items":[{"id":"abcdefghijk","etag":"v1","status":{"privacyStatus":"private"},"snippet":{"channelId":"channel","title":"Old","description":"keep","categoryId":"20","tags":["tag"]}}]})";
+		done(reply);
+	};
+	TitleVault vault;
+	std::unique_ptr<dsk::TitleAccess> access(vault.access());
+	dsk::StreamTitleDialog dialog(nullptr, [] { return QVector<dsk::OutputTarget>{}; }, access.get(), send);
+	check(!dialog.findChild<QComboBox *>("title-source") && loops == 0 && vault.requests.isEmpty() &&
+	      dialog.findChild<QLabel *>("title-status")->text().contains("destination settings") &&
+	      dialog.findChild<QLabel *>("title-state-kick")->text() == "Not connected",
+	      "without a connected destination the window points to the destination settings");
+	dsk::TitleSession session(nullptr, send);
+	session.authorize("youtube", "fixture", {});
+	session.authorize("kick", "fixture", {});
+	session.authorize("twitch", "fixture", "fixture");
+	QJsonObject accounts;
+	session.connections([&](QJsonObject rows) { accounts = rows; });
+	check(accounts.size() == 3, "three providers connected without Viewer");
+	QJsonObject events;
+	session.broadcasts([&](QJsonObject rows) { events = rows; });
+	check(events.value("broadcasts").toArray().size() == 1, "standalone event listing");
+	QJsonObject input{{"platforms",QJsonArray{"kick","youtube","twitch"}},{"title","New"},
+			  {"expectedAccounts",accounts},{"youtubeBroadcastId","abcdefghijk"},{"previousTitle","Old"},{"previousPrivacy","private"}};
+	QJsonObject result;
+	auto update = [&] { session.update(input, [&](QJsonObject value) { result = value; }); };
+	update();
+	check(writes == 3 && result.value("results").toArray().size() == 3 && loops == 0, "direct bulk writes");
+	stale = true;
+	update();
+	check(writes == 3 && result.value("notSent").toBool(), "missing video cancels entire batch");
+	stale = false;
+	session.setWriteGuard([&] { return writes == 3; });
+	update();
+	const auto partial = result.value("results").toArray();
+	check(writes == 4 && result.value("contextChanged").toBool() && partial.size() == 3 &&
+	      partial.at(0).toObject().value("ok").toBool() && partial.at(1).toObject().value("notSent").toBool() &&
+	      partial.at(2).toObject().value("notSent").toBool(), "stop remaining destinations after context change");
+	session.setWriteGuard({});
+	input.insert("expectedAccounts",QJsonObject{});
+	update();
+	check(writes == 4 && result.isEmpty(), "account drift cancels entire batch");
+}
+
+void testKickTitleRecovery()
+{
+	for (int scenario = 0; scenario < 6; ++scenario) {
+		int reads = 0;
+		bool broken = true;
+		auto send = [&](dsk::HttpRequest request, dsk::HttpClient::Completion done) {
+			check(request.method == "GET" && request.url.host() == "api.kick.com" &&
+			      request.url.path() == "/public/v1/users", "Kick identity check cannot write");
+			++reads;
+			dsk::HttpResponse reply{200, R"({"data":[{"user_id":42,"name":"Connected"}]})", {}};
+			if (broken) {
+				switch (scenario) {
+				case 0: reply.statusCode = 503; break;
+				case 1: reply.body = R"({"data":[]})"; break;
+				case 2: reply.body = R"({"data":[{"user_id":42,"name":" "}]})"; break;
+				case 3: reply.body = R"({"data":[{"user_id":0,"name":"Invalid"}]})"; break;
+				case 4: reply.statusCode = 401; break;
+				case 5: reply = {403, R"({"error":"insufficient_scope"})", {}}; break;
+				}
+			}
+			done(reply);
+		};
+		TitleVault vault;
+		vault.saved["ref-kick"] = "saved";
+		std::unique_ptr<dsk::TitleAccess> access(vault.access());
+		const QVector<dsk::OutputTarget> targets{titleTarget(dsk::TargetAuthMode::KickOAuth, "kick", "Registered")};
+		dsk::StreamTitleDialog dialog(nullptr, [&] { return targets; }, access.get(), send);
+		settleTitles();
+		auto *box = dialog.findChild<QCheckBox *>("title-kick");
+		auto *state = dialog.findChild<QLabel *>("title-state-kick");
+		check(!box->isEnabled() && dialog.findChild<QLabel *>("title-status")->text().contains("Kick") &&
+		      state->text() == (scenario < 4 ? "Not verified" : "Reconnect needed"),
+		      "unverified Kick shows its state and a reason");
+		check(reads == (scenario == 0 || scenario == 4 ? 2 : 1), "one retry after an outage or a refused token");
+		broken = false;
+		dialog.findChild<QPushButton *>("title-refresh")->click();
+		settleTitles();
+		check(box->isEnabled() && !box->isChecked() && state->text() == "Connected",
+		      "refresh recovers Kick without selecting it");
+	}
+}
+
+void testTitleWriteOutcomes()
+{
+	using Mode = dsk::TargetAuthMode;
+	for (const bool kick : {true, false}) {
+		const QString key = kick ? "kick" : "twitch";
+		// 0: token refused once, 1: reply lost after applying, 2: accepted without effect, 3: server error without effect
+		for (int scenario = 0; scenario < 4; ++scenario) {
+			TitleVault vault;
+			vault.saved["ref-one"] = "saved";
+			std::unique_ptr<dsk::TitleAccess> access(vault.access());
+			const QVector<dsk::OutputTarget> targets{titleTarget(kick ? Mode::KickOAuth : Mode::TwitchOAuth, "one", "Owner")};
+			QVector<QByteArray> writers;
+			QString title = "Old";
+			auto send = [&](dsk::HttpRequest request, dsk::HttpClient::Completion done) {
+				if (request.method == "GET") {
+					const bool channel = request.url.path().endsWith("/channels");
+					QJsonObject row = channel
+						? QJsonObject{{"broadcaster_id", "7"}, {"broadcaster_user_id", 7}, {"title", title}, {"stream_title", title}}
+						: QJsonObject{{"id", "7"}, {"user_id", 7}, {"display_name", "Owner"}, {"name", "Owner"}};
+					done({200, QJsonDocument(QJsonObject{{"data", QJsonArray{row}}}).toJson(), {}});
+					return;
+				}
+				for (const auto &header : request.headers)
+					if (header.first == "Authorization")
+						writers << header.second;
+				if (scenario == 0 && writers.size() == 1) {
+					done({401, "{}", {}});
+					return;
+				}
+				if (scenario < 2)
+					title = QJsonDocument::fromJson(request.body).object().value(kick ? "stream_title" : "title").toString();
+				dsk::HttpResponse reply{scenario == 3 ? 503 : 204, {}, {}};
+				if (scenario == 1)
+					reply = {0, {}, "timed out"};
+				done(reply);
+			};
+			dsk::StreamTitleDialog dialog(nullptr, [&] { return targets; }, access.get(), send);
+			settleTitles();
+			dialog.findChild<QLineEdit *>("title-input")->setText("New Title");
+			dialog.findChild<QCheckBox *>("title-" + key)->click();
+			auto *apply = dialog.findChild<QPushButton *>("title-apply");
+			apply->click();
+			QEventLoop wait;
+			QTimer::singleShot(QApplication::doubleClickInterval() + 100, &wait, &QEventLoop::quit);
+			wait.exec();
+			apply->click();
+			settleTitles();
+			const auto text = dialog.findChild<QLabel *>("title-status")->text();
+			if (scenario == 0)
+				check(writers.size() == 2 && writers[0] != writers[1] && text.contains("Updated") && vault.issued == 2,
+				      "a refused write is sent again once with a renewed token");
+			else
+				check(writers.size() == 1 && text.contains(scenario == 1 ? "Updated" : kick && scenario == 2 ? "accepted by Kick" : "Unconfirmed"),
+				      "an unclear write is never repeated and reports what the service shows");
+		}
+	}
+	for (const bool kick : {true, false}) {
+		const QString key = kick ? "kick" : "twitch";
+		TitleVault vault;
+		vault.saved = {{"ref-one", "first"}, {"ref-two", "second"}};
+		std::unique_ptr<dsk::TitleAccess> access(vault.access());
+		const auto mode = kick ? Mode::KickOAuth : Mode::TwitchOAuth;
+		const QVector<dsk::OutputTarget> targets{titleTarget(mode, "one", "First"), titleTarget(mode, "two", "Second")};
+		auto send = [&](dsk::HttpRequest request, dsk::HttpClient::Completion done) {
+			check(request.method == "GET", "choosing an account cannot write");
+			done({200, R"({"data":[{"id":"7","user_id":7,"display_name":"Second","name":"Second"}]})", {}});
+		};
+		auto dialog = std::make_unique<dsk::StreamTitleDialog>(nullptr, [&] { return targets; }, access.get(), send);
+		settleTitles();
+		auto *picker = dialog->findChild<QComboBox *>("title-account-" + key);
+		auto *box = dialog->findChild<QCheckBox *>("title-" + key);
+		check(picker && !picker->isHidden() && picker->count() == 3 && vault.requests.isEmpty() && !box->isEnabled(),
+		      "two accounts require a choice before any connection is used");
+		picker->setCurrentIndex(2);
+		settleTitles();
+		check(box->isEnabled() && vault.requests.size() == 1 && vault.saved["ref-one"] == "first" &&
+		      vault.saved["ref-two"] == "refresh-1", "only the chosen account is connected");
+		vault.hold = true;
+		picker->setCurrentIndex(1);
+		settleTitles();
+		check(vault.held.size() == 1, "changing the account renews its own connection");
+		dialog.reset();
+		auto pending = vault.held.takeFirst();
+		pending.second(vault.token(pending.first));
+		check(vault.saved["ref-one"] == "refresh-2", "closing the window keeps a renewed connection");
+	}
+}
+
+void testLinkedGenres()
+{
+	bool duplicate = false, game = true, kickSet = false, twitchSet = false;
+	int writes = 0, searches = 0, lists = 0;
+	dsk::HttpClient::Completion stale;
+	auto send = [&](dsk::HttpRequest req, dsk::HttpClient::Completion done) {
+		const auto path = req.url.path();
+		dsk::HttpResponse r{200, {}, {}};
+		if (req.method != "GET") {
+			++writes;
+			const auto body = QJsonDocument::fromJson(req.body).object();
+			if (path.endsWith("/videos")) {
+				const auto snippet = body.value("snippet").toObject();
+				check(snippet.value("title") == "Original" && snippet.value("description") == "Keep" &&
+				      snippet.value("categoryId") == "20", "genre-only YouTube update preserves title and description");
+				r.body = req.body;
+			} else if (req.url.host() == "api.kick.com") {
+				check(body.size() == 1 && body.value("category_id").toInt() == 42, "Kick uses numeric category only");
+				kickSet = true;
+			} else {
+				check(body.size() == 1 && body.value("game_id") == "123", "Twitch uses game id only");
+				twitchSet = true;
+			}
+		} else if (path.endsWith("/users")) {
+			r.body = R"({"data":[{"user_id":9,"name":"Kick","id":"8","display_name":"Twitch"}]})";
+		} else if (path.endsWith("/channels") && req.url.host() == "api.kick.com") {
+			r.body = kickSet ? R"({"data":[{"broadcaster_user_id":9,"stream_title":"x","category":{"id":42}}]})" : R"({"data":[]})";
+		} else if (path.endsWith("/channels") && req.url.host() == "api.twitch.tv") {
+			r.body = twitchSet ? R"({"data":[{"broadcaster_id":"8","title":"x","game_id":"123"}]})" : R"({"data":[]})";
+		} else if (path.endsWith("/channels")) {
+			r.body = R"({"items":[{"id":"yt","snippet":{"title":"YouTube"}}]})";
+		} else if (path.endsWith("/videoCategories")) {
+			++lists;
+			r.body = R"({"items":[{"id":"20","snippet":{"assignable":true,"title":"Games"}},{"id":"10","snippet":{"assignable":true,"title":"Music"}},{"id":"4","snippet":{"assignable":false,"title":"Blocked"}}]})";
+		} else if (path.endsWith("/search/categories")) {
+			++searches;
+			check(!req.url.query().contains("intermediate"), "superseded search never reaches Twitch");
+			if (req.url.query().contains("earlier")) {
+				stale = std::move(done);
+				return;
+			}
+			r.body = R"({"data":[{"id":"123","name":"Sample Game"}]})";
+		} else if (path.endsWith("/games")) {
+			r.body = game ? R"({"data":[{"id":"123","igdb_id":"45"}]})" : R"({"data":[{"id":"123","igdb_id":""}]})";
+		} else if (path == "/public/v2/categories") {
+			r.body = duplicate ? R"({"data":[{"id":42,"name":"sample game"},{"id":43,"name":"SAMPLE GAME"}]})"
+					   : R"({"data":[{"id":42,"name":"sample game"},{"id":44,"name":"Similar"}]})";
+		} else if (path.endsWith("/liveBroadcasts")) {
+			r.body = req.url.query().contains("=active") ? R"({"items":[]})" :
+				R"({"items":[{"id":"abcdefghijk","snippet":{"channelId":"yt","title":"Original"},"status":{"lifeCycleStatus":"ready","privacyStatus":"private"}}]})";
+		} else if (path.endsWith("/videos")) {
+			r.body = R"({"items":[{"id":"abcdefghijk","etag":"v1","status":{"privacyStatus":"private"},"snippet":{"channelId":"yt","title":"Original","description":"Keep","categoryId":"10"}}]})";
+		} else {
+			check(false, "unexpected genre endpoint");
+		}
+		done(r);
+	};
+	TitleVault vault;
+	vault.saved = {{"ref-twitch", "t"}, {"ref-kick", "k"}, {"ref-youtube", "y"}};
+	std::unique_ptr<dsk::TitleAccess> access(vault.access());
+	const QVector<dsk::OutputTarget> targets{titleTarget(dsk::TargetAuthMode::TwitchOAuth, "twitch", "Twitch"),
+		titleTarget(dsk::TargetAuthMode::KickOAuth, "kick", "Kick"), titleTarget(dsk::TargetAuthMode::YouTubeOAuth, "youtube")};
+	dsk::StreamTitleDialog dialog(nullptr, [&] { return targets; }, access.get(), send);
+	auto *tw = dialog.findChild<QComboBox *>("genre-twitch");
+	auto *kick = dialog.findChild<QComboBox *>("genre-kick");
+	auto *yt = dialog.findChild<QComboBox *>("genre-youtube");
+	auto *query = dialog.findChild<QLineEdit *>("genre-query-twitch");
+	auto pick = [](QComboBox *box, int index) {
+		box->setCurrentIndex(index);
+		box->activated(index);
+	};
+	auto wait = [](int ms) {
+		QEventLoop loop;
+		QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+		loop.exec();
+	};
+	query->setText("earlier");
+	wait(500);
+	query->setText("intermediate");
+	wait(500);
+	query->setText("sample");
+	wait(500);
+	check(bool(stale) && searches == 1, "only one in-flight lookup per provider");
+	if (stale)
+		stale({200, R"({"data":[]})", {}});
+	check(searches == 2 && tw->count() == 2 && yt->count() == 3, "late response discarded and unassignable categories excluded");
+	pick(tw, 1);
+	check(kick->currentData() == "42" && yt->currentData() == "20", "unique normalized match and verified game linked");
+	game = false;
+	duplicate = true;
+	pick(tw, 1);
+	check(!kick->currentIndex() && !yt->currentIndex(), "ambiguous matches and unverified games are not selected");
+	pick(kick, 2);
+	pick(yt, 2);
+	game = true;
+	pick(tw, 1);
+	check(kick->currentData() == "43" && yt->currentData() == "10", "manual selections survive linking");
+	pick(kick, 1);
+	pick(yt, 1);
+	for (const auto &key : {"twitch","kick","youtube"})
+		check(dialog.findChild<QCheckBox *>("title-" + QString(key))->isChecked(), "picking a category selects its destination");
+	dialog.findChild<QComboBox *>("title-broadcast")->setCurrentIndex(1);
+	auto *apply = dialog.findChild<QPushButton *>("title-apply");
+	apply->click();
+	check(writes == 0 && dialog.findChild<QLabel *>("title-status")->text().contains("Games"), "review linked categories before sending");
+	wait(QApplication::doubleClickInterval()+100);
+	apply->click();
+	check(writes == 3 && dialog.findChild<QLabel *>("title-status")->text().count("Updated") == 3,
+	      "genre-only update is confirmed on all three destinations");
+	check(!tw->currentIndex() && !yt->currentIndex() && !kick->currentIndex(), "later edits cannot replay categories");
+	for (int n = 0; n < 10; ++n)
+		dialog.findChild<QPushButton *>("genre-reset")->click();
+	check(lists == 1 && yt->count() == 3, "reset keeps assignable categories without extra YouTube requests");
+}
+
+void testTitleDialogHeight()
+{
+	TitleVault vault;
+	vault.saved = {{"ref-twitch", "t"}, {"ref-kick", "k"}};
+	std::unique_ptr<dsk::TitleAccess> access(vault.access());
+	const QVector<dsk::OutputTarget> targets{titleTarget(dsk::TargetAuthMode::TwitchOAuth, "twitch", "Twitch"),
+		titleTarget(dsk::TargetAuthMode::KickOAuth, "kick", "Kick")};
+	auto send = [](dsk::HttpRequest, dsk::HttpClient::Completion done) {
+		done({200, R"({"data":[{"id":"7","user_id":7,"broadcaster_id":"7","broadcaster_user_id":7,"display_name":"Owner","name":"Owner","title":"Old","stream_title":"Old"}]})", {}});
+	};
+	dsk::StreamTitleDialog dialog(nullptr, [&] { return targets; }, access.get(), send);
+	dialog.show();
+	settleTitles();
+	auto *status = dialog.findChild<QLabel *>("title-status");
+	const int empty = dialog.height();
+	check(dialog.findChild<QComboBox *>("genre-twitch")->isVisible() && dialog.findChild<QLineEdit *>("title-input")->isVisible(),
+	      "title and category are on one screen");
+	auto *input = dialog.findChild<QLineEdit *>("title-input");
+	input->setText("New Title");
+	dialog.findChild<QCheckBox *>("title-twitch")->click();
+	dialog.findChild<QPushButton *>("title-apply")->click();
+	settleTitles();
+	check(status->isVisible() && dialog.height() > empty, "the review text gets its own height");
+	dialog.findChild<QPushButton *>("title-refresh")->click();
+	settleTitles();
+	check(dialog.height() == empty, "going back removes the extra height");
+	dialog.resize(dialog.width(), empty + 80);
+	settleTitles();
+	check(dialog.height() == empty + 80, "height added by the user is kept");
+}
+
+void testStreamTitleDialog()
+{
+	int posts = 0, logins = 0, youtubeReads = 0, readBacks = 0;
+	bool denyScope = false, quota = false, missingTag = false;
+	QByteArray startingState;
+	bool mixedStates = false;
+	bool emptyList = false, holdList = false, listQuota = false, queueTwitch = false;
+	dsk::HttpClient::Completion lateList;
+	bool missing = false, profileCurrent = true, changeDuringLookup = false;
+	int writeStatus = 403;
+	bool listUnauthorized = false, accountUnavailable = false, videoUnauthorized = false;
+	bool switchDuringIdentity = false, switchDuringList = false, twitchUnavailable = false;
+	bool privacyDuringIdentity = false, videoPublic = false, omitPrivacy = false;
+	bool changed = false, eventChanged = false, unavailable = false, expired = false;
+	auto target = titleTarget(dsk::TargetAuthMode::YouTubeOAuth, "saved");
+	target.name = "YouTube fixture";
+	QVector<dsk::OutputTarget> targets{target, titleTarget(dsk::TargetAuthMode::TwitchOAuth, "twitch", "Registered"),
+					   titleTarget(dsk::TargetAuthMode::KickOAuth, "kick", "Registered")};
+	bool applied = true;
+	QStringList sent;
+	dsk::HttpClient::Completion finish;
+	TitleVault vault;
+	vault.saved = {{"ref-saved", "y"}, {"ref-other", "y2"}, {"ref-twitch", "t"}, {"ref-kick", "k"}};
+	vault.answer = [&](const dsk::HttpRequest &request) {
+		++logins;
+		if (expired && request.url.host() == "oauth2.googleapis.com")
+			return dsk::HttpResponse{400, R"({"error":"invalid_grant"})", {}};
+		return vault.token(request);
+	};
+	std::unique_ptr<dsk::TitleAccess> access(vault.access());
+	auto send = [&](dsk::HttpRequest req, dsk::HttpClient::Completion done) {
+		const auto host = req.url.host();
+		check(req.url.scheme() == "https" && (host == "www.googleapis.com" || host == "api.twitch.tv" ||
+		      host == "api.kick.com"), "only direct service endpoints are used");
+		const auto path = req.url.path();
+		dsk::HttpResponse reply;
+		reply.statusCode = 200;
+		if (req.method == "GET" && host == "www.googleapis.com")
+			++youtubeReads;
+		if (req.method != "GET") {
+			++posts;
+			sent << host;
+			const auto payload = QJsonDocument::fromJson(req.body).object();
+			if (host == "www.googleapis.com") {
+				check(payload.value("id") == "12345678901" &&
+				      payload.value("snippet").toObject().value("title") == "New Title", "confirmed video only");
+				check(req.headers.contains({QByteArray("If-Match"), QByteArray("\"v2\"")}), "quoted ETag used once");
+				reply.statusCode = writeStatus;
+			} else {
+				check(payload.value(host == "api.twitch.tv" ? "title" : "stream_title") == "New Title", "normalized title");
+				finish = std::move(done);
+				return;
+			}
+		} else if (host != "www.googleapis.com" && path.endsWith("/channels")) {
+			++readBacks;
+			reply.body = R"({"data":[{"broadcaster_id":"original","broadcaster_user_id":456,"title":"TITLE","stream_title":"TITLE"}]})";
+			reply.body.replace("TITLE", applied ? "New Title" : "Old Title");
+			if (changed)
+				reply.body.replace("original", "other");
+		} else if (host == "api.twitch.tv") {
+			reply.body = R"({"data":[{"id":"original","display_name":"Twitch fixture"}]})";
+			if (changed)
+				reply.body.replace("original", "other");
+			if (twitchUnavailable)
+				reply.statusCode = 503;
+			if (privacyDuringIdentity)
+				eventChanged = true;
+			if (queueTwitch) {
+				QMetaObject::invokeMethod(qApp, [done, reply] { done(reply); }, Qt::QueuedConnection);
+				return;
+			}
+		} else if (host == "api.kick.com") {
+			reply.body = R"({"data":[{"user_id":456,"name":"Kick fixture"}]})";
+		} else if (path.endsWith("/channels")) {
+			reply.body = R"({"items":[{"id":"yt","snippet":{"title":"YT fixture"}}]})";
+			if (switchDuringIdentity)
+				profileCurrent = false;
+			if (accountUnavailable)
+				reply.statusCode = 503;
+			if (denyScope || quota) {
+				reply.statusCode = 403;
+				reply.body = denyScope ? R"({"error":{"errors":[{"reason":"insufficientPermissions"}]}})" :
+							  R"({"error":{"errors":[{"reason":"quotaExceeded"}]}})";
+			}
+		} else if (path.endsWith("/liveBroadcasts")) {
+			reply.body = req.url.query().contains("=active") ? R"({"items":[]})" :
+				R"({"items":[{"id":"bad","snippet":{"channelId":"yt"},"status":{"lifeCycleStatus":"ready"}},{"id":"abcdefghijk","snippet":{"channelId":"yt","title":"First"},"status":{"lifeCycleStatus":"ready"}},{"id":"12345678901","snippet":{"channelId":"yt","title":"Second","scheduledStartTime":"2026-12-21T04:00:00Z"},"status":{"privacyStatus":"private","lifeCycleStatus":"ready"}}]})";
+			if (eventChanged)
+				reply.body.replace("private", "public");
+			if (unavailable)
+				reply.statusCode = 503;
+			if (!startingState.isEmpty()) {
+				if (req.url.query().contains("=active")) {
+					reply.body = R"({"items":[{"id":"12345678901","snippet":{"channelId":"yt","title":"Second","scheduledStartTime":"2026-12-21T04:00:00Z"},"status":{"privacyStatus":"private","lifeCycleStatus":"PHASE"}}]})";
+					reply.body.replace("PHASE", startingState);
+				} else if (!mixedStates) {
+					reply.body = R"({"items":[]})";
+				}
+			}
+			if (emptyList)
+				reply.body = R"({"items":[]})";
+			if (holdList) {
+				lateList = std::move(done);
+				return;
+			}
+			if (listQuota)
+				reply.statusCode = 429;
+			if (listUnauthorized)
+				reply.statusCode = 401;
+			if (switchDuringList)
+				profileCurrent = false;
+		} else if (path.endsWith("/videos")) {
+			if (changeDuringLookup)
+				profileCurrent = false;
+			if (missing) {
+				reply.body = R"({"items":[]})";
+				done(reply);
+				return;
+			}
+			check(req.url.query().contains("snippet,status"), "final video read includes privacy");
+			reply.body = R"({"items":[{"id":"12345678901","etag":"\"v2\"","status":{"privacyStatus":"private"},"snippet":{"title":"Second","description":"","categoryId":"20","channelId":"yt"}}]})";
+			if (missingTag)
+				reply.body.replace("etag", "ignored");
+			if (videoUnauthorized)
+				reply.statusCode = 401;
+			if (videoPublic)
+				reply.body.replace("private", "public");
+			if (omitPrivacy)
+				reply.body.replace("privacyStatus", "omitted");
+		} else if (req.url.path().endsWith("/videoCategories")) {
+			reply.body = R"({"items":[{"id":"20","snippet":{"assignable":true,"title":"Games"}}]})";
+		} else {
+			check(false, "unexpected title request");
+		}
+		done(reply);
+	};
+	dsk::StreamTitleDialog dialog(nullptr, [&] { return targets; }, access.get(), send, [&] { return profileCurrent; });
+	dialog.show();
+	QApplication::processEvents();
+	auto *account = dialog.findChild<QComboBox *>("title-account");
+	auto *ytState = dialog.findChild<QLabel *>("title-state-youtube");
+	for (const auto *button : dialog.findChildren<QPushButton *>())
+		check(!button->objectName().contains("login") && !button->text().contains("Log in"), "no separate title login");
+	check(logins == 3 && account->isHidden() && ytState->text() == "Connected", "saved destinations connect automatically");
+	auto *twitchName = dialog.findChild<QLabel *>("title-name-twitch");
+	check(twitchName->text() == "Twitch fixture", "show the actual account of the saved connection");
+	auto *edit = dialog.findChild<QLineEdit *>("title-input");
+	auto *events = dialog.findChild<QComboBox *>("title-broadcast");
+	auto *twitch = dialog.findChild<QCheckBox *>("title-twitch");
+	auto *youtube = dialog.findChild<QCheckBox *>("title-youtube");
+	auto *apply = dialog.findChild<QPushButton *>("title-apply");
+	auto *status = dialog.findChild<QLabel *>("title-status");
+	edit->setText(QString(101, 'a'));
+	twitch->click();
+	check(!apply->isEnabled(), "overlong title blocked");
+	edit->setText("  New   Title  ");
+	check(apply->isEnabled(), "a single destination is sufficient");
+	youtube->click();
+	check(!apply->isEnabled() && events->count() == 3, "YouTube requires a specific valid event");
+	events->setCurrentIndex(2);
+	check(events->currentText().contains("Private") && events->currentText().contains("Scheduled") &&
+	      events->currentText().contains("2026/12/"), "event labels distinguish privacy, schedule and lifecycle");
+	edit->setText("Bad <title>");
+	check(!apply->isEnabled(), "invalid YouTube title blocks the whole batch");
+	edit->setText(QString(100, QChar(0x3042)));
+	apply->click();
+	QApplication::processEvents();
+	check(youtube->height() >= youtube->minimumSizeHint().height() &&
+	      events->mapTo(&dialog, QPoint(0, events->height())).y() <= status->mapTo(&dialog, QPoint()).y(),
+	      "long review keeps service rows and broadcast selector clear of confirmation text");
+	dialog.findChild<QPushButton *>("title-refresh")->click();
+	edit->setText("  New   Title  ");
+	auto settle = [&] {
+		if (!queueTwitch)
+			settleTitles();
+	};
+	auto confirm = [&] {
+		apply->click();
+		check(!apply->isEnabled(), "double click cannot confirm the review");
+		QEventLoop wait;
+		QTimer::singleShot(QApplication::doubleClickInterval() + 100, &wait, &QEventLoop::quit);
+		wait.exec();
+		apply->click();
+		settle();
+	};
+	auto complete = [&](dsk::HttpResponse reply) {
+		finish(std::move(reply));
+		settle();
+	};
+	auto press = [&](QAbstractButton *button) {
+		button->click();
+		settle();
+	};
+	confirm();
+	apply->click();
+	check(posts == 2 && sent == QStringList{"www.googleapis.com", "api.twitch.tv"},
+	      "batch updates only selected accounts and the chosen YouTube event once");
+	if (!finish)
+		return;
+	complete({204, {}, {}});
+	check(status->text().contains("Updated") && status->text().contains("Update failed") && !apply->isEnabled(),
+	      "partial results distinguish successes and clear selections");
+	const int beforeTwitch = youtubeReads;
+	twitch->click();
+	confirm();
+	check(youtubeReads == beforeTwitch, "Twitch-only confirmation does not query YouTube");
+	check(posts == 3 && sent.last() == "api.twitch.tv", "a single title change carries no stale YouTube selection");
+	applied = false;
+	complete({});
+	applied = true;
+	check(status->text().contains("Unconfirmed") && posts == 3, "unknown delivery never retries");
+	twitch->click();
+	changed = true;
+	confirm();
+	check(posts == 3 && !apply->isEnabled(), "account change during review blocks the write");
+	auto *reload = dialog.findChild<QPushButton *>("title-refresh");
+	press(reload);
+	dialog.findChild<QCheckBox *>("title-kick")->click();
+	confirm();
+	check(posts == 4 && sent.last() == "api.kick.com", "newly authorized Kick requires reselection");
+	complete({204, {}, {}});
+	check(status->text().contains("Updated"), "direct update result");
+	unavailable = true;
+	press(youtube);
+	check(!youtube->isChecked() && !apply->isEnabled(), "broadcast list failure blocks submission");
+	check(status->text().contains("Could not load"), "503 is not an empty list");
+	unavailable = false;
+	emptyList = true;
+	press(youtube);
+	check(status->text().contains("No scheduled"), "successful empty list has its own message");
+	emptyList = false;
+	press(youtube);
+	twitchUnavailable = true;
+	press(reload);
+	listQuota = true;
+	press(youtube);
+	check(status->text().contains("Twitch  ·  Could not verify") && status->text().contains("YouTube API limit"),
+	      "list quota does not hide an earlier Twitch outage");
+	twitchUnavailable = false;
+	dsk::TitleSession::expireQuotaForTest();
+	press(reload);
+	press(youtube);
+	check(dsk::TitleSession::quotaLimited() && status->text().contains("API limit"), "429 pauses YouTube");
+	const auto beforePause = youtubeReads;
+	press(youtube);
+	check(youtubeReads == beforePause && twitch->isEnabled(), "quota blocks repeated lists only");
+	dsk::TitleSession::expireQuotaForTest();
+	listQuota = false;
+	twitch->click();
+	press(youtube);
+	events->setCurrentIndex(2);
+	eventChanged = true;
+	confirm();
+	check(posts == 4 && status->text().contains("Nothing sent") && !apply->isEnabled(),
+	      "a visibility change during review cancels the entire batch before posting");
+	expired = true;
+	vault.saved["ref-saved"] = "expired";
+	press(reload);
+	check(ytState->text() == "Reconnect needed" && !youtube->isEnabled(), "expired YouTube requires explicit login");
+	expired = eventChanged = false;
+	vault.saved["ref-saved"] = "reconnected";
+	press(reload);
+	check(ytState->text() == "Connected" && youtube->isEnabled(), "reconnecting in destination settings restores title access");
+	auto selectVideo = [&] {
+		press(youtube);
+		events->setCurrentIndex(2);
+		check(apply->isEnabled(), "video ready for explicit confirmation");
+	};
+	// Cancel before YouTube's identity lookup starts, then retry without reloading.
+	queueTwitch = true;
+	twitch->click();
+	selectVideo();
+	confirm();
+	check(reload->text() == "Cancel", "multi-account verification is pending");
+	press(reload);
+	queueTwitch = false;
+	QApplication::processEvents();
+	const int readsAfterCancel = youtubeReads;
+	press(youtube);
+	check(youtube->isChecked() && events->count() == 3 && youtubeReads > readsAfterCancel && posts == 4,
+	      "cancelled identity check preserves YouTube listing and ignores late replies");
+	press(reload);
+	twitch->click();
+	selectVideo();
+	twitchUnavailable = quota = true;
+	confirm();
+	check(posts == 4 && status->text().contains("Nothing sent") && status->text().contains("Twitch") &&
+	      status->text().contains("retry") && status->text().contains("YouTube API limit"),
+	      "preflight lists both Twitch outage and YouTube quota before any write");
+	check(!twitch->isEnabled() && !youtube->isEnabled() && dialog.findChild<QCheckBox *>("title-kick")->isEnabled(),
+	      "only failed destinations lose verified status");
+	twitchUnavailable = quota = false;
+	dsk::TitleSession::expireQuotaForTest();
+	press(reload);
+	check(twitch->isEnabled() && youtube->isEnabled(), "both connections recover on refresh");
+	selectVideo();
+	holdList = true;
+	confirm();
+	check(reload->isEnabled() && reload->text() == "Cancel" && lateList, "cancel available during verification");
+	press(reload);
+	holdList = false;
+	lateList({200, R"({"items":[]})", {}});
+	check(posts == 4 && status->text().contains("Cancelled"), "cancel ignores late list response");
+	auto *deadline = dialog.findChild<QTimer *>("title-deadline");
+	selectVideo();
+	holdList = true;
+	confirm();
+	check(deadline && deadline->isActive(), "verification deadline armed");
+	QMetaObject::invokeMethod(deadline, "timeout");
+	holdList = false;
+	lateList({});
+	check(posts == 4 && status->text().contains("timed out"), "deadline prevents late writes");
+	check(deadline->interval() == 45000, "production deadline is 45 seconds");
+	deadline->setInterval(30);
+	queueTwitch = true;
+	twitch->click();
+	confirm();
+	check(deadline->isActive() && posts == 4, "verification response queued before UI stall");
+	QThread::msleep(60);
+	QApplication::processEvents();
+	check(posts == 4 && status->text().contains("timed out"), "queued identity cannot start a write after the deadline");
+	queueTwitch = false;
+	deadline->setInterval(45000);
+	for (const auto *phase : {"testStarting", "liveStarting"}) {
+		startingState = phase;
+		press(reload);
+		press(youtube);
+		check(events->count() == 2 && events->itemText(1).contains("Starting") &&
+		      status->text().contains("cannot be edited"), "starting-only list is visible with refresh instructions");
+		const auto flags = events->model()->flags(events->model()->index(1, 0));
+		check(!(flags & Qt::ItemIsEnabled) && !(flags & Qt::ItemIsSelectable), "starting event is disabled");
+		events->setCurrentIndex(1);
+		check(!apply->isEnabled(), "forced starting selection cannot reach confirmation");
+	}
+	mixedStates = true;
+	press(reload);
+	press(youtube);
+	check(events->count() == 3 && !(events->model()->flags(events->model()->index(2, 0)) & Qt::ItemIsEnabled),
+	      "transition overrides a duplicate ready ID across pages");
+	events->setCurrentIndex(1);
+	check(apply->isEnabled(), "other ready event remains selectable");
+	mixedStates = false;
+	startingState.clear();
+	press(reload);
+	selectVideo();
+	twitch->click();
+	startingState = "liveStarting";
+	confirm();
+	check(posts == 4 && status->text().contains("Nothing sent"), "starting during confirmation stops all writes");
+	startingState.clear();
+	quota = true;
+	press(reload);
+	check(!youtube->isEnabled() && ytState->text() != "Reconnect needed", "quota exhaustion is not a permission failure");
+	check(status->text().contains("API limit") && dsk::TitleSession::quotaLimited(), "quota reason displayed");
+	const int beforeRetry = youtubeReads;
+	const int beforeLoginRetry = logins;
+	for (int i = 0; i < 2; ++i) {
+		dsk::StreamTitleDialog reopened(nullptr, [&] { return targets; }, access.get(), send);
+		check(reopened.findChild<QLabel *>("title-status")->text().contains("API limit"),
+		      "new window explains shared quota pause");
+	}
+	check(logins == beforeLoginRetry && youtubeReads == beforeRetry, "reopening cannot retry saved YouTube during pause");
+	press(reload);
+	check(youtubeReads == beforeRetry && twitch->isEnabled(), "refresh respects quota pause");
+	twitchUnavailable = true;
+	press(reload);
+	check(status->text().contains("Twitch  ·  Could not verify") && status->text().contains("YouTube API limit") &&
+	      !twitch->isEnabled() && dialog.findChild<QCheckBox *>("title-kick")->isEnabled() && youtubeReads == beforeRetry,
+	      "Twitch outage and YouTube quota are both visible while Kick stays available");
+	twitchUnavailable = false;
+	press(reload);
+	check(!status->text().contains("Twitch") && status->text().contains("API limit") && twitch->isEnabled(),
+	      "only the recovered service warning clears");
+	dsk::TitleSession::expireQuotaForTest();
+	quota = false;
+	denyScope = true;
+	press(reload);
+	check(ytState->text() == "Reconnect needed" && !youtube->isEnabled() && status->text().contains("Permission"),
+	      "explicit scope failure offers reauthorization");
+	denyScope = false;
+	press(reload);
+	check(youtube->isEnabled(), "new grant recovers after permission failure");
+	accountUnavailable = true;
+	press(reload);
+	check(!youtube->isEnabled() && ytState->text() != "Reconnect needed" && status->text().contains("retry"),
+	      "503 during YouTube identity lookup offers refresh instead of login");
+	accountUnavailable = false;
+	press(reload);
+	check(youtube->isEnabled(), "saved YouTube recovers on refresh");
+	twitchUnavailable = true;
+	twitch->click();
+	confirm();
+	check(posts == 4 && dialog.findChild<QLabel *>("title-state-twitch")->text() == "Not verified" &&
+	      status->text().contains("Nothing sent"), "failed verification does not revoke Twitch grant");
+	twitchUnavailable = false;
+	press(reload);
+	check(twitch->isEnabled(), "Twitch recovers with original grant");
+	twitch->click();
+	selectVideo();
+	privacyDuringIdentity = true;
+	confirm();
+	check(posts == 4 && status->text().contains("Nothing sent"), "verify broadcast after provider checks");
+	privacyDuringIdentity = eventChanged = false;
+	for (auto *failure : {&videoPublic, &omitPrivacy}) {
+		*failure = true;
+		twitch->click();
+		selectVideo();
+		confirm();
+		check(posts == 4 && status->text().contains("Nothing sent"), "final privacy mismatch stops all writes");
+		*failure = false;
+	}
+	for (auto *failure : {&videoUnauthorized, &listUnauthorized}) {
+		selectVideo();
+		*failure = true;
+		confirm();
+		check(posts == 4 && status->text().contains("Connection expired") && status->text().contains("Nothing sent") &&
+		      ytState->text() == "Reconnect needed" && twitch->isEnabled(), "preflight 401 reports expiration and no delivery");
+		*failure = false;
+		press(reload);
+	}
+	switchDuringIdentity = true;
+	press(reload);
+	check(!youtube->isEnabled() && !twitch->isEnabled() && status->text().contains("Reopen"),
+	      "ignore late identity response from previous profile");
+	profileCurrent = true;
+	switchDuringIdentity = false;
+	press(reload);
+	switchDuringList = true;
+	press(youtube);
+	check(!youtube->isEnabled() && events->count() == 0 && status->text().contains("Reopen"),
+	      "ignore late broadcast list from previous profile");
+	switchDuringList = false;
+	profileCurrent = true;
+	press(reload);
+	selectVideo();
+	missingTag = true;
+	confirm();
+	check(posts == 4 && status->text().contains("No titles updated"), "missing version prevents unconditional update");
+	missingTag = false;
+	selectVideo();
+	missing = true;
+	confirm();
+	check(posts == 4 && status->text().contains("Nothing sent") && !status->text().contains("Unconfirmed"),
+	      "missing video before the first write is unambiguously unsent");
+	missing = false;
+	press(reload);
+	selectVideo();
+	writeStatus = 401;
+	confirm();
+	check(posts == 6 && status->text().contains("Connection expired") && ytState->text() == "Reconnect needed" && !youtube->isEnabled() && twitch->isEnabled() &&
+	      events->count() == 0, "401 invalidates only expired account and its event");
+	press(reload);
+	listUnauthorized = true;
+	press(youtube);
+	check(ytState->text() == "Reconnect needed" && !youtube->isEnabled() && status->text().contains("Connection expired") &&
+	      twitch->isEnabled(), "expired list request clears YouTube only");
+	listUnauthorized = false;
+	press(reload);
+	selectVideo();
+	const auto previous = targets;
+	targets.clear();
+	confirm();
+	check(posts == 6 && !youtube->isEnabled() && status->text().contains("Reopen"), "removed target blocks old grant");
+	targets = previous;
+	press(reload);
+	selectVideo();
+	changeDuringLookup = true;
+	confirm();
+	check(posts == 6 && status->text().contains("Not sent") && !youtube->isEnabled(),
+	      "profile switch during final lookup blocks write");
+	check(twitchName->text().isEmpty() && account->count() == 0, "stale profile labels and picker cleared");
+	profileCurrent = true;
+	changeDuringLookup = false;
+	press(reload);
+	twitch->click();
+	selectVideo();
+	writeStatus = 412;
+	confirm();
+	check(posts == 7 && sent.last() == "www.googleapis.com" && status->text().contains("No titles updated"),
+	      "version conflict stops remaining services and never retries");
+	twitch->click();
+	confirm();
+	profileCurrent = false;
+	complete({204, {}, {}});
+	check(posts == 8 && twitchName->text().isEmpty() && status->text().contains("Updated") &&
+	      status->text().contains("Reopen"), "late response retains result without old profile names");
+	profileCurrent = true;
+	press(reload);
+	twitch->click();
+	dialog.findChild<QCheckBox *>("title-kick")->click();
+	confirm();
+	check(posts == 9 && !reload->isEnabled(), "no cancellation once a write has started");
+	QMetaObject::invokeMethod(deadline, "timeout");
+	complete({204, {}, {}});
+	check(posts == 9 && status->text().contains("Kick  ·  Unconfirmed") && status->text().contains("Twitch  ·  Not sent"),
+	      "write timeout distinguishes unknown and unsent, ignores late success");
+	target.id = "other";
+	target.authAccountName = "Second channel";
+	targets.append(target);
+	expired = false;
+	const int lastPosts = posts;
+	dsk::StreamTitleDialog multiple(nullptr, [&] { return targets; }, access.get(), send);
+	auto *picker = multiple.findChild<QComboBox *>("title-account");
+	auto *choice = multiple.findChild<QCheckBox *>("title-youtube");
+	check(!picker->isHidden() && !choice->isEnabled(), "multiple accounts must be selected explicitly");
+	check(picker->itemText(1) != picker->itemText(2) && picker->itemText(2).contains("Second channel") &&
+	      picker->itemData(1) == "saved" && picker->itemData(2) == "other",
+	      "same-name registrations show the channel and keep their target IDs");
+	picker->setCurrentIndex(1);
+	choice->click();
+	picker->setCurrentIndex(2);
+	check(choice->isEnabled() && !choice->isChecked() &&
+	      multiple.findChild<QComboBox *>("title-broadcast")->count() == 0, "changing account invalidates event");
+	expired = true;
+	dsk::OutputTarget first = targets[0];
+	access->reject(first, "access-1");
+	vault.saved["ref-saved"] = "expired";
+	picker->setCurrentIndex(1);
+	settleTitles();
+	check(picker->currentData() == "saved" && !choice->isEnabled() &&
+	      multiple.findChild<QLabel *>("title-state-youtube")->text() == "Reconnect needed" && posts == lastPosts,
+	      "an expired registration stays selected and explains what to do");
+	expired = false;
+	press(multiple.findChild<QPushButton *>("title-refresh"));
+	check(choice->isEnabled() && !choice->isChecked(), "reconnecting in the settings recovers after a refresh");
+	picker->setCurrentIndex(2);
+	settleTitles();
+	targets[0].authAccountName = target.authAccountName;
+	multiple.findChild<QPushButton *>("title-refresh")->click();
+	check(picker->itemText(1) != picker->itemText(2) && picker->currentData() == "other",
+	      "identical registration and channel names remain distinguishable after refresh");
+}
+
 void testYouTubeTemplateConfirmation()
 {
 	dsk::PlatformPresetRegistry platforms;
@@ -2610,6 +4051,23 @@ void testYouTubeTemplateConfirmation()
 	dialog.setTarget(target);
 	auto *button = dialog.findChild<QPushButton *>(QStringLiteral("dskYouTubeReuseTemplate"));
 	check(button && !button->isHidden(), "connected YouTube destinations expose the reuse action");
+
+	QTemporaryDir images;
+	const auto validPath = images.filePath(QStringLiteral("preview.png"));
+	const auto invalidPath = images.filePath(QStringLiteral("broken.png"));
+	QImage image(1280, 720, QImage::Format_RGB32);
+	image.fill(Qt::blue);
+	check(image.save(validPath), "write a valid PNG thumbnail fixture");
+	QFile invalidImage(invalidPath);
+	check(invalidImage.open(QIODevice::WriteOnly) && invalidImage.write("invalid PNG") == 11,
+	      "write an invalid PNG thumbnail fixture");
+	invalidImage.close();
+	const auto oversizedPath = images.filePath(QStringLiteral("oversized.png"));
+	check(image.save(oversizedPath), "write a PNG for the oversized file fixture");
+	QFile oversizedImage(oversizedPath);
+	check(oversizedImage.open(QIODevice::ReadWrite) && oversizedImage.resize(dsk::MaxYouTubeThumbnailBytes + 1),
+	      "make the PNG one byte larger than the thumbnail limit");
+	oversizedImage.close();
 
 	bool inspected = false;
 	QTimer::singleShot(0, &dialog, [&] {
@@ -2636,6 +4094,54 @@ void testYouTubeTemplateConfirmation()
 		      autoStart && !autoStart->isEnabled() && !autoStart->isChecked() &&
 		      hasLabel(QStringLiteral("Named horizontal key")) && hasLabel(QStringLiteral("Named vertical key")),
 		      "dual reservation preview identifies both keys and keeps Auto-start off until vertical setup");
+		auto *choose = confirmation->findChild<QPushButton *>(QStringLiteral("dskYouTubeThumbnailChoose"));
+		auto *clear = confirmation->findChild<QPushButton *>(QStringLiteral("dskYouTubeThumbnailClear"));
+		const auto *preview = confirmation->findChild<QLabel *>(QStringLiteral("dskYouTubeThumbnailPreview"));
+		const auto *error = confirmation->findChild<QLabel *>(QStringLiteral("dskYouTubeThumbnailError"));
+		check(choose && clear && preview && error, "thumbnail picker is present in the reservation confirmation");
+		if (choose && clear && preview && error) {
+			const auto selectImage = [choose](const QString &path) {
+				bool selected = false;
+				QTimer fileChooserAction;
+				fileChooserAction.setSingleShot(true);
+				QObject::connect(&fileChooserAction, &QTimer::timeout, [&] {
+					auto *modal = QApplication::activeModalWidget();
+					auto *picker = qobject_cast<QFileDialog *>(modal);
+					if (!picker) {
+						if (auto *other = qobject_cast<QDialog *>(modal))
+							other->reject();
+						return;
+					}
+					QTimer::singleShot(1000, picker, &QDialog::reject);
+					const QFileInfo fixture(path);
+					picker->setDirectory(fixture.absolutePath());
+					if (auto *fileName = picker->findChild<QLineEdit *>(QStringLiteral("fileNameEdit")))
+						fileName->setText(fixture.fileName());
+					static_cast<QDialog *>(picker)->accept();
+					selected = picker->result() == QDialog::Accepted;
+				});
+				fileChooserAction.start(100);
+				choose->click();
+				check(selected, "select the fixture through the file chooser");
+			};
+			selectImage(invalidPath);
+			const auto invalidMessage = error->text();
+			check(error->isVisible() && preview->isHidden() && clear->isHidden(),
+			      "an invalid file shows an error and leaves the thumbnail unset");
+			selectImage(validPath);
+			check(error->isHidden() && preview->isVisible() && !preview->pixmap().isNull() && clear->isVisible(),
+			      "a valid file clears the error and displays its preview");
+			const auto selectedPreview = preview->pixmap().cacheKey();
+			selectImage(oversizedPath);
+			check(error->text().startsWith(invalidMessage) && error->text().size() > invalidMessage.size(),
+			      "a failed replacement explicitly explains that the previous image remains selected");
+			check(error->isVisible() && preview->isVisible() && preview->pixmap().cacheKey() == selectedPreview,
+			      "an oversized replacement leaves the previous valid selection visible");
+			clear->click();
+			check(error->isHidden() && preview->isHidden() && preview->pixmap().isNull() && clear->isHidden(),
+			      "removing the selection clears the thumbnail preview");
+		}
+
 		confirmation->reject();
 	});
 	const dsk::YouTubeTemplatePreview preview{
@@ -2840,8 +4346,8 @@ void testKickPublisherOAuthUiAndMigration()
 	auto *connectButton = dialog.findChild<QPushButton *>(QStringLiteral("dskConnectOAuth"));
 	check(clientId && clientId->isHidden(), "Kick publisher login hides the user Client ID field");
 	check(clientSecret && clientSecret->isHidden(), "Kick publisher login hides the user Client Secret field");
-	check(connectButton && connectButton->isEnabled() && connectButton->text() == "Disconnect",
-	      "connected Kick login turns the single connection button into Disconnect");
+	check(connectButton && connectButton->isEnabled() && connectButton->text() == "Reconnect",
+	      "Kick connected before titles used it asks for one reconnect");
 	check(dialog.findChild<QPushButton *>(QStringLiteral("dskDisconnectOAuth")) == nullptr,
 	      "Kick login does not add a second connection button");
 
@@ -2854,10 +4360,42 @@ void testKickPublisherOAuthUiAndMigration()
 	      "Kick publisher login removes obsolete desktop OAuth credentials");
 	check(accepted.streamKey == input.streamKey, "Kick publisher login preserves the retrieved stream key");
 
+	auto *connector = dialog.findChild<dsk::OAuthConnector *>();
+	check(connector != nullptr, "the destination editor owns the account connector");
+	if (!connector)
+		return;
+	dsk::OAuthConnectionResult login;
+	login.authMode = input.authMode;
+	login.accountName = "new-account";
+	login.streamKey = "new-key";
+	login.refreshToken = "new-refresh";
+	emit connector->finished(login);
+	dialog.fillTarget(accepted);
+	check(accepted.oauthRefreshToken == "new-refresh" && accepted.authAccountName == "new-account" &&
+	      accepted.oauthClientId.isEmpty() && connectButton->text() == "Disconnect",
+	      "reconnecting Kick saves the connection for titles");
+
+	input.oauthClientId.clear();
+	input.oauthClientSecret.clear();
+	input.oauthClientSecretRef.clear();
+	input.oauthRefreshToken.clear();
+	input.oauthRefreshTokenRef = "DSK Multistream/oauth-refresh-token/" + input.id;
+	dialog.setTarget(input);
+	dialog.fillTarget(accepted);
+	check(connectButton->text() == "Disconnect" && accepted.oauthRefreshTokenRef == input.oauthRefreshTokenRef,
+	      "editing a connected Kick destination keeps its title connection");
+	login.refreshToken.clear();
+	emit connector->finished(login);
+	dialog.fillTarget(accepted);
+	check(accepted.oauthRefreshTokenRef.isEmpty() && connectButton->text() == "Reconnect",
+	      "a Kick login without a renewable connection never keeps the previous account's");
+	dialog.setTarget(input);
+
 	connectButton->click();
 	dialog.fillTarget(accepted);
 	check(accepted.authAccountName.isEmpty(), "Kick Disconnect clears the saved account label");
 	check(accepted.authCredentialRef.isEmpty(), "Kick Disconnect clears the stream key reference");
+	check(accepted.oauthRefreshTokenRef.isEmpty(), "Kick Disconnect clears the title connection");
 	check(accepted.streamKey.isEmpty(), "Kick Disconnect clears the stream key");
 	check(connectButton->text() == "Connect", "Kick Disconnect returns the same button to Connect");
 }
@@ -2894,7 +4432,9 @@ void testOfficialKickBadgeAsset()
 
 int main(int argc, char **argv)
 {
+	QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
 	QApplication app(argc, argv);
+	dsk::TitleSession::setRetryStepForTest(0);
 	qputenv("DSK_UI_TEST_LOCALE", QByteArrayLiteral("en-US"));
 
 	const auto run = [](const char *name, auto test) {
@@ -2902,7 +4442,15 @@ int main(int argc, char **argv)
 		test();
 		std::cerr << "DONE: " << name << '\n';
 	};
+	run("title token recovery", testTitleAccess);
+	run("standalone titles", testStandaloneTitles);
+	run("Kick account retry", testKickTitleRecovery);
+	run("title write outcomes", testTitleWriteOutcomes);
+	run("title dialog height", testTitleDialogHeight);
+	run("linked categories", testLinkedGenres);
+	run("stream title changes", testStreamTitleDialog);
 	run("target add defaults", testTargetEditDialogAddDefaults);
+	run("row buttons under an OBS theme", testRowButtonsIgnoreThemeHeight);
 	run("canvas toolbar actual geometry", testCanvasToolbarActualWidgetGeometry);
 	run("independent canvas output selection", testIndependentCanvasOutputSelection);
 	run("target localization and advanced settings", testTargetEditDialogLocalizationAndAdvancedSettings);
@@ -2927,6 +4475,7 @@ int main(int argc, char **argv)
 	run("YouTube bundled OAuth UI", testYouTubeBundledOAuthUi);
 	run("YouTube OAuth data-use disclosure", testYouTubeOAuthExplainsDataUseWithoutExtraConsentGate);
 	run("YouTube stream selection", testYouTubeStreamSelectionAfterLogin);
+	run("login start policy", testLoginStartPolicy);
 	run("YouTube dual output selection", testYouTubeDualOutput);
 	run("Saved YouTube stream refresh", testSavedYouTubeStreamRefresh);
 	run("YouTube template confirmation", testYouTubeTemplateConfirmation);

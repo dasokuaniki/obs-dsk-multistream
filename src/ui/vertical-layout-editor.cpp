@@ -375,24 +375,20 @@ public:
 protected:
 	void paintEvent(QPaintEvent *event) override
 	{
-		createDisplay();
+		syncDisplaySize();
 		QWidget::paintEvent(event);
 	}
 
 	void resizeEvent(QResizeEvent *event) override
 	{
 		QWidget::resizeEvent(event);
-		createDisplay();
-		if (display_) {
-			const QSize size = pixelSize(this);
-			obs_display_resize(display_, uint32_t(size.width()), uint32_t(size.height()));
-		}
+		syncDisplaySize();
 	}
 
 	void showEvent(QShowEvent *event) override
 	{
 		QWidget::showEvent(event);
-		createDisplay();
+		syncDisplaySize();
 		rebuildSceneIfVisible();
 	}
 
@@ -547,6 +543,19 @@ private:
 		}
 	}
 
+	void syncDisplaySize()
+	{
+		createDisplay();
+		if (!display_)
+			return;
+
+		const QSize size = pixelSize(this);
+		if (size == displayPixelSize_)
+			return;
+		displayPixelSize_ = size;
+		obs_display_resize(display_, uint32_t(size.width()), uint32_t(size.height()));
+	}
+
 	void createDisplay()
 	{
 		if (display_ || !isVisible())
@@ -577,6 +586,7 @@ private:
 		if (!display_)
 			return;
 
+		displayPixelSize_ = size;
 		obs_display_add_draw_callback(display_, VerticalRenderWidget::drawPreview, this);
 		drawCallbackAdded_ = true;
 		rebuildSceneIfVisible();
@@ -746,6 +756,7 @@ private:
 	// This widget owns one reference; render snapshots take temporary references.
 	obs_source_t *sceneSource_ = nullptr;
 	obs_display_t *display_ = nullptr;
+	QSize displayPixelSize_;
 #ifdef DSK_ENABLE_OBS_CANVAS_API
 	obs_canvas_t *previewCanvas_ = nullptr;
 #endif
@@ -1368,6 +1379,18 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 	toolbar_->setObjectName(directionText(QStringLiteral("dskVerticalResponsiveToolbar")));
 	root->addWidget(toolbar_);
 
+	if (outputGroup_ == EncoderGroup::DskHorizontalCanvas) {
+		users_ = new QLabel(this);
+		users_->setObjectName(QStringLiteral("dskHorizontalUsers"));
+		users_->setTextFormat(Qt::PlainText);
+		users_->setContentsMargins(4, 0, 4, 0);
+		users_->setMinimumWidth(0);
+		users_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+		root->addWidget(users_);
+		connect(manager_, &OutputManager::targetsChanged, this, &VerticalLayoutEditor::refreshUsers);
+		refreshUsers();
+	}
+
 	preview_ = new VerticalPreviewWidget(this, outputGroup_);
 	preview_->setObjectName(directionText(QStringLiteral("dskVerticalPreview")));
 	connect(snapping_, &QCheckBox::toggled, preview_, &VerticalPreviewWidget::setSnappingEnabled);
@@ -1589,6 +1612,16 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 	connect(sourceMenu, &QMenu::aboutToShow, this, [this, sourceMenu]() {
 		refreshSourceList();
 		sourceMenu->clear();
+		if (outputGroup_ == EncoderGroup::DskHorizontalCanvas) {
+			// A whole OBS scene can be reused here instead of rebuilding it.
+			for (const QString &sceneName : manager_->obsSceneNames()) {
+				auto *action = sourceMenu->addAction(style()->standardIcon(QStyle::SP_FileDialogContentsView),
+								     localizedText("Canvas.ObsSceneItem", "OBS scene: %1").arg(sceneName));
+				connect(action, &QAction::triggered, this, [this, sceneName]() { addItem(sceneName); });
+			}
+			if (!sourceMenu->isEmpty())
+				sourceMenu->addSeparator();
+		}
 		for (int i = 0; i < source_->count(); ++i) {
 			const QString sourceName = source_->itemText(i);
 			auto *action = sourceMenu->addAction(source_->itemIcon(i), sourceName);
@@ -1596,7 +1629,7 @@ VerticalLayoutEditor::VerticalLayoutEditor(OutputManager *manager, QWidget *pare
 				const int sourceIndex = source_->findText(sourceName);
 				if (sourceIndex >= 0)
 					source_->setCurrentIndex(sourceIndex);
-				addItem();
+				addItem(source_->currentText());
 			});
 		}
 		if (sourceMenu->isEmpty()) {
@@ -2059,9 +2092,25 @@ void VerticalLayoutEditor::fillSelectedItemToCanvas()
 	items_->setCurrentRow(index);
 }
 
-void VerticalLayoutEditor::addItem()
+void VerticalLayoutEditor::refreshUsers()
 {
-	const QString sourceName = source_->currentText().trimmed();
+	if (!users_)
+		return;
+	QStringList names;
+	for (const auto &target : manager_->targets()) {
+		if (target.encoderGroup == EncoderGroup::DskHorizontalCanvas)
+			names.push_back(target.name);
+	}
+	const QString text = localizedText("Canvas.UsedBy", "Destinations using these scenes: %1")
+				     .arg(names.isEmpty() ? localizedText("Canvas.UsedByNone", "None") : names.join(QStringLiteral(", ")));
+	users_->setText(text);
+	users_->setToolTip(names.isEmpty() ? localizedText("Canvas.UsedByNoneHelp", "Nothing here is sent. Choose DSK Horizontal as the output of a destination to use these scenes.")
+					   : text);
+}
+
+void VerticalLayoutEditor::addItem(const QString &name)
+{
+	const QString sourceName = name.trimmed();
 	if (sourceName.isEmpty())
 		return;
 

@@ -22,6 +22,17 @@ constexpr int MaxCompletedPages = 10;
 constexpr int MaxReservationPages = 10;
 constexpr int MaxReservationRecordBytes = 256; // Schedule, hashes, operation, broadcast ID, privacy and Auto-start.
 
+// A partial read of a current record can look like a complete legacy record.
+QByteArray readPendingReservation(QFile &file)
+{
+	if (!file.open(QIODevice::ReadOnly))
+		return {};
+	const auto bytes = file.read(MaxReservationRecordBytes + 1);
+	if (file.error() != QFileDevice::NoError || bytes.size() > MaxReservationRecordBytes || bytes.size() != file.size())
+		return {};
+	return bytes;
+}
+
 QJsonObject youtubeResponse(const HttpResponse &response)
 {
 	return response.isSuccess() ? QJsonDocument::fromJson(response.body).object() : QJsonObject();
@@ -358,6 +369,7 @@ void OAuthConnector::createYouTubeTemplate(const QDateTime &scheduledStart, cons
 	body.insert(QStringLiteral("contentDetails"), details);
 	youtubeTemplate_->creating = true;
 	youtubeTemplate_->body = body;
+	youtubeTemplate_->thumbnail = options.thumbnail;
 	checkUpcomingYouTubeReservations(false);
 }
 
@@ -401,8 +413,8 @@ bool OAuthConnector::lockYouTubeReservation(const QByteArray &key)
 	QFile pending(youtubeTemplate_->reservationPath);
 	if (!pending.exists())
 		return true;
-	if (pending.open(QIODevice::ReadOnly) && pending.size() <= MaxReservationRecordBytes) {
-		youtubeTemplate_->pendingRecord = pending.readAll();
+	youtubeTemplate_->pendingRecord = readPendingReservation(pending);
+	if (!youtubeTemplate_->pendingRecord.isEmpty()) {
 		const auto parts = youtubeTemplate_->pendingRecord.split('\n');
 		if (parts.size() == 2 || parts.size() == 4 || parts.size() == 5 || parts.size() == 7) {
 			youtubeTemplate_->pendingSchedule = QDateTime::fromString(QString::fromUtf8(parts.first()), Qt::ISODate);
@@ -588,7 +600,7 @@ void OAuthConnector::acknowledgeYouTubeReservation(const QString &id, bool notif
 	const bool hasRecord = pending.exists();
 	const bool needsOwner = hasRecord && reservationReviewNeedsOwner_;
 	if (hasRecord) {
-		if (!pending.open(QIODevice::ReadOnly) || pending.size() > MaxReservationRecordBytes || pending.readAll() != reservationReviewRecord_) {
+		if (reservationReviewRecord_.isEmpty() || readPendingReservation(pending) != reservationReviewRecord_) {
 			emit youtubeTemplateFinished(YouTubeTemplateOutcome::ReservationCheckFailed, {});
 			return;
 		}
@@ -1028,8 +1040,84 @@ void OAuthConnector::finishYouTubeTemplate(YouTubeTemplateOutcome outcome)
 		reservationReview_ = YouTubeReservationReview::Unreviewed;
 	}
 	const QString verticalLabel = youtubeTemplate_ ? youtubeTemplate_->verticalStreamLabel : QString();
+	std::optional<ThumbnailUpload> upload;
+	if (youtubeTemplate_ && validYouTubeBroadcastId(id) && !youtubeTemplate_->accessToken.isEmpty() &&
+	    (outcome == YouTubeTemplateOutcome::Created || outcome == YouTubeTemplateOutcome::ExistingReservation ||
+	     outcome == YouTubeTemplateOutcome::RecoveredReservation)) {
+		upload = ThumbnailUpload{id, youtubeTemplate_->accessToken, verticalLabel, outcome, {}};
+		if (outcome == YouTubeTemplateOutcome::Created)
+			upload->image = std::move(youtubeTemplate_->thumbnail);
+	}
 	reset();
+	thumbnailUpload_ = std::move(upload);
+	// Only a newly created reservation can use the image without a second confirmation.
+	if (outcome == YouTubeTemplateOutcome::Created && uploadYouTubeThumbnail(id))
+		return;
 	emit youtubeTemplateFinished(outcome, id, verticalLabel);
+}
+
+bool OAuthConnector::canUploadYouTubeThumbnail(const QString &id) const
+{
+	return thumbnailUpload_ && !running_ && thumbnailUpload_->id == id;
+}
+
+bool OAuthConnector::isUploadingYouTubeThumbnail() const
+{
+	return thumbnailUpload_ && thumbnailUpload_->uploading;
+}
+
+YouTubeThumbnailStatus OAuthConnector::youtubeThumbnailStatus(const QString &id) const
+{
+	return thumbnailUpload_ && thumbnailUpload_->id == id ? thumbnailUpload_->status : YouTubeThumbnailStatus::None;
+}
+
+void OAuthConnector::discardYouTubeThumbnail(const QString &id)
+{
+	if (canUploadYouTubeThumbnail(id))
+		thumbnailUpload_.reset();
+}
+
+bool OAuthConnector::uploadYouTubeThumbnail(const QString &id, const YouTubeThumbnail &image)
+{
+	if (!canUploadYouTubeThumbnail(id) || (!image.bytes.isEmpty() && !image.valid()))
+		return false;
+	auto &upload = *thumbnailUpload_;
+	if (image.valid())
+		upload.image = image;
+	if (!upload.image.valid())
+		return false;
+
+	HttpRequest request;
+	request.url = QUrl(QStringLiteral("https://youtube.googleapis.com/upload/youtube/v3/thumbnails/set"));
+	QUrlQuery query;
+	query.addQueryItem(QStringLiteral("videoId"), id);
+	query.addQueryItem(QStringLiteral("uploadType"), QStringLiteral("media"));
+	request.url.setQuery(query);
+	request.method = QByteArrayLiteral("POST");
+	request.headers.push_back({QByteArrayLiteral("Authorization"),
+				   QByteArrayLiteral("Bearer ") + upload.accessToken.toUtf8()});
+	request.headers.push_back({QByteArrayLiteral("Content-Type"), upload.image.mimeType});
+	request.body = upload.image.bytes;
+	request.timeoutMs = TemplateRequestTimeoutMs;
+	request.maxResponseBytes = 64 * 1024;
+	upload.uploading = true;
+	running_ = true;
+	sendYouTubeRequest_(std::move(request), [this, id](HttpResponse response) {
+		if (!thumbnailUpload_ || !thumbnailUpload_->uploading || thumbnailUpload_->id != id)
+			return;
+		auto &active = *thumbnailUpload_;
+		const auto items = QJsonDocument::fromJson(response.body).object().value(QStringLiteral("items")).toArray();
+		active.status = response.isSuccess() && !items.isEmpty() && items.first().isObject()
+					? YouTubeThumbnailStatus::Uploaded : YouTubeThumbnailStatus::Failed;
+		if (active.status == YouTubeThumbnailStatus::Uploaded)
+			active.image = {};
+		active.uploading = false;
+		running_ = false;
+		const auto outcome = active.outcome;
+		const auto label = active.verticalLabel;
+		emit youtubeTemplateFinished(outcome, id, label);
+	});
+	return true;
 }
 
 } // namespace dsk

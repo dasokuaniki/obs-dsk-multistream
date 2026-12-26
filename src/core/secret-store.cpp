@@ -1,6 +1,7 @@
 #include "core/secret-store.hpp"
 
 #include <QByteArray>
+#include <QRegularExpression>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -167,6 +168,37 @@ bool SecretStore::deleteSecret(const QString &credentialRef, QString *errorMessa
 		*errorMessage = "OS credential storage is not available on this platform.";
 	return false;
 #endif
+}
+
+QStringList SecretStore::versionedProfileRefs(const QString &profilePrefix) const
+{
+	QStringList refs;
+#ifdef _WIN32
+	static const QRegularExpression profile(R"(\Aprofiles/[0-9a-f]{64}/\z)");
+	static const QRegularExpression generation(R"(\A[0-9a-f]*(?:-youtube-vertical)?/[0-9a-f]{32}\z)");
+	if (!profile.match(profilePrefix).hasMatch())
+		return refs;
+	for (const auto &prefix : {streamKeyCredentialRef(profilePrefix), oauthClientSecretCredentialRef(profilePrefix),
+				   oauthRefreshTokenCredentialRef(profilePrefix)}) {
+		const auto filter = toWide(prefix + "*");
+		DWORD count = 0;
+		PCREDENTIALW *entries = nullptr;
+		if (!CredEnumerateW(filter.c_str(), 0, &count, &entries))
+			continue;
+		for (DWORD i = 0; i < count; ++i) {
+			const auto *entry = entries[i];
+			if (!entry || entry->Type != CRED_TYPE_GENERIC || !entry->TargetName)
+				continue;
+			const auto ref = QString::fromWCharArray(entry->TargetName);
+			if (ref.startsWith(prefix) && generation.match(ref.mid(prefix.size())).hasMatch())
+				refs.append(ref);
+		}
+		CredFree(entries);
+	}
+#else
+	Q_UNUSED(profilePrefix);
+#endif
+	return refs;
 }
 
 QString SecretStore::streamKeyCredentialRef(const QString &targetId)

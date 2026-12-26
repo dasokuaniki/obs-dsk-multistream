@@ -88,7 +88,12 @@ protected:
 					  underMouse(), isDown());
 		painter.setRenderHint(QPainter::Antialiasing, true);
 		painter.setOpacity(isEnabled() ? 1.0 : 0.45);
-		if (!property("transitioning").toBool() && property("stopMode").toBool()) {
+		if (property("cancelMode").toBool()) {
+			const QPointF center(width() / 2.0, height() / 2.0);
+			painter.setPen(QPen(QColor(QStringLiteral("#e8bd59")), 2.0, Qt::SolidLine, Qt::RoundCap));
+			painter.drawLine(center + QPointF(-4, -4), center + QPointF(4, 4));
+			painter.drawLine(center + QPointF(4, -4), center + QPointF(-4, 4));
+		} else if (!property("transitioning").toBool() && property("stopMode").toBool()) {
 			const qreal side = qMin(width(), height()) * 0.28;
 			painter.setPen(Qt::NoPen);
 			painter.setBrush(QColor(QStringLiteral("#ff7181")));

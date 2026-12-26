@@ -176,8 +176,7 @@ protected:
 	void resizeEvent(QResizeEvent *event) override
 	{
 		QWidget::resizeEvent(event);
-		if (!window()->isMaximized())
-			scheduleCanvasDockResize();
+		scheduleCanvasDockResize();
 	}
 
 private:
@@ -280,6 +279,7 @@ public:
 			const bool shortWorkArea = stacked && workArea.height() < 850;
 			const bool compactFullScreen = fullScreen && stacked &&
 						       (shortWorkArea || normalPresentationHeight() > workArea.height());
+			const bool expanded = maximized || fullScreen;
 			const bool compact = stacked && (maximized || compactFullScreen);
 			const int previewHeightReserve =
 				compact ? dsk::stackedCanvasPreviewHeightReserve(normalSize.height(), usableSize.height()) : 0;
@@ -296,10 +296,10 @@ public:
 				compactHeightWorkArea_ = workArea;
 				applyCanvasDockPresentation(true, 0, true);
 			}
+			const QSize addedSize = normalSize.isEmpty() ? QSize(0, 0) : usableSize - normalSize;
+			layout_.apply(*window_, expanded, addedSize, {canvasDock(verticalDock), canvasDock(horizontalDock)});
 			if (fullScreen)
 				return;
-			const QSize addedSize = normalSize.isEmpty() ? QSize(0, 0) : usableSize - normalSize;
-			layout_.apply(*window_, maximized, addedSize, {canvasDock(verticalDock), canvasDock(horizontalDock)});
 			if (maximized && compactHeightWorkArea_.isValid())
 				fitMaximizedLayoutToWorkArea(workArea);
 			if (maximized) {
@@ -348,8 +348,9 @@ protected:
 				}
 				scheduleDockResize();
 				break;
+			case QEvent::Resize:
 			case QEvent::LayoutRequest:
-				// Dock moves and tab changes can relayout OBS without resizing it.
+				// Both window geometry and dock placement can change the preview size.
 				scheduleDockResize();
 				break;
 			default:
@@ -1069,11 +1070,19 @@ void frontendEvent(enum obs_frontend_event event, void *)
 			manager->reloadForCurrentProfile();
 			prepareVerticalCanvas();
 		}
+	} else if (event == OBS_FRONTEND_EVENT_STREAMING_STARTING) {
+		if (manager)
+			manager->handleObsStreamingStarting();
+		if (mainDock)
+			mainDock->handleObsNativeStreamingStarting();
 	} else if (event == OBS_FRONTEND_EVENT_STREAMING_STARTED) {
 		if (manager)
 			manager->handleObsStreamingStarted();
 		if (mainDock)
 			mainDock->handleObsNativeStreamingStateChanged(true);
+	} else if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPING) {
+		if (manager)
+			manager->handleObsStreamingStopping();
 	} else if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPED) {
 		if (manager)
 			manager->handleObsStreamingStopped();
@@ -1149,4 +1158,5 @@ void obs_module_unload()
 	timerContext = nullptr;
 	if (manager)
 		manager.reset();
+	dsk::restoreObsLog();
 }

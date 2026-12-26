@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QDeadlineTimer>
 #include <QList>
 #include <QObject>
 #include <QPair>
@@ -20,6 +21,7 @@ struct HttpRequest {
 	QByteArray body;
 	int timeoutMs = 20 * 1000;
 	qint64 maxResponseBytes = 2 * 1024 * 1024;
+	QDeadlineTimer deadline{QDeadlineTimer::Forever};
 };
 
 struct HttpResponse {

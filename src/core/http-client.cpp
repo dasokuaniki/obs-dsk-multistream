@@ -143,6 +143,8 @@ HttpResponse performRequest(const HttpRequest &request, const std::shared_ptr<st
 	const long connectTimeoutMs = std::min(request.timeoutMs, 10 * 1000);
 
 	curl_easy_setopt(curl, CURLOPT_URL, encodedUrl.constData());
+	if (request.url.host() == QStringLiteral("127.0.0.1"))
+		curl_easy_setopt(curl, CURLOPT_NOPROXY, "127.0.0.1");
 	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
 	curl_easy_setopt(curl, CURLOPT_USERAGENT, "DSK-OBS-Multistream/0.1");
 	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -176,7 +178,12 @@ HttpResponse performRequest(const HttpRequest &request, const std::shared_ptr<st
 		}
 	}
 
-	const CURLcode result = cancelled->load(std::memory_order_relaxed) ? CURLE_ABORTED_BY_CALLBACK : curl_easy_perform(curl);
+	// The worker may have waited in the pool while the UI was stalled.
+	const auto remaining = request.deadline.remainingTime();
+	if (remaining > 0 && remaining < request.timeoutMs)
+		curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(remaining));
+	const CURLcode result = cancelled->load(std::memory_order_relaxed) || request.deadline.hasExpired()
+					? CURLE_ABORTED_BY_CALLBACK : curl_easy_perform(curl);
 	long statusCode = 0;
 	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &statusCode);
 	response.statusCode = statusCode > 0 && statusCode <= std::numeric_limits<int>::max() ? static_cast<int>(statusCode) : 0;

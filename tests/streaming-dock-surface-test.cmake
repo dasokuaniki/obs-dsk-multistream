@@ -96,12 +96,13 @@ if(main_dock_cpp MATCHES "StreamingDockTitleBar" OR
 endif()
 if(controls_cpp MATCHES "PerforatedRail" OR
    controls_cpp MATCHES "dskTargetCyanDivider" OR
-   NOT controls_cpp MATCHES "setFixedHeight\\(50\\)" OR
+   NOT controls_cpp MATCHES "setMinimumHeight\\(50\\)" OR
+   NOT controls_cpp MATCHES "details->setWordWrap\\(true\\)" OR
    controls_cpp MATCHES "setMinimumHeight\\(254\\)")
-  message(FATAL_ERROR "Target rows must use the compact rounded 50px card layout without the old rail or divider")
+  message(FATAL_ERROR "Target rows must use the compact rounded cards with a 50px minimum height, wrapping status text, and no rail or divider")
 endif()
 if(NOT main_dock_cpp MATCHES "layout->setContentsMargins\\(0, 0, 0, 0\\)" OR
-   NOT main_dock_cpp MATCHES "MainDock \{ background-color: #080c0f; border: 0; \}" OR
+   NOT main_dock_cpp MATCHES "MainDock [{] background-color: #080c0f; border: 0; [}]" OR
    NOT main_dock_cpp MATCHES "dskStreamingToolbarHost" OR
    NOT main_dock_cpp MATCHES "toolbarHost->setFixedHeight\\(60\\)" OR
    NOT main_dock_cpp MATCHES "toolbarHostLayout->setContentsMargins\\(5, 5, 5, 5\\)" OR

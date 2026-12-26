@@ -18,8 +18,12 @@ Add an opt-in YouTube delivery mode that keeps one RTMP upload running while DSK
 ## Safety and failure behavior
 
 - DSK never completes the current broadcast until the next broadcast has been created and bound successfully.
-- An error before that point leaves the current broadcast live and reports a recoverable warning.
-- DSK waits for YouTube to confirm that the current broadcast is complete before transitioning the next broadcast to live.
+- DSK reads the live event before creating its successor and verifies both event IDs, stream bindings, visibility and readiness again before closing the current event.
+- Before insertion, a failure can retry up to three times at five-minute intervals. A local marker named with a hash of the current event ID prevents duplicate inserts after a restart. DSK removes it after confirming the next event is live.
+- If insertion or binding is uncertain, check Studio. DSK leaves the current event running and retains the marker. Automatic splitting for that event remains paused. A new live event has its own marker.
+- A confirmed API rejection of creation releases the marker. Splitting can be attempted again in a fresh OBS session after resolving the rejection.
+- DSK waits for YouTube to confirm that the current broadcast is complete and reads the next broadcast again before each transition attempt. A change to its visibility, stream binding or automatic start settings stops the attempt.
+- If creation is still unconfirmed, keep the marker until the current event and possible successor have been reviewed in Studio. If support confirms that the original event can safely retry, close OBS and have support clear only that event's marker. Its name is `split-<SHA-256 of the current broadcast ID>.pending` in the DSK `youtube-reservations` directory.
 - If YouTube temporarily omits the new broadcast's actual start time, DSK uses the confirmed switch time rather than the original RTMP session start, preventing an immediate second split.
 - Once the current archive is confirmed complete, a non-recoverable next-frame start failure enters a bounded attention state instead of repeating indefinitely.
 - DSK does not stop the Viewer or OBS output and does not depend on Live Redirect.
@@ -27,7 +31,7 @@ Add an opt-in YouTube delivery mode that keeps one RTMP upload running while DSK
 
 ## Compatibility
 
-- Missing or unknown saved mode values decode as `Normal`.
+- Older settings without a mode default to `Normal`. Unrecognized persisted modes disable the affected destination for review.
 - The setting is ignored/rejected when the target is not a YouTube OAuth target.
 - Existing targets retain their current single-broadcast behavior.
 

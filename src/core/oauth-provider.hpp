@@ -55,7 +55,8 @@ QUrl oauthPublisherRelayAuthorizeUrl(const OAuthProvider &provider, const QUrl &
 QUrl oauthPublisherRelayTokenUrl(const OAuthProvider &provider);
 QString oauthValidatePublisherRelayTokenMetadata(const OAuthProvider &provider,
 						 const QJsonObject &response,
-						 QString *publicClientId = nullptr);
+						 QString *publicClientId = nullptr,
+						 bool allowMissingScope = false);
 KickChannelConnection oauthParseKickChannelResponse(const QJsonObject &response);
 QString oauthSafeErrorDetail(const QByteArray &payload);
 

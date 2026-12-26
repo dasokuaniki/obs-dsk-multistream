@@ -1,6 +1,8 @@
 #include "ui/main-dock.hpp"
 
 #include "core/oauth-provider.hpp"
+#include "ui/stream-title-dialog.hpp"
+#include "core/title-access.hpp"
 #include "core/diagnostics.hpp"
 #include "core/experimental-features.hpp"
 #include "core/output-target.hpp"
@@ -21,12 +23,14 @@
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QCheckBox>
 #include <QLabel>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
 #include <QPixmap>
 #include <QPushButton>
+#include <QPointer>
 #include <QSignalBlocker>
 #include <QShowEvent>
 #include <QStackedWidget>
@@ -387,6 +391,17 @@ MainDock::MainDock(OutputManager *manager, QWidget *parent)
 	targetsLayout->setSpacing(4);
 	targetsLayout->addWidget(table_, 1);
 	targetsLayout->addLayout(bottombar);
+	showObs_ = new QCheckBox(localizedText("Dock.ShowObs", "Show the OBS stream in Controls"), targetsPage_);
+	showObs_->setObjectName(QStringLiteral("dskShowObsStream"));
+	showObs_->setToolTip(localizedText("Dock.ShowObsHelp",
+		"When off, OBS is hidden and left out of Start All. It still appears while OBS itself is streaming."));
+	showObs_->setChecked(OutputManager::obsNativeShown());
+	// Assistive technology changes the box without a click.
+	connect(showObs_, &QCheckBox::toggled, this, [this](bool shown) {
+		OutputManager::setObsNativeShown(shown);
+		streamControls_->handleObsNativeShownChanged();
+	});
+	targetsLayout->addWidget(showObs_);
 
 	pages_ = new QStackedWidget(this);
 	pages_->setObjectName(QStringLiteral("dskStreamingPages"));
@@ -406,6 +421,20 @@ MainDock::MainDock(OutputManager *manager, QWidget *parent)
 		connect(action, &QAction::triggered, this, [this, page, label]() { showPage(page, label); });
 	};
 	addPageAction(localizedText("Dock.Controls", "Controls"), streamControls_, true);
+	// Kept by the dock so that a renewed connection is saved after the dialog closes.
+	titleAccess_ = new TitleAccess(this);
+	auto *titles = pageMenu->addAction(localizedText("Titles.Menu", "Stream titles and categories"));
+	connect(titles, &QAction::triggered, this, [this, titles] {
+		const QPointer<OutputManager> manager(manager_);
+		const auto revision = manager ? manager->titleContextRevision() : 0;
+		auto *dialog = new StreamTitleDialog(this,
+			[manager] { return manager ? manager->targets() : QVector<OutputTarget>{}; }, titleAccess_, {},
+			[manager, revision] { return manager && revision && manager->titleContextRevision() == revision; });
+		dialog->setAttribute(Qt::WA_DeleteOnClose);
+		titles->setEnabled(false);
+		connect(dialog, &QObject::destroyed, titles, [titles] { titles->setEnabled(true); });
+		dialog->show();
+	});
 	addPageAction(localizedText("Dock.Targets", "Targets"), targetsPage_);
 	if (sceneRouter_)
 		addPageAction(localizedText("Dock.SceneRouting", "Scene Routing (Experimental)"), sceneRouter_);
@@ -470,6 +499,12 @@ MainDock::MainDock(OutputManager *manager, QWidget *parent)
 	});
 }
 
+void MainDock::handleObsNativeStreamingStarting()
+{
+	if (streamControls_)
+		streamControls_->handleObsNativeStreamingStarting();
+}
+
 void MainDock::handleObsNativeStreamingStateChanged(bool active)
 {
 	if (streamControls_)
@@ -508,6 +543,11 @@ void MainDock::refresh()
 
 	const QString selectedId = targetIdForRow(table_ ? table_->currentRow() : -1);
 	refreshing_ = true;
+	// The choice belongs to the OBS profile, which may have changed.
+	if (showObs_) {
+		const QSignalBlocker showObsBlocker(showObs_);
+		showObs_->setChecked(OutputManager::obsNativeShown());
+	}
 	const QSignalBlocker tableBlocker(table_);
 	const QVector<OutputTarget> targets = manager_->targets();
 
@@ -537,9 +577,9 @@ void MainDock::refresh()
 		table_->setItem(row, PlatformColumn, platform);
 		const EncoderGroup displayGroup = target.encoderGroup;
 		auto *encoder = newIconTextItem(outputIcon(displayGroup), target.youtubeDualOutput
-									     ? QStringLiteral("16:9 + 9:16")
+									     ? localizedText("Dock.OutputBoth", "Horizontal + vertical")
 									     : outputForDisplay(displayGroup));
-		encoder->setToolTip(target.youtubeDualOutput ? QStringLiteral("16:9 + 9:16") :
+		encoder->setToolTip(target.youtubeDualOutput ? localizedText("Dock.OutputBoth", "Horizontal + vertical") :
 			outputForDisplay(displayGroup));
 		table_->setItem(row, EncoderColumn, encoder);
 
@@ -758,7 +798,7 @@ void MainDock::checkRoutes()
 		const TargetRuntimeStatus runtime = manager_->runtimeStatusForTarget(target.id);
 		const auto preset = manager_->platforms().presetById(target.platformId);
 		const EncoderGroup displayGroup = target.encoderGroup;
-		const QString output = target.youtubeDualOutput ? QStringLiteral("16:9 + 9:16") : outputForDisplay(displayGroup);
+		const QString output = target.youtubeDualOutput ? localizedText("Dock.OutputBoth", "Horizontal + vertical") : outputForDisplay(displayGroup);
 		const QString prefix = QString("%1 - %2 - %3").arg(target.name, preset.displayName, output);
 
 		if (target.state == TargetState::Live || runtimeTransportIsRunning(runtime) ||

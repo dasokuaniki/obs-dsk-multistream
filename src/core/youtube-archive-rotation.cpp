@@ -1,9 +1,98 @@
 #include "core/youtube-archive-rotation.hpp"
 
 #include <QDateTime>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
 #include <QRegularExpression>
+#include <QJsonDocument>
+#include <QSaveFile>
 
 namespace dsk {
+
+static QString splitDigest(const QString &value)
+{
+	return QString::fromLatin1(QCryptographicHash::hash(value.toUtf8(), QCryptographicHash::Sha256).toHex());
+}
+
+static QString splitFileName(const QString &id)
+{
+	return QStringLiteral("split-") + splitDigest(id) + QStringLiteral(".pending");
+}
+
+static bool validSplitPrivacy(const QString &privacy)
+{
+	return privacy == "private" || privacy == "unlisted" || privacy == "public";
+}
+
+// Acquire before POST. A crash or lost response must not cause a second
+// broadcast to be created for the same live event on restart.
+QString claimYouTubeArchiveSplit(const QString &directory, const QString &broadcastId)
+{
+	if (directory.isEmpty() || broadcastId.isEmpty() || !QDir().mkpath(directory))
+		return {};
+	QFile marker(QDir(directory).filePath(splitFileName(broadcastId)));
+	if (!marker.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+		return {};
+	return marker.fileName();
+}
+
+bool saveYouTubeArchiveSplit(const QString &path, const QString &currentId, const QString &nextId,
+			    const QString &streamId, const QString &privacy)
+{
+	if (currentId.isEmpty() || nextId.isEmpty() || currentId == nextId || streamId.isEmpty() ||
+	    !validSplitPrivacy(privacy) || QFileInfo(path).fileName() != splitFileName(currentId) ||
+	    !QFile::exists(path))
+		return false;
+	const QJsonObject record{{"current", currentId}, {"next", nextId}, {"streamHash", splitDigest(streamId)},
+				 {"privacy", privacy}};
+	const auto payload = QJsonDocument(record).toJson(QJsonDocument::Compact);
+	QSaveFile file(path);
+	return file.open(QIODevice::WriteOnly) && file.write(payload) == payload.size() && file.commit();
+}
+
+YouTubeArchiveSplit findYouTubeArchiveSplit(const QString &directory, const QString &nextId)
+{
+	if (directory.isEmpty() || nextId.isEmpty())
+		return {};
+	const QDir dir(directory);
+	for (const auto &entry : dir.entryInfoList({"split-*.pending"}, QDir::Files | QDir::NoSymLinks)) {
+		QFile file(entry.absoluteFilePath());
+		if (entry.size() > 4096 || !file.open(QIODevice::ReadOnly))
+			continue;
+		const auto record = QJsonDocument::fromJson(file.read(4096)).object();
+		YouTubeArchiveSplit split{file.fileName(), record.value("current").toString(),
+					  record.value("next").toString(), record.value("streamHash").toString(),
+					  record.value("privacy").toString()};
+		if (split.nextId == nextId && !split.currentId.isEmpty() && split.currentId != nextId &&
+		    entry.fileName() == splitFileName(split.currentId) && validSplitPrivacy(split.privacy))
+			return split;
+	}
+	return {};
+}
+
+bool youtubeArchiveSplitMatchesStream(const YouTubeArchiveSplit &split, const QString &streamId)
+{
+	return !streamId.isEmpty() && split.streamHash == splitDigest(streamId);
+}
+
+bool youtubeArchiveFrameMatches(const QJsonObject &frame, const QString &id, const QString &streamId,
+				const QString &expectedPrivacy)
+{
+	const auto status = frame.value("status").toObject();
+	const auto details = frame.value("contentDetails").toObject();
+	const auto privacy = status.value("privacyStatus").toString();
+	if (id.isEmpty() || streamId.isEmpty() || frame.value("id").toString() != id ||
+	    details.value("boundStreamId").toString() != streamId ||
+	    (privacy != "private" && privacy != "unlisted" && privacy != "public"))
+		return false;
+	if (expectedPrivacy.isEmpty())
+		return status.value("lifeCycleStatus").toString() == "live";
+	return privacy == expectedPrivacy && status.value("lifeCycleStatus").toString() == "ready" &&
+	       !details.value("enableAutoStart").toBool(true) &&
+	       !details.value("monitorStream").toObject().value("enableMonitorStream").toBool(true);
+}
+
 
 namespace {
 
