@@ -2,7 +2,14 @@
 
 All notable user-facing changes are documented in this file.
 
-## [0.5.6] - Unreleased
+## [0.5.6] - Public beta - 2026-12-27
+
+[Windows x64 installer](https://dsk.dasoku.org/releases/DSK-Multistream-0.5.6-Windows-x64-Setup.exe) |
+[Source used for this build](https://github.com/dasokuaniki/obs-dsk-multistream/tree/v0.5.6)
+
+Installer SHA-256 `499c4c2d3f8ec5ac5a643565cad6d25255f0b9e56981e4fce8840d8798bfb511`
+
+- Share the running OBS stream's video encoder with matching OBS Main outputs. Start OBS first or include it in Start All with stream delay off. Separate scenes, vertical video, audio and upload bandwidth have their own costs.
 
 - Accept custom server URLs with a `?key=...` part, such as the ones TwitCasting issues. That part is saved with the stream key in Windows Credential Manager, not in the profile, and is hidden when the destination is edited again and in the connection lines OBS writes to its log. If the saved part is missing, DSK asks for the full URL instead of connecting without it.
 - Keep the saved stream key when the same server URL is pasted again, and say so clearly when a different server needs its own key.

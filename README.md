@@ -2,11 +2,11 @@
 
 DSK Multistream is an OBS Studio plugin for sending one OBS session to Twitch, YouTube, Kick, and Manual RTMP destinations.
 
-This branch is preparing **0.5.6**. The signed **0.5.5 public beta** Windows installer is available from [DSK LABS](https://dsk.dasoku.org/download). It requires Windows 10 or later and 64-bit OBS Studio 32 or later, including OBS 33.
+The signed **0.5.6 public beta** Windows installer is available from [DSK LABS](https://dsk.dasoku.org/download). It requires Windows 10 or later and 64-bit OBS Studio 32 or later, including OBS 33.
 
 [Official download page](https://dsk.dasoku.org/download) · [Release notes](https://dsk.dasoku.org/releases)
 
-[日本語の説明書：横配信のエンコーダーを共有する](docs/account-connections.md#obs-main-ja)
+[日本語の設定ガイド](docs/account-connections.md) · [横配信のエンコーダーを共有する](docs/account-connections.md#obs-main-ja) · [0.5.6 source](https://github.com/dasokuaniki/obs-dsk-multistream/tree/v0.5.6)
 
 ## Scope
 
@@ -15,6 +15,7 @@ This branch is preparing **0.5.6**. The signed **0.5.5 public beta** Windows ins
 - OBS Main, DSK Horizontal (1920×1080), and DSK Vertical (1080×1920) are distinct output choices.
 - With sharing enabled, **OBS Main** destinations can reuse the running OBS stream's H.264 video. Start OBS first or use **Start All**. DSK keeps its own audio encoding and never shares video across canvases.
 - Horizontal and vertical canvases with mouse editing, snapping, source ordering, and independent saved layouts and OBS scene links.
+- Update titles and categories for connected Twitch, Kick and YouTube destinations together. Reconnect and save existing Twitch and Kick destinations once to grant permission. This feature works without DSK Comment Viewer.
 - One-click Twitch and Kick publisher login with automatic stream-key retrieval, publisher-configured YouTube OAuth, and manual RTMP targets.
 - Manual RTMP also supports domestic services such as TwitCasting and OPENREC when the service has issued an RTMP URL and stream key for the account.
 - Stream keys and OAuth secrets stored in Windows Credential Manager; JSON settings contain references only.
@@ -40,7 +41,7 @@ Version 0.5.0 writes settings schema 2 and reads schema 1 or 2. Before updating,
 
 Select `Login with Twitch` and press `Connect`. DSK opens Twitch in the system browser, requests stream-key read access and permission to change the stream title and category, retrieves the authorized channel's stream key, and stores it in Windows Credential Manager. Users do not provide a Twitch Client ID, Client Secret, or stream key.
 
-The DSK publisher relay is used only while signing in. Once a target is saved, normal RTMP streaming uses the locally stored key and does not depend on the relay being online.
+The DSK publisher relay handles Twitch and Kick sign-in and token renewal. Once a target is saved, normal RTMP streaming uses the locally stored key and does not depend on the relay being online.
 
 The same button changes to `Disconnect` after login. Save the disconnected target, reopen it, and press `Connect` to choose another account. Cancelling the editor keeps the previously saved connection. See `docs/account-connections.md` for the Twitch, YouTube, and Kick connection boundaries.
 
